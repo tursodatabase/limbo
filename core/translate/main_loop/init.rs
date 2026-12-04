@@ -1,6 +1,10 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::function::AggFunc;
+use crate::ops::{
+    query_source::{OpenSource, ReadOnlyVirtualTables},
+    Scope,
+};
 use crate::schema::ident::Ident;
 use crate::translate::expr_context::ExprContext;
 
@@ -138,9 +142,8 @@ impl InitLoop {
             if let Some(join_info) = table.join_info.as_ref() {
                 if join_info.keeps_left_rows() {
                     let lj_metadata = LeftJoinMetadata {
-                        reg_match_flag: program.alloc_register(),
-                        label_match_flag_set_true: program.allocate_label(),
-                        label_match_flag_check_value: program.allocate_label(),
+                        matched: Scope::new(program).run(DeclareFlag),
+                        row_matched: Scope::new(program).run(NewTarget),
                     };
                     t_ctx.meta_left_joins[table_index] = Some(lj_metadata);
                 }
@@ -157,384 +160,36 @@ impl InitLoop {
                         .expect("table must be in join_order");
                     let outer_table_idx =
                         find_non_semi_anti_ancestor(join_order, tables.joined_tables(), join_idx);
-                    // For hash join probe tables, loop_labels.next points to the probe
+                    // For hash join probe tables, the `next` of the loop points to the probe
                     // cursor's Next (which advances to the next outer row), but we need
                     // to jump to the HashNext (which advances to the next hash match
                     // for the current outer row). We allocate a fresh label here and
                     // resolve it in close_loop at the right point.
                     let sa_metadata = SemiAntiJoinMetadata {
-                        label_body: program.allocate_label(),
-                        label_next_outer: program.allocate_label(),
+                        label_body: Scope::new(program).run(NewTarget),
+                        label_next_outer: Scope::new(program).run(NewTarget),
                         outer_table_idx,
                     };
                     t_ctx.meta_semi_anti_joins[table_index] = Some(sa_metadata);
                 }
             }
-            let (table_cursor_id, index_cursor_id) =
-                table.open_cursors(program, mode.clone(), &t_ctx.resolver)?;
-            match &table.op {
-                Operation::Scan(Scan::BTreeTable { index, .. }) => match (&mode, &table.table) {
-                    (OperationMode::SELECT, Table::BTree(btree)) => {
-                        let root_page = btree.root_page;
-                        if let Some(cursor_id) = table_cursor_id {
-                            program.emit_insn(Insn::OpenRead {
-                                cursor_id,
-                                root_page,
-                                db: table.namespace.database_id,
-                            });
-                        }
-                        if let Some(index_cursor_id) = index_cursor_id {
-                            program.emit_insn(Insn::OpenRead {
-                                cursor_id: index_cursor_id,
-                                root_page: index.as_ref().unwrap().root_page,
-                                db: table.namespace.database_id,
-                            });
-                        }
-                    }
-                    (OperationMode::DELETE, Table::BTree(btree)) => {
-                        let root_page = btree.root_page;
-                        program.emit_insn(Insn::OpenWrite {
-                            cursor_id: table_cursor_id
-                                .expect("table cursor is always opened in OperationMode::DELETE"),
-                            root_page: root_page.into(),
-                            db: table.namespace.database_id,
-                        });
-                        if let Some(index_cursor_id) = index_cursor_id {
-                            program.emit_insn(Insn::OpenWrite {
-                                cursor_id: index_cursor_id,
-                                root_page: index.as_ref().unwrap().root_page.into(),
-                                db: table.namespace.database_id,
-                            });
-                        }
-                        // For delete, we need to open all the other indexes too for writing
-                        let indices: Vec<_> =
-                            t_ctx
-                                .resolver
-                                .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.name())
-                                        .cloned()
-                                        .collect()
-                                });
-                        for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
-                                continue;
-                            }
-                            let cursor_id = program.alloc_cursor_index(
-                                Some(CursorKey::index(table.internal_id, index.clone())),
-                                index,
-                            )?;
-                            program.emit_insn(Insn::OpenWrite {
-                                cursor_id,
-                                root_page: index.root_page.into(),
-                                db: table.namespace.database_id,
-                            });
-                        }
-                    }
-                    (OperationMode::UPDATE(update_mode), Table::BTree(btree)) => {
-                        let root_page = btree.root_page;
-                        match &update_mode {
-                            UpdateRowSource::Normal => {
-                                program.emit_insn(Insn::OpenWrite {
-                                    cursor_id: table_cursor_id.expect(
-                                        "table cursor is always opened in OperationMode::UPDATE",
-                                    ),
-                                    root_page: root_page.into(),
-                                    db: table.namespace.database_id,
-                                });
-                            }
-                            UpdateRowSource::PrebuiltEphemeralTable { target_table, .. } => {
-                                let target_table_cursor_id = program
-                                    .resolve_cursor_id(&CursorKey::table(target_table.internal_id));
-                                program.emit_insn(Insn::OpenWrite {
-                                    cursor_id: target_table_cursor_id,
-                                    root_page: target_table.btree().unwrap().root_page.into(),
-                                    db: target_table.namespace.database_id,
-                                });
-                            }
-                        }
-                        let write_db_id = match &update_mode {
-                            UpdateRowSource::PrebuiltEphemeralTable { target_table, .. } => {
-                                target_table.namespace.database_id
-                            }
-                            _ => table.namespace.database_id,
-                        };
-                        if let Some(index_cursor_id) = index_cursor_id {
-                            program.emit_insn(Insn::OpenWrite {
-                                cursor_id: index_cursor_id,
-                                root_page: index.as_ref().unwrap().root_page.into(),
-                                db: write_db_id,
-                            });
-                        }
-                    }
-                    _ => {}
-                },
-                Operation::Scan(Scan::VirtualTable { .. }) => {
-                    if let Table::Virtual(tbl) = &table.table {
-                        let is_write = matches!(
-                            mode,
-                            OperationMode::INSERT
-                                | OperationMode::UPDATE { .. }
-                                | OperationMode::DELETE
-                        );
-                        let allow_dbpage_write = {
-                            #[cfg(feature = "cli_only")]
-                            {
-                                t_ctx.unsafe_testing && tbl.name == crate::dbpage::DBPAGE_TABLE_NAME
-                            }
-                            #[cfg(not(feature = "cli_only"))]
-                            {
-                                false
-                            }
-                        };
-                        if is_write && tbl.readonly() && !allow_dbpage_write {
-                            return Err(crate::LimboError::ReadOnly);
-                        }
-                        if let Some(cursor_id) = table_cursor_id {
-                            program.emit_insn(Insn::VOpen { cursor_id });
-                            if is_write && !allow_dbpage_write {
-                                program.emit_insn(Insn::VBegin { cursor_id });
-                            }
-                        }
-                    }
-                }
-                Operation::Scan(_) => {}
-                Operation::Search(search) => {
-                    match mode {
-                        OperationMode::SELECT => {
-                            if let Some(table_cursor_id) = table_cursor_id {
-                                program.emit_insn(Insn::OpenRead {
-                                    cursor_id: table_cursor_id,
-                                    root_page: table.table.get_root_page()?,
-                                    db: table.namespace.database_id,
-                                });
-                            }
-                        }
-                        OperationMode::DELETE | OperationMode::UPDATE { .. } => {
-                            let table_cursor_id = table_cursor_id.expect(
-                                        "table cursor is always opened in OperationMode::DELETE or OperationMode::UPDATE",
-                                    );
-
-                            program.emit_insn(Insn::OpenWrite {
-                                cursor_id: table_cursor_id,
-                                root_page: table.table.get_root_page()?.into(),
-                                db: table.namespace.database_id,
-                            });
-
-                            // For DELETE, we need to open all the indexes for writing
-                            // UPDATE opens these in emit_program_for_update() separately
-                            if matches!(mode, OperationMode::DELETE) {
-                                let indices: Vec<_> =
-                                    t_ctx
-                                        .resolver
-                                        .with_schema(table.namespace.database_id, |s| {
-                                            s.get_indices(table.namespace.id, table.table.name())
-                                                .cloned()
-                                                .collect()
-                                        });
-                                for index in &indices {
-                                    if table.op.index().is_some_and(|table_index| {
-                                        table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                                    }) {
-                                        continue;
-                                    }
-                                    let cursor_id = program.alloc_cursor_index(
-                                        Some(CursorKey::index(table.internal_id, index.clone())),
-                                        index,
-                                    )?;
-                                    program.emit_insn(Insn::OpenWrite {
-                                        cursor_id,
-                                        root_page: index.root_page.into(),
-                                        db: table.namespace.database_id,
-                                    });
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(crate::LimboError::InternalError(
-                                "INSERT mode is not supported for Search operations".to_string(),
-                            ));
-                        }
-                    }
-
-                    let search_index = match search {
-                        Search::Seek {
-                            index: Some(index), ..
-                        }
-                        | Search::InSeek {
-                            index: Some(index), ..
-                        } => Some(index),
-                        _ => None,
-                    };
-                    if let Some(index) = search_index {
-                        // Ephemeral index cursor are opened ad-hoc when needed.
-                        if !index.ephemeral {
-                            match mode {
-                                OperationMode::SELECT => {
-                                    program.emit_insn(Insn::OpenRead {
-                                        cursor_id: index_cursor_id.expect(
-                                            "index cursor is always opened in Seek with index",
-                                        ),
-                                        root_page: index.root_page,
-                                        db: table.namespace.database_id,
-                                    });
-                                }
-                                OperationMode::UPDATE { .. } | OperationMode::DELETE => {
-                                    program.emit_insn(Insn::OpenWrite {
-                                        cursor_id: index_cursor_id.expect(
-                                            "index cursor is always opened in Seek with index",
-                                        ),
-                                        root_page: index.root_page.into(),
-                                        db: table.namespace.database_id,
-                                    });
-                                }
-                                _ => {
-                                    return Err(crate::LimboError::InternalError(
-                                    "INSERT mode is not supported for indexed Search operations"
-                                        .to_string(),
-                                ));
-                                }
-                            }
-                        }
-                    }
-                }
-                Operation::IndexMethodQuery(_) => match mode {
-                    OperationMode::SELECT => {
-                        if let Some(table_cursor_id) = table_cursor_id {
-                            program.emit_insn(Insn::OpenRead {
-                                cursor_id: table_cursor_id,
-                                root_page: table.table.get_root_page()?,
-                                db: table.namespace.database_id,
-                            });
-                        }
-                        let index_cursor_id = index_cursor_id.unwrap();
-                        program.emit_insn(Insn::OpenRead {
-                            cursor_id: index_cursor_id,
-                            root_page: table.op.index().unwrap().root_page,
-                            db: table.namespace.database_id,
-                        });
-                    }
-                    OperationMode::DELETE => {
-                        if let Some(table_cursor_id) = table_cursor_id {
-                            program.emit_insn(Insn::OpenWrite {
-                                cursor_id: table_cursor_id,
-                                root_page: table.table.get_root_page()?.into(),
-                                db: table.namespace.database_id,
-                            });
-                        }
-                        let index_cursor_id = index_cursor_id.expect("index cursor is always opened in OperationMode::DELETE for IndexMethodQuery");
-                        program.emit_insn(Insn::OpenWrite {
-                            cursor_id: index_cursor_id,
-                            root_page: table.op.index().expect("index to exist").root_page.into(),
-                            db: table.namespace.database_id,
-                        });
-                        let indices: Vec<_> =
-                            t_ctx
-                                .resolver
-                                .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.name())
-                                        .cloned()
-                                        .collect()
-                                });
-                        for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
-                                continue;
-                            }
-                            let cursor_id = program.alloc_cursor_index(
-                                Some(CursorKey::index(table.internal_id, index.clone())),
-                                index,
-                            )?;
-                            program.emit_insn(Insn::OpenWrite {
-                                cursor_id,
-                                root_page: index.root_page.into(),
-                                db: table.namespace.database_id,
-                            });
-                        }
-                    }
-                    OperationMode::UPDATE { .. } => {
-                        let table_cursor_id = table_cursor_id.expect(
-                        "table cursor is always opened in OperationMode::UPDATE for IndexMethodQuery",
-                    );
-                        program.emit_insn(Insn::OpenWrite {
-                            cursor_id: table_cursor_id,
-                            root_page: table.table.get_root_page()?.into(),
-                            db: table.namespace.database_id,
-                        });
-                        let index_cursor_id = index_cursor_id.unwrap();
-                        program.emit_insn(Insn::OpenWrite {
-                            cursor_id: index_cursor_id,
-                            root_page: table.op.index().expect("index to exist").root_page.into(),
-                            db: table.namespace.database_id,
-                        });
-                    }
-                    _ => panic!("Unsupported operation mode for index method"),
-                },
-                Operation::HashJoin(_) => {
-                    match mode {
-                        OperationMode::SELECT => {
-                            // Open probe table cursor, the build table cursor should already be open from a previous iteration.
-                            if let Some(table_cursor_id) = table_cursor_id {
-                                let Table::BTree(btree) = &table.table else {
-                                    panic!("Expected hash join probe table to be a BTree table");
-                                };
-                                program.emit_insn(Insn::OpenRead {
-                                    cursor_id: table_cursor_id,
-                                    root_page: btree.root_page,
-                                    db: table.namespace.database_id,
-                                });
-                            }
-                        }
-                        _ => unreachable!("Hash joins should only occur in SELECT operations"),
-                    }
-                }
-                Operation::MultiIndexScan(multi_idx_op) => {
-                    match mode {
-                        OperationMode::SELECT => {
-                            let Table::BTree(btree) = &table.table else {
-                                panic!("Expected multi-index scan table to be a BTree table");
-                            };
-                            // Open the table cursor
-                            if let Some(table_cursor_id) = table_cursor_id {
-                                program.emit_insn(Insn::OpenRead {
-                                    cursor_id: table_cursor_id,
-                                    root_page: btree.root_page,
-                                    db: table.namespace.database_id,
-                                });
-                            }
-                            // Open cursors for each index branch
-                            for branch in &multi_idx_op.branches {
-                                if let Some(index) = &branch.index {
-                                    let branch_cursor_id = program
-                                        .alloc_cursor_index_if_not_exists(
-                                            CursorKey::index(table.internal_id, index.clone()),
-                                            index,
-                                        )?;
-                                    program.emit_insn(Insn::OpenRead {
-                                        cursor_id: branch_cursor_id,
-                                        root_page: index.root_page,
-                                        db: table.namespace.database_id,
-                                    });
-                                }
-                            }
-                        }
-                        _ => {
-                            unreachable!("Multi-index scans should only occur in SELECT operations")
-                        }
-                    }
-                }
-            }
+            let read_only_virtual_tables = if t_ctx.unsafe_testing {
+                ReadOnlyVirtualTables::WritePagesForTesting
+            } else {
+                ReadOnlyVirtualTables::Refuse
+            };
+            Scope::new(program).run(OpenSource {
+                table,
+                mode,
+                resolver: &t_ctx.resolver,
+                read_only_virtual_tables,
+            })?;
         }
 
         for right_join in t_ctx.meta_right_joins.iter().flatten() {
             // A correlated subquery can run this loop more than once. Clear the
             // old return address before the first path reaches Return.
-            program.emit_insn(Insn::Null {
-                dest: right_join.return_reg,
-                dest_end: None,
-            });
+            Scope::new(program).run(ForgetCaller(right_join.body));
             program.emit_insn(Insn::OpenEphemeral {
                 cursor_id: right_join.matched_rows_cursor_id,
                 is_table: false,
@@ -544,19 +199,14 @@ impl InitLoop {
         for cond in where_clause.iter().filter(|c| {
             c.should_eval_before_loop(join_order, subqueries, Some(tables), &t_ctx.resolver)
         }) {
-            let jump_target = program.allocate_label();
-            let meta = ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: jump_target,
-                jump_target_when_false: t_ctx.label_main_loop_end.expect(
+            Scope::new(program).run(JumpUnless {
+                condition: &cond.expr,
+                tables,
+                resolver: &t_ctx.resolver,
+                to: Target::seam_from_label(t_ctx.label_main_loop_end.expect(
                     "main_loop_end label should be set before emitting condition expressions",
-                ),
-                jump_target_when_null: t_ctx.label_main_loop_end.expect(
-                    "main_loop_end label should be set before emitting condition expressions",
-                ),
-            };
-            translate_condition_expr(program, tables, &cond.expr, meta, &t_ctx.resolver)?;
-            program.preassign_label_to_next_insn(jump_target);
+                )),
+            })?;
         }
 
         Ok(())
@@ -623,9 +273,8 @@ fn right_join_metadata(
         matched_rows_cursor_id: program.alloc_cursor_id(CursorType::BTreeIndex(matched_rows_index)),
         key_start_reg: program.alloc_registers(key_len),
         primary_key_columns,
-        return_reg: program.alloc_register(),
-        body_label: program.allocate_label(),
-        return_label: program.allocate_label(),
+        body: Scope::new(program).run(DeclareSub),
+        row_done: Scope::new(program).run(NewTarget),
     })
 }
 
@@ -670,12 +319,12 @@ fn emit_percentile_fraction_check(
     // NULL skips the range check and propagates to a NULL result in finalize.
     // Use one scratch register for both bounds: success falls through to `done`
     // via `Le` on the upper bound; failure on either bound jumps to `bad: Halt`.
-    let done = program.allocate_label();
-    let bad = program.allocate_label();
+    let done = Scope::new(program).run(NewTarget);
+    let bad = Scope::new(program).run(NewTarget);
     let bound_reg = program.alloc_register();
     program.emit_insn(Insn::IsNull {
         reg: fraction_reg,
-        target_pc: done,
+        target_pc: done.seam_to_label(),
     });
     program.emit_insn(Insn::Real {
         value: 0.0,
@@ -684,7 +333,7 @@ fn emit_percentile_fraction_check(
     program.emit_insn(Insn::Lt {
         lhs: fraction_reg,
         rhs: bound_reg,
-        target_pc: bad,
+        target_pc: bad.seam_to_label(),
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
     });
@@ -695,11 +344,11 @@ fn emit_percentile_fraction_check(
     program.emit_insn(Insn::Le {
         lhs: fraction_reg,
         rhs: bound_reg,
-        target_pc: done,
+        target_pc: done.seam_to_label(),
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
     });
-    program.preassign_label_to_next_insn(bad);
+    Scope::new(program).run(PlaceTarget(bad));
     program.emit_insn(Insn::Halt {
         constraint_info: None,
         err_code: crate::error::SQLITE_ERROR,
@@ -707,7 +356,7 @@ fn emit_percentile_fraction_check(
         on_error: None,
         description_reg: None,
     });
-    program.preassign_label_to_next_insn(done);
+    Scope::new(program).run(PlaceTarget(done));
     agg.fraction_reg = Some(fraction_reg);
     Ok(())
 }

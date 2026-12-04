@@ -1,5 +1,10 @@
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder};
+use crate::ops::{
+    env::{After, WithBindings},
+    row_loop::{Loop, Rows},
+    OpenCursor, Opens,
+};
 use crate::translate::expr_context::ExprContext;
 
 use super::{
@@ -9,9 +14,7 @@ use super::{
     result_row::emit_select_result,
 };
 use crate::translate::{
-    aggregation::{
-        emit_aggregate_final, emit_aggregate_step, AggArgumentSource, BareColumnRowCheck,
-    },
+    aggregation::{emit_aggregate_final, AggArgumentSource},
     expression_index::selected_expression_index,
     order_by::EmitOrderBy,
     plan::{Aggregate, NonFromClauseSubquery},
@@ -24,6 +27,15 @@ use crate::translate::{
 };
 use crate::{
     emit_explain,
+    ops::{
+        aggregate::{AggregateRowStep, BestRow, DeclareBareColumnRows, Duplicate},
+        state::{
+            DeclareFlag, DeclareKey, Flag, ForgetKey, LeaveWhenSet, PreviousKey, RememberKey,
+            SetFlag, SkipWhenSet, SkipWhenTrue, WhenKeyChanges,
+        },
+        subroutine::{Call, DeclareSub, Entry, Return, Sub},
+        Jump, NewTarget, PlaceTarget, Scope, Target, Val, Vals,
+    },
     schema::PseudoCursorType,
     translate::collate::CollationSeq,
     util::exprs_are_equivalent,
@@ -37,48 +49,31 @@ use crate::{
 use crate::{translate::plan::ResultSetColumn, types::KeyInfo};
 
 /// Labels needed for various jumps in GROUP BY handling.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct GroupByLabels {
-    /// Label for the subroutine that clears the accumulator registers (temporary storage for per-group aggregate calculations)
-    pub label_subrtn_acc_clear: BranchOffset,
-    /// Label for the subroutine that outputs the current group's data
-    pub label_subrtn_acc_output: BranchOffset,
-    /// Label for the instruction that sets the accumulator indicator to true (indicating data exists in the accumulator for the current group)
-    pub label_acc_indicator_set_flag_true: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process without emitting a row
     pub label_group_by_end_without_emitting_row: BranchOffset,
     /// Label for the instruction that jumps to the end of the grouping process
-    pub label_agg_final: BranchOffset,
-    /// Label for the instruction that jumps to the end of the grouping process
-    pub label_group_by_end: BranchOffset,
-    /// Label for the instruction that jumps to the start of the loop that processed sorted data for GROUP BY.
-    /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_start: BranchOffset,
-    /// Label for the instruction that jumps to the end of the loop that processed sorted data for GROUP BY.
-    /// Not relevant for cases where the data is already sorted.
-    pub label_sort_loop_end: BranchOffset,
-    /// Label for the instruction that jumps to the start of the aggregation step
-    pub label_grouping_agg_step: BranchOffset,
+    pub label_group_by_end: Target,
 }
 
 /// Registers allocated for GROUP BY operations.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct GroupByRegisters {
     pub reg_group_by_source_cols_start: usize,
-    /// Register holding the return offset for the accumulator clear subroutine
-    pub reg_subrtn_acc_clear_return_offset: usize,
-    /// Register holding a flag to abort the grouping process if necessary
-    pub reg_abort_flag: usize,
+    /// The subroutine that clears the accumulator registers (temporary storage for per-group aggregate calculations)
+    pub acc_clear: Sub,
+    /// The flag that stops the grouping process when it is set
+    pub abort: Flag,
     /// Register holding the start of the non aggregate query members (all columns except aggregate arguments)
     pub reg_non_aggregate_exprs_acc: usize,
-    /// Register holding the return offset for the accumulator output subroutine
-    pub reg_subrtn_acc_output_return_offset: usize,
-    /// Register holding a flag to indicate if data exists in the accumulator for the current group
-    pub reg_data_in_acc_flag: usize,
-    /// Starting index of the register(s) that hold the comparison result between the current row and the previous row
-    /// The comparison result is used to determine if the current row belongs to the same group as the previous row
-    /// Each group by expression has a corresponding register
-    pub reg_group_exprs_cmp: usize,
+    /// The subroutine that outputs the current group's data
+    pub acc_output: Sub,
+    /// The flag that is set when the accumulator holds data of the current group
+    pub data_in_acc: Flag,
+    /// The values of the group by expressions of the previous row. A row
+    /// with other values starts a new group.
+    pub previous_key: PreviousKey,
 }
 
 // Metadata for handling GROUP BY operations
@@ -113,20 +108,14 @@ impl EmitGroupBy {
             order_by,
         )?;
 
-        let label_subrtn_acc_output = program.allocate_label();
         let label_group_by_end_without_emitting_row = program.allocate_label();
-        let label_acc_indicator_set_flag_true = program.allocate_label();
-        let label_agg_final = program.allocate_label();
-        let label_group_by_end = program.allocate_label();
-        let label_subrtn_acc_clear = program.allocate_label();
-        let label_sort_loop_start = program.allocate_label();
-        let label_sort_loop_end = program.allocate_label();
-        let label_grouping_agg_step = program.allocate_label();
 
-        let reg_subrtn_acc_output_return_offset = program.alloc_register();
-        let reg_data_in_acc_flag = program.alloc_register();
-        let reg_abort_flag = program.alloc_register();
-        let reg_group_exprs_cmp = program.alloc_registers(group_by.exprs.len());
+        let mut cx = Scope::new(program);
+        let label_group_by_end = cx.run(NewTarget);
+        let acc_output = cx.run(DeclareSub);
+        let data_in_acc = cx.run(DeclareFlag);
+        let abort = cx.run(DeclareFlag);
+        let previous_key = cx.run(DeclareKey(group_by.exprs.len()));
 
         // The following two blocks of registers should always be allocated contiguously,
         // because they are cleared in a contiguous block in the GROUP BYs clear accumulator subroutine.
@@ -209,52 +198,36 @@ impl EmitGroupBy {
         };
 
         program.add_comment(program.offset(), "clear group by abort flag");
-        program.emit_insn(Insn::Integer {
-            value: 0,
-            dest: reg_abort_flag,
+        Scope::new(program).run(SetFlag {
+            flag: abort,
+            to: false,
         });
 
         program.add_comment(
             program.offset(),
             "initialize group by comparison registers to NULL",
         );
-        program.emit_insn(Insn::Null {
-            dest: reg_group_exprs_cmp,
-            dest_end: if group_by.exprs.len() > 1 {
-                Some(reg_group_exprs_cmp + group_by.exprs.len() - 1)
-            } else {
-                None
-            },
-        });
+        Scope::new(program).run(ForgetKey(previous_key));
 
         program.add_comment(program.offset(), "go to clear accumulator subroutine");
 
-        let reg_subrtn_acc_clear_return_offset = program.alloc_register();
-        program.emit_insn(Insn::Gosub {
-            target_pc: label_subrtn_acc_clear,
-            return_reg: reg_subrtn_acc_clear_return_offset,
-        });
+        let mut cx = Scope::new(program);
+        let acc_clear = cx.run(DeclareSub);
+        cx.run(Call(acc_clear));
 
         t_ctx.meta_group_by = Some(GroupByMetadata {
             row_source,
             labels: GroupByLabels {
-                label_subrtn_acc_output,
                 label_group_by_end_without_emitting_row,
-                label_acc_indicator_set_flag_true,
-                label_agg_final,
                 label_group_by_end,
-                label_subrtn_acc_clear,
-                label_sort_loop_start,
-                label_sort_loop_end,
-                label_grouping_agg_step,
             },
             registers: GroupByRegisters {
-                reg_subrtn_acc_output_return_offset,
-                reg_data_in_acc_flag,
-                reg_abort_flag,
+                acc_output,
+                data_in_acc,
+                abort,
                 reg_non_aggregate_exprs_acc,
-                reg_group_exprs_cmp,
-                reg_subrtn_acc_clear_return_offset,
+                previous_key,
+                acc_clear,
                 reg_group_by_source_cols_start,
             },
         });
@@ -602,54 +575,6 @@ pub fn group_by_create_pseudo_table(
     }))
 }
 
-/// In case sorting is needed for GROUP BY, sorts the rows in the GROUP BY sorter
-/// and opens a pseudo table from which the sorted rows are read.
-pub fn emit_group_by_sort_loop_start(
-    program: &mut ProgramBuilder,
-    row_source: &GroupByRowSource,
-    label_sort_loop_end: BranchOffset,
-) -> Result<()> {
-    let GroupByRowSource::Sorter {
-        sort_cursor,
-        pseudo_cursor,
-        reg_sorter_key,
-        sorter_column_count,
-        ..
-    } = row_source
-    else {
-        crate::bail_parse_error!("sort cursor must be opened for GROUP BY if we got here");
-    };
-    program.emit_insn(Insn::OpenPseudo {
-        cursor_id: *pseudo_cursor,
-        content_reg: *reg_sorter_key,
-        num_fields: *sorter_column_count,
-    });
-
-    // Sort the sorter based on the group by columns
-    program.emit_insn(Insn::SorterSort {
-        cursor_id: *sort_cursor,
-        pc_if_empty: label_sort_loop_end,
-    });
-
-    Ok(())
-}
-
-/// In case sorting is needed for GROUP BY, advances to the next row
-/// in the GROUP BY sorter.
-pub fn emit_group_by_sort_loop_end(
-    program: &mut ProgramBuilder,
-    sort_cursor: usize,
-    label_sort_loop_start: BranchOffset,
-    label_sort_loop_end: BranchOffset,
-) {
-    // Continue to the next row in the sorter
-    program.emit_insn(Insn::SorterNext {
-        cursor_id: sort_cursor,
-        pc_if_next: label_sort_loop_start,
-    });
-    program.preassign_label_to_next_insn(label_sort_loop_end);
-}
-
 /// Enum representing the source for the rows processed during a GROUP BY.
 /// In case sorting is needed (which is most of the time), the variant
 /// [GroupByRowSource::Sorter] encodes the necessary information about that
@@ -703,7 +628,6 @@ pub fn group_by_process_single_group(
         .meta_group_by
         .as_ref()
         .expect("group by metadata not found");
-    program.preassign_label_to_next_insn(labels.label_sort_loop_start);
     let groups_start_reg = match &row_source {
         GroupByRowSource::Sorter {
             sort_cursor,
@@ -743,64 +667,41 @@ pub fn group_by_process_single_group(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // Compare the group by columns to the previous group by columns to see if we are at a new group or not
-    program.emit_insn(Insn::Compare {
-        start_reg_a: registers.reg_group_exprs_cmp,
-        start_reg_b: groups_start_reg,
-        count: group_by.exprs.len(),
-        key_info: compare_key_info,
-    });
-
-    program.add_comment(
-        program.offset(),
-        "start new group if comparison is not equal",
+    // A row whose group by columns differ from those of the previous row
+    // starts a new group. A row of the same group goes directly to the
+    // aggregation step.
+    let current_key = Vals::seam_from_registers(groups_start_reg, group_by.exprs.len());
+    let mut cx = Scope::new(program);
+    cx.run(
+        WhenKeyChanges {
+            previous: registers.previous_key,
+            current: current_key,
+            columns: compare_key_info,
+        }
+        .over(|cx| {
+            cx.comment("check if ended group had data, and output if so");
+            cx.run(Call(registers.acc_output));
+            // New group, move current group by columns into the comparison register
+            cx.run(RememberKey {
+                previous: registers.previous_key,
+                current: current_key,
+            });
+            cx.comment("check abort flag");
+            cx.run(LeaveWhenSet {
+                flag: registers.abort,
+                to: labels.label_group_by_end,
+            });
+            cx.comment("goto clear accumulator subroutine");
+            cx.run(Call(registers.acc_clear));
+        }),
     );
-    // If we are at a new group, continue. If we are at the same group, jump to the aggregation step (i.e. accumulate more values into the aggregations)
-    let label_jump_after_comparison = program.allocate_label();
-    program.emit_insn(Insn::Jump {
-        target_pc_lt: label_jump_after_comparison,
-        target_pc_eq: labels.label_grouping_agg_step,
-        target_pc_gt: label_jump_after_comparison,
-    });
-
-    program.add_comment(
-        program.offset(),
-        "check if ended group had data, and output if so",
-    );
-    program.preassign_label_to_next_insn(label_jump_after_comparison);
-    program.emit_insn(Insn::Gosub {
-        target_pc: labels.label_subrtn_acc_output,
-        return_reg: registers.reg_subrtn_acc_output_return_offset,
-    });
-
-    // New group, move current group by columns into the comparison register
-    program.emit_insn(Insn::Move {
-        source_reg: groups_start_reg,
-        dest_reg: registers.reg_group_exprs_cmp,
-        count: group_by.exprs.len(),
-    });
-
-    program.add_comment(program.offset(), "check abort flag");
-    program.emit_insn(Insn::IfPos {
-        reg: registers.reg_abort_flag,
-        target_pc: labels.label_group_by_end,
-        decrement_by: 0,
-    });
-
-    program.add_comment(program.offset(), "goto clear accumulator subroutine");
-    program.emit_insn(Insn::Gosub {
-        target_pc: labels.label_subrtn_acc_clear,
-        return_reg: registers.reg_subrtn_acc_clear_return_offset,
-    });
 
     // Process each aggregate function for the current row
-    program.preassign_label_to_next_insn(labels.label_grouping_agg_step);
-    let bare_column_row_check = BareColumnRowCheck::new(
-        program,
-        &plan.aggregates,
-        registers.reg_data_in_acc_flag,
-        true,
-    );
+    let bare_column_rows = cx.run(DeclareBareColumnRows {
+        aggregates: &plan.aggregates,
+        first_row_done: registers.data_in_acc,
+        grouped: true,
+    });
 
     match &row_source {
         GroupByRowSource::Sorter { pseudo_cursor, .. } => {
@@ -812,70 +713,42 @@ pub fn group_by_process_single_group(
                 program.emit_column_or_rowid(*pseudo_cursor, leaf_start_idx + i, leaf_regs + i);
             }
 
-            let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
-            let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
-            for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(leaf_expr),
-                    leaf_regs + i,
-                    false,
-                );
+            let leaf_columns = std::mem::take(&mut t_ctx.agg_leaf_columns);
+            let reg_agg_start = t_ctx.reg_agg_start;
+            WithBindings {
+                after: After::Restore,
+                body: |resolver: &mut Resolver<'_>| -> Result<()> {
+                    for (i, leaf_expr) in leaf_columns.into_iter().enumerate() {
+                        resolver.cache_expr_reg(
+                            std::borrow::Cow::Owned(leaf_expr),
+                            leaf_regs + i,
+                            false,
+                        );
+                    }
+
+                    for (i, agg) in plan.aggregates.iter().enumerate() {
+                        let agg_start_reg =
+                            reg_agg_start.expect("aggregate registers must be initialized");
+                        let agg_result_reg = agg_start_reg + i;
+                        Scope::new(program).run(AggregateRowStep {
+                            tables: &plan.table_references,
+                            aggregate: agg,
+                            args: AggArgumentSource::new_from_expression(
+                                &agg.func,
+                                &agg.args,
+                                &agg.distinctness,
+                            ),
+                            into: Val::seam_from_register(agg_result_reg),
+                            resolver,
+                            best_row: BestRow::Of(&bare_column_rows),
+                            filter: agg.filter_expr.as_ref(),
+                            duplicate: Duplicate::SkipsStep,
+                        })?;
+                    }
+                    Ok(())
+                },
             }
-            t_ctx.resolver.enable_expr_to_reg_cache();
-
-            for (i, agg) in plan.aggregates.iter().enumerate() {
-                let agg_start_reg = t_ctx
-                    .reg_agg_start
-                    .expect("aggregate registers must be initialized");
-                let agg_result_reg = agg_start_reg + i;
-                let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
-
-                // FILTER: skip AggStep if filter condition is false
-                let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
-                    let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
-                        program,
-                        Some(&plan.table_references),
-                        filter_expr,
-                        filter_reg,
-                        &t_ctx.resolver,
-                    )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
-                    Some(label)
-                } else {
-                    None
-                };
-
-                let agg_arg_source =
-                    AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness);
-                emit_aggregate_step(
-                    program,
-                    &plan.table_references,
-                    agg,
-                    agg_arg_source,
-                    agg_result_reg,
-                    &t_ctx.resolver,
-                    minmax_keeps_best_reg,
-                )?;
-                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
-                    let ctx = ctx
-                        .as_ref()
-                        .expect("distinct aggregate context not populated");
-                    program.preassign_label_to_next_insn(ctx.label_on_conflict);
-                }
-
-                if let Some(label) = filter_skip_label {
-                    program.preassign_label_to_next_insn(label);
-                }
-            }
-
-            t_ctx.resolver.expr_to_reg_cache.truncate(cache_len);
-            t_ctx.resolver.expr_to_reg_cache_enabled = cache_was_enabled;
+            .run(&mut t_ctx.resolver)?;
         }
         GroupByRowSource::MainLoop { start_reg_src, .. } => {
             let mut offset = 0;
@@ -884,54 +757,22 @@ pub fn group_by_process_single_group(
                     .reg_agg_start
                     .expect("aggregate registers must be initialized");
                 let agg_result_reg = agg_start_reg + i;
-                let minmax_keeps_best_reg = bare_column_row_check.emit_before_step(program, agg);
-
-                // FILTER: skip AggStep if filter condition is false
-                let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
-                    let label = program.allocate_label();
-                    let filter_reg = program.alloc_register();
-                    translate_expr(
-                        program,
-                        Some(&plan.table_references),
-                        filter_expr,
-                        filter_reg,
-                        &t_ctx.resolver,
-                    )?;
-                    program.emit_insn(Insn::IfNot {
-                        reg: filter_reg,
-                        target_pc: label,
-                        jump_if_null: true,
-                    });
-                    Some(label)
-                } else {
-                    None
-                };
-
                 let start_reg_aggs = start_reg_src + t_ctx.non_aggregate_expressions.len();
-                let agg_arg_source = if agg.order_by().is_empty() {
+                let args = if agg.order_by().is_empty() {
                     AggArgumentSource::new_from_registers(start_reg_aggs + offset, agg)
                 } else {
                     AggArgumentSource::new_from_expression(&agg.func, &agg.args, &agg.distinctness)
                 };
-                emit_aggregate_step(
-                    program,
-                    &plan.table_references,
-                    agg,
-                    agg_arg_source,
-                    agg_result_reg,
-                    &t_ctx.resolver,
-                    minmax_keeps_best_reg,
-                )?;
-                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
-                    let ctx = ctx
-                        .as_ref()
-                        .expect("distinct aggregate context not populated");
-                    program.preassign_label_to_next_insn(ctx.label_on_conflict);
-                }
-
-                if let Some(label) = filter_skip_label {
-                    program.preassign_label_to_next_insn(label);
-                }
+                Scope::new(program).run(AggregateRowStep {
+                    tables: &plan.table_references,
+                    aggregate: agg,
+                    args,
+                    into: Val::seam_from_register(agg_result_reg),
+                    resolver: &t_ctx.resolver,
+                    best_row: BestRow::Of(&bare_column_rows),
+                    filter: agg.filter_expr.as_ref(),
+                    duplicate: Duplicate::SkipsStep,
+                })?;
 
                 offset += agg.args.len();
             }
@@ -940,70 +781,75 @@ pub fn group_by_process_single_group(
 
     // Store the non-aggregate columns once per group, or on each row that sets
     // a new minimum or maximum.
-    program.add_comment(
-        program.offset(),
-        "don't emit group columns if continuing existing group",
-    );
-    program.emit_insn(Insn::If {
-        target_pc: labels.label_acc_indicator_set_flag_true,
-        reg: bare_column_row_check.skip_reg(),
-        jump_if_null: false,
-    });
+    let data_in_acc = registers.data_in_acc;
+    let mut cx = Scope::new(program);
+    cx.comment("don't emit group columns if continuing existing group");
+    cx.run(
+        SkipWhenTrue(bare_column_rows.row_is_skipped()).over(|cx| -> Result<()> {
+            let program = cx.seam_program();
 
-    // Read non-aggregate columns from the current row
-    match row_source {
-        GroupByRowSource::Sorter {
-            pseudo_cursor,
-            start_reg_dest,
-            ..
-        } => {
-            let mut next_reg = *start_reg_dest;
+            // Read non-aggregate columns from the current row
+            match row_source {
+                GroupByRowSource::Sorter {
+                    pseudo_cursor,
+                    start_reg_dest,
+                    ..
+                } => {
+                    let mut next_reg = *start_reg_dest;
 
-            for (sorter_column_index, (expr, expr_appears_in_result_columns)) in
-                t_ctx.non_aggregate_expressions.iter().enumerate()
-            {
-                if *expr_appears_in_result_columns {
-                    program.emit_column_or_rowid(*pseudo_cursor, sorter_column_index, next_reg);
-                    t_ctx.resolver.cache_expr_reg(
-                        std::borrow::Cow::Borrowed(expr),
-                        next_reg,
-                        false,
-                    );
-                    next_reg += 1;
+                    for (sorter_column_index, (expr, expr_appears_in_result_columns)) in
+                        t_ctx.non_aggregate_expressions.iter().enumerate()
+                    {
+                        if *expr_appears_in_result_columns {
+                            program.emit_column_or_rowid(
+                                *pseudo_cursor,
+                                sorter_column_index,
+                                next_reg,
+                            );
+                            t_ctx.resolver.cache_expr_reg(
+                                std::borrow::Cow::Borrowed(expr),
+                                next_reg,
+                                false,
+                            );
+                            next_reg += 1;
+                        }
+                    }
+                }
+                GroupByRowSource::MainLoop { start_reg_dest, .. } => {
+                    // Re-translate all the non-aggregate expressions into destination registers. We cannot use the same registers as emitted
+                    // in the earlier part of the main loop, because they would be overwritten by the next group before the group results
+                    // are processed.
+                    for (i, expr) in t_ctx
+                        .non_aggregate_expressions
+                        .iter()
+                        .filter_map(|(expr, in_result)| if *in_result { Some(expr) } else { None })
+                        .enumerate()
+                    {
+                        let dest_reg = start_reg_dest + i;
+                        translate_expr(
+                            program,
+                            Some(&plan.table_references),
+                            expr,
+                            dest_reg,
+                            &t_ctx.resolver,
+                        )?;
+                        t_ctx.resolver.cache_expr_reg(
+                            std::borrow::Cow::Borrowed(expr),
+                            dest_reg,
+                            false,
+                        );
+                    }
                 }
             }
-        }
-        GroupByRowSource::MainLoop { start_reg_dest, .. } => {
-            // Re-translate all the non-aggregate expressions into destination registers. We cannot use the same registers as emitted
-            // in the earlier part of the main loop, because they would be overwritten by the next group before the group results
-            // are processed.
-            for (i, expr) in t_ctx
-                .non_aggregate_expressions
-                .iter()
-                .filter_map(|(expr, in_result)| if *in_result { Some(expr) } else { None })
-                .enumerate()
-            {
-                let dest_reg = start_reg_dest + i;
-                translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    expr,
-                    dest_reg,
-                    &t_ctx.resolver,
-                )?;
-                t_ctx
-                    .resolver
-                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg, false);
-            }
-        }
-    }
+            Ok(())
+        }),
+    )?;
 
     // Mark that we've stored data for this group
-    program.preassign_label_to_next_insn(labels.label_acc_indicator_set_flag_true);
-    program.add_comment(program.offset(), "indicate data in accumulator");
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: registers.reg_data_in_acc_flag,
+    cx.comment("indicate data in accumulator");
+    cx.run(SetFlag {
+        flag: data_in_acc,
+        to: true,
     });
 
     Ok(())
@@ -1020,32 +866,31 @@ pub fn group_by_agg_phase(
     t_ctx: &mut TranslateCtx,
     plan: &SelectPlan,
 ) -> Result<()> {
-    let GroupByMetadata {
-        labels, row_source, ..
-    } = t_ctx.meta_group_by.as_mut().unwrap();
     let group_by = plan.group_by.as_ref().unwrap();
-
-    let label_sort_loop_start = labels.label_sort_loop_start;
-    let label_sort_loop_end = labels.label_sort_loop_end;
-
-    if matches!(row_source, GroupByRowSource::Sorter { .. }) {
-        emit_group_by_sort_loop_start(program, row_source, label_sort_loop_end)?;
-    }
-
-    group_by_process_single_group(program, group_by, plan, t_ctx)?;
-
-    let row_source = &t_ctx.meta_group_by.as_ref().unwrap().row_source;
-
-    // Continue to the next row in the sorter
-    if let GroupByRowSource::Sorter { sort_cursor, .. } = row_source {
-        emit_group_by_sort_loop_end(
-            program,
-            *sort_cursor,
-            label_sort_loop_start,
-            label_sort_loop_end,
-        );
-    }
-    Ok(())
+    let GroupByRowSource::Sorter {
+        sort_cursor,
+        pseudo_cursor,
+        reg_sorter_key,
+        sorter_column_count,
+        ..
+    } = t_ctx.meta_group_by.as_ref().unwrap().row_source
+    else {
+        // The rows come in GROUP BY order from the main loop: this is the
+        // body of that loop.
+        return group_by_process_single_group(program, group_by, plan, t_ctx);
+    };
+    // The sorted rows are read through a pseudo table.
+    program.emit_insn(Insn::OpenPseudo {
+        cursor_id: pseudo_cursor,
+        content_reg: reg_sorter_key,
+        num_fields: sorter_column_count,
+    });
+    let rows = Rows::Sorter {
+        cursor: OpenCursor::seam_from_cursor_id(sort_cursor),
+    };
+    Scope::new(program).run(Loop::new(rows, |cx, _| {
+        group_by_process_single_group(cx.seam_program(), group_by, plan, t_ctx)
+    }))
 }
 
 pub fn group_by_emit_row_phase<'a>(
@@ -1061,77 +906,95 @@ pub fn group_by_emit_row_phase<'a>(
         .meta_group_by
         .as_ref()
         .expect("group by metadata not found");
+    let (labels, registers) = (*labels, *registers);
     program.add_comment(program.offset(), "emit row for final group");
-    program.emit_insn(Insn::Gosub {
-        target_pc: labels.label_subrtn_acc_output,
-        return_reg: registers.reg_subrtn_acc_output_return_offset,
-    });
+    Scope::new(program).run(Call(registers.acc_output));
 
     program.add_comment(program.offset(), "group by finished");
-    program.emit_insn(Insn::Goto {
-        target_pc: labels.label_group_by_end,
+    Scope::new(program).run(Jump(labels.label_group_by_end));
+    // No jump reaches the next two instructions.
+    Scope::new(program).run(SetFlag {
+        flag: registers.abort,
+        to: true,
     });
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: registers.reg_abort_flag,
-    });
-    program.emit_insn(Insn::Return {
-        return_reg: registers.reg_subrtn_acc_output_return_offset,
-        can_fallthrough: false,
-    });
+    Scope::new(program).run(Return(registers.acc_output));
 
-    program.preassign_label_to_next_insn(labels.label_subrtn_acc_output);
+    let acc_output = registers.acc_output;
+    Scope::new(program).run(acc_output.body(Entry::CalledOnly, |cx| -> Result<()> {
+        let program = cx.seam_program();
 
-    // Only output a row if there's data in the accumulator
-    program.add_comment(program.offset(), "output group by row subroutine start");
-    program.emit_insn(Insn::IfPos {
-        reg: registers.reg_data_in_acc_flag,
-        target_pc: labels.label_agg_final,
-        decrement_by: 0,
-    });
+        // Only output a row if there's data in the accumulator
+        program.add_comment(program.offset(), "output group by row subroutine start");
+        // If no data, return without outputting a row. The output of the row
+        // of a group with data starts after this part.
+        Scope::new(program).run(SkipWhenSet(registers.data_in_acc).over(|cx| {
+            cx.seam_program()
+                .preassign_label_to_next_insn(labels.label_group_by_end_without_emitting_row);
+            // SELECT DISTINCT also jumps here if there is a duplicate.
+            if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
+                let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
+                cx.seam_program()
+                    .preassign_label_to_next_insn(distinct_ctx.label_on_conflict);
+            }
+            cx.run(Return(registers.acc_output));
+        }));
+        // Finalize aggregate values for output
+        for (i, agg) in plan.aggregates.iter().enumerate() {
+            let agg_start_reg = t_ctx
+                .reg_agg_start
+                .expect("aggregate registers must be initialized");
+            let agg_result_reg = agg_start_reg + i;
+            emit_aggregate_final(
+                program,
+                &plan.table_references,
+                agg,
+                agg_result_reg,
+                &t_ctx.resolver,
+            )?;
+            t_ctx.resolver.cache_aggregate_reg(
+                std::borrow::Cow::Owned(agg.original_expr.clone()),
+                agg_result_reg,
+            );
+        }
 
-    // If no data, return without outputting a row
-    program.preassign_label_to_next_insn(labels.label_group_by_end_without_emitting_row);
-    // SELECT DISTINCT also jumps here if there is a duplicate.
-    if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
-        let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
-        program.preassign_label_to_next_insn(distinct_ctx.label_on_conflict);
-    }
-    program.emit_insn(Insn::Return {
-        return_reg: registers.reg_subrtn_acc_output_return_offset,
-        can_fallthrough: false,
-    });
+        t_ctx.resolver.enable_expr_to_reg_cache();
 
-    // Resolve the label for the start of the group by output row subroutine
-    program.preassign_label_to_next_insn(labels.label_agg_final);
-    // Finalize aggregate values for output
-    for (i, agg) in plan.aggregates.iter().enumerate() {
-        let agg_start_reg = t_ctx
-            .reg_agg_start
-            .expect("aggregate registers must be initialized");
-        let agg_result_reg = agg_start_reg + i;
-        emit_aggregate_final(
-            program,
-            &plan.table_references,
-            agg,
-            agg_result_reg,
-            &t_ctx.resolver,
-        )?;
-        t_ctx.resolver.cache_aggregate_reg(
-            std::borrow::Cow::Owned(agg.original_expr.clone()),
-            agg_result_reg,
-        );
-    }
+        // Disable constant optimization within the GROUP BY output subroutine.
+        // Constants hoisted to the init section would cause the IfPos jump
+        // (targeting label_agg_final) to land in the init block, which ends
+        // with Goto back to the start of the program, creating an infinite loop.
+        let span_idx = program.constants_in_place_start();
 
-    t_ctx.resolver.enable_expr_to_reg_cache();
+        if let Some(having) = &group_by.having {
+            emit_non_from_clause_subqueries_for_phase(
+                program,
+                &t_ctx.resolver,
+                non_from_clause_subqueries,
+                &plan.join_order,
+                Some(&plan.table_references),
+                SubqueryEvalPhase::GroupedOutput,
+                |subquery| matches!(subquery.origin, SubqueryOrigin::SelectHaving),
+            )?;
 
-    // Disable constant optimization within the GROUP BY output subroutine.
-    // Constants hoisted to the init section would cause the IfPos jump
-    // (targeting label_agg_final) to land in the init block, which ends
-    // with Goto back to the start of the program, creating an infinite loop.
-    let span_idx = program.constants_in_place_start();
+            for expr in having.iter() {
+                let if_true_target = program.allocate_label();
+                translate_condition_expr(
+                    program,
+                    &plan.table_references,
+                    expr,
+                    ConditionMetadata {
+                        jump_if_condition_is_true: false,
+                        jump_target_when_false: labels.label_group_by_end_without_emitting_row,
+                        jump_target_when_true: if_true_target,
+                        // treat null result has false for now
+                        jump_target_when_null: labels.label_group_by_end_without_emitting_row,
+                    },
+                    &t_ctx.resolver,
+                )?;
+                program.preassign_label_to_next_insn(if_true_target);
+            }
+        }
 
-    if let Some(having) = &group_by.having {
         emit_non_from_clause_subqueries_for_phase(
             program,
             &t_ctx.resolver,
@@ -1139,101 +1002,67 @@ pub fn group_by_emit_row_phase<'a>(
             &plan.join_order,
             Some(&plan.table_references),
             SubqueryEvalPhase::GroupedOutput,
-            |subquery| matches!(subquery.origin, SubqueryOrigin::SelectHaving),
+            |subquery| !matches!(subquery.origin, SubqueryOrigin::SelectHaving),
         )?;
 
-        for expr in having.iter() {
-            let if_true_target = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &plan.table_references,
-                expr,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: labels.label_group_by_end_without_emitting_row,
-                    jump_target_when_true: if_true_target,
-                    // treat null result has false for now
-                    jump_target_when_null: labels.label_group_by_end_without_emitting_row,
-                },
-                &t_ctx.resolver,
-            )?;
-            program.preassign_label_to_next_insn(if_true_target);
+        match plan.order_by.is_empty() {
+            true => {
+                emit_select_result(
+                    program,
+                    &t_ctx.resolver,
+                    plan,
+                    Some(labels.label_group_by_end.seam_to_label()),
+                    Some(labels.label_group_by_end_without_emitting_row),
+                    t_ctx.reg_nonagg_emit_once_flag,
+                    t_ctx.reg_offset,
+                    t_ctx.reg_result_cols_start.unwrap(),
+                    t_ctx.limit_ctx,
+                )?;
+            }
+            false => {
+                EmitOrderBy::sorter_insert(program, t_ctx, plan)?;
+            }
         }
-    }
-
-    emit_non_from_clause_subqueries_for_phase(
-        program,
-        &t_ctx.resolver,
-        non_from_clause_subqueries,
-        &plan.join_order,
-        Some(&plan.table_references),
-        SubqueryEvalPhase::GroupedOutput,
-        |subquery| !matches!(subquery.origin, SubqueryOrigin::SelectHaving),
-    )?;
-
-    match plan.order_by.is_empty() {
-        true => {
-            emit_select_result(
-                program,
-                &t_ctx.resolver,
-                plan,
-                Some(labels.label_group_by_end),
-                Some(labels.label_group_by_end_without_emitting_row),
-                t_ctx.reg_nonagg_emit_once_flag,
-                t_ctx.reg_offset,
-                t_ctx.reg_result_cols_start.unwrap(),
-                t_ctx.limit_ctx,
-            )?;
-        }
-        false => {
-            EmitOrderBy::sorter_insert(program, t_ctx, plan)?;
-        }
-    }
-    program.constant_spans_invalidate_after(span_idx);
-
-    program.emit_insn(Insn::Return {
-        return_reg: registers.reg_subrtn_acc_output_return_offset,
-        can_fallthrough: false,
-    });
+        program.constant_spans_invalidate_after(span_idx);
+        Ok(())
+    }))?;
 
     // Subroutine to clear accumulators for a new group
     program.add_comment(program.offset(), "clear accumulator subroutine start");
-    program.preassign_label_to_next_insn(labels.label_subrtn_acc_clear);
-    let start_reg = registers.reg_non_aggregate_exprs_acc;
+    Scope::new(program).run(registers.acc_clear.body(Entry::CalledOnly, |cx| {
+        let program = cx.seam_program();
+        let start_reg = registers.reg_non_aggregate_exprs_acc;
 
-    // Reset all accumulator registers to NULL
-    program.emit_insn(Insn::Null {
-        dest: start_reg,
-        dest_end: Some(
-            start_reg + t_ctx.non_aggregate_expressions.len() + plan.aggregates.len() - 1,
-        ),
-    });
-
-    // Clear hash tables for distinct aggregates
-    plan.aggregates
-        .iter()
-        .filter_map(|agg| {
-            if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
-                Some(ctx)
-            } else {
-                None
-            }
-        })
-        .for_each(|ctx| {
-            let ctx = ctx
-                .as_ref()
-                .expect("distinct aggregate context not populated");
-            ctx.emit_reset(program);
+        // Reset all accumulator registers to NULL
+        program.emit_insn(Insn::Null {
+            dest: start_reg,
+            dest_end: Some(
+                start_reg + t_ctx.non_aggregate_expressions.len() + plan.aggregates.len() - 1,
+            ),
         });
 
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: registers.reg_data_in_acc_flag,
-    });
-    program.emit_insn(Insn::Return {
-        return_reg: registers.reg_subrtn_acc_clear_return_offset,
-        can_fallthrough: false,
-    });
-    program.preassign_label_to_next_insn(labels.label_group_by_end);
+        // Clear hash tables for distinct aggregates
+        plan.aggregates
+            .iter()
+            .filter_map(|agg| {
+                if let Distinctness::Distinct { ctx, .. } = &agg.distinctness {
+                    Some(ctx)
+                } else {
+                    None
+                }
+            })
+            .for_each(|ctx| {
+                let ctx = ctx
+                    .as_ref()
+                    .expect("distinct aggregate context not populated");
+                ctx.emit_reset(program);
+            });
+        cx.run(SetFlag {
+            flag: registers.data_in_acc,
+            to: false,
+        });
+    }));
+
+    Scope::new(program).run(PlaceTarget(labels.label_group_by_end));
     Ok(())
 }

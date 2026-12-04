@@ -6,6 +6,11 @@ use crate::dialect::{
     RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::index_build::{BuildIndex, Target};
+use crate::ops::schema_change::{CookieFlag, SetSchemaCookie};
+use crate::ops::schema_memory::ChangeSchemaInMemory;
+use crate::ops::validate::{Then, WhenTableHasRows};
+use crate::ops::Scope;
 use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
@@ -13,7 +18,6 @@ use crate::types::StrictType;
 use crate::{turso_assert_eq, turso_assert_ne, SymbolTable};
 
 use super::{
-    index::emit_refill_index,
     planner::ROWID_STRS,
     schema::{self, check_column_type, validate_default_expr},
 };
@@ -44,7 +48,7 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, AddColumnData, Insn, RegisterOrLiteral},
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -283,15 +287,10 @@ fn emit_halt_if_table_has_rows(
     database_id: usize,
     message: &str,
 ) -> Result<()> {
-    emit_if_table_has_rows(program, original_btree, database_id, |program| {
-        program.emit_insn(Insn::Halt {
-            constraint_info: None,
-            err_code: 1,
-            description: message.to_string(),
-            on_error: None,
-            description_reg: None,
-        });
-        Ok(())
+    Scope::new(program).run(WhenTableHasRows {
+        table: original_btree,
+        db: database_id,
+        then: Then::Halt(message.to_string()),
     })
 }
 
@@ -312,41 +311,16 @@ fn emit_add_column_custom_type_default_check(
         .schema()
         .resolve_type(&column.ty_str, original_btree.is_strict)?;
     if let (Some(default_expr), Some(_)) = (column.default.as_ref(), custom_type) {
-        emit_if_table_has_rows(program, original_btree, database_id, |program| {
-            let default_reg = program.alloc_register();
-            crate::translate::expr::emit_encoded_default(
-                program,
+        Scope::new(program).run(WhenTableHasRows {
+            table: original_btree,
+            db: database_id,
+            then: Then::EncodeDefault {
                 column,
-                default_expr,
-                &original_btree.name.to_ascii_lowercase(),
-                crate::translate::expr::DefaultTarget::Register(default_reg),
+                default: default_expr,
                 resolver,
-            )
+            },
         })?;
     }
-    Ok(())
-}
-
-/// Emits `body` so that it runs only when the table has at least one row.
-fn emit_if_table_has_rows(
-    program: &mut ProgramBuilder,
-    original_btree: &Arc<BTreeTable>,
-    database_id: usize,
-    body: impl FnOnce(&mut ProgramBuilder) -> Result<()>,
-) -> Result<()> {
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(original_btree.clone()));
-    program.emit_insn(Insn::OpenRead {
-        cursor_id,
-        root_page: original_btree.root_page,
-        db: database_id,
-    });
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: skip_label,
-    });
-    body(program)?;
-    program.preassign_label_to_next_insn(skip_label);
     Ok(())
 }
 
@@ -1035,14 +1009,13 @@ pub fn translate_alter_table(
                 )?;
             }
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
 
-            program.emit_insn(Insn::DropColumn {
+            Scope::new(program).run(ChangeSchemaInMemory::DropColumn {
                 db: database_id,
                 namespace: namespace.id,
                 table: btree.name.to_ascii_lowercase(),
@@ -1325,13 +1298,12 @@ pub fn translate_alter_table(
                     statement: input,
                 }),
             )?;
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
-            program.emit_insn(Insn::AddColumn {
+            Scope::new(program).run(ChangeSchemaInMemory::AddColumn {
                 data: Box::new(AddColumnData {
                     db: database_id,
                     namespace: namespace.id,
@@ -1444,28 +1416,24 @@ pub fn translate_alter_table(
             )?;
 
             if let Some(temp_schema_version) = temp_schema_version {
-                program.emit_insn(Insn::SetCookie {
+                Scope::new(program).run(SetSchemaCookie {
                     db: crate::TEMP_DB_ID,
-                    cookie: Cookie::SchemaVersion,
                     value: temp_schema_version as i32 + 1,
-                    p5: 0,
+                    flag: CookieFlag::None,
                 });
             }
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
 
-            program.emit_insn(Insn::RenameTable {
-                data: Box::new(crate::vdbe::insn::RenameTableData {
-                    db: database_id,
-                    namespace: namespace.id,
-                    from: table_name.to_owned(),
-                    to: new_name.to_owned(),
-                }),
+            Scope::new(program).run(ChangeSchemaInMemory::RenameTable {
+                db: database_id,
+                namespace: namespace.id,
+                from: table_name.to_owned(),
+                to: new_name.to_owned(),
             });
         }
         body @ (ast::AlterTableBody::AlterColumn { .. }
@@ -1955,11 +1923,10 @@ pub fn translate_alter_table(
                 .emit(program, &cmd_context, &catalog_cmd)?;
 
             if let Some(temp_schema_version) = temp_schema_version {
-                program.emit_insn(Insn::SetCookie {
+                Scope::new(program).run(SetSchemaCookie {
                     db: crate::TEMP_DB_ID,
-                    cookie: Cookie::SchemaVersion,
                     value: temp_schema_version as i32 + 1,
-                    p5: 0,
+                    flag: CookieFlag::None,
                 });
             }
 
@@ -2026,13 +1993,12 @@ pub fn translate_alter_table(
                 )?;
             }
 
-            program.emit_insn(Insn::SetCookie {
+            Scope::new(program).run(SetSchemaCookie {
                 db: database_id,
-                cookie: Cookie::SchemaVersion,
                 value: schema_version as i32 + 1,
-                p5: 0,
+                flag: CookieFlag::None,
             });
-            program.emit_insn(Insn::AlterColumn {
+            Scope::new(program).run(ChangeSchemaInMemory::AlterColumn {
                 data: Box::new(crate::vdbe::insn::AlterColumnData {
                     db: database_id,
                     namespace: namespace.id,
@@ -2483,17 +2449,13 @@ fn emit_rewrite_table_indexes(
     indexes: &[Arc<Index>],
 ) -> Result<()> {
     for index in indexes {
-        let index_cursor_id = program.alloc_cursor_index(None, index)?;
-        emit_refill_index(
-            program,
+        Scope::new(program).run(BuildIndex {
             resolver,
             namespace,
-            rewritten_table,
+            table: rewritten_table,
             index,
-            index_cursor_id,
-            RegisterOrLiteral::Literal(index.root_page),
-            Some(index.root_page),
-        )?;
+            target: Target::Replace,
+        })?;
     }
     Ok(())
 }
@@ -2756,28 +2718,25 @@ fn translate_rename_virtual_table(
             statement: input,
         }),
     )?;
-    let schema_cur = cmd_context.sqlite_schema_cursor(program);
+    // The statement has always opened sqlite_schema here, also for a
+    // catalog that wrote no row of it.
+    schema::statement_schema_table(program, &cmd_context);
 
     // Bump schema cookie
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
-    program.emit_insn(Insn::RenameTable {
-        data: Box::new(crate::vdbe::insn::RenameTableData {
-            db: database_id,
-            namespace: namespace.id,
-            from: old_name.to_owned(),
-            to: new_name_norm,
-        }),
+    Scope::new(program).run(ChangeSchemaInMemory::RenameTable {
+        db: database_id,
+        namespace: namespace.id,
+        from: old_name.to_owned(),
+        to: new_name_norm,
     });
 
-    program.emit_insn(Insn::Close {
-        cursor_id: schema_cur,
-    });
+    cmd_context.close_sqlite_schema_cursor(program);
     program.emit_insn(Insn::Close {
         cursor_id: vtab_cur,
     });

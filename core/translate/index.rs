@@ -1,15 +1,16 @@
 use crate::alloc::{TryClone, TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, QualifiedName, SortOrder, SortedColumn, TableInternalId};
 use crate::dialect::{CatalogCmd, CmdContext, CreateIndex, DropIndex};
-use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::function::Func;
 use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
+use crate::ops::index_build::{BuildIndex, NewIndexStorage, Target};
+use crate::ops::schema_change::{CookieFlag, DestroyBtree, ReloadSchemaRows, SetSchemaCookie};
+use crate::ops::schema_memory::ChangeSchemaInMemory;
+use crate::ops::Scope;
 use crate::schema::ident::Ident;
-use crate::schema::{
-    Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
-};
+use crate::schema::{Column, GeneratedType, Schema, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES};
 use crate::sync::Arc;
 use crate::translate::{
     catalog::CatalogContext,
@@ -17,26 +18,17 @@ use crate::translate::{
     emitter::Resolver,
     expr::expr_type::{column_type, type_of, type_ordering, ExprType, TypeEnv},
     expr::{
-        bind_self_reference, emit_stored_column, emit_table_column, translate_condition_expr,
-        translate_expr, unwrap_parens, walk_expr, walk_expr_mut, ConditionMetadata, SelfReference,
-        WalkControl,
+        bind_self_reference, unwrap_parens, walk_expr, walk_expr_mut, SelfReference, WalkControl,
     },
-    insert::format_unique_violation_desc,
-    plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
 };
 use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
-use crate::vdbe::builder::{CursorKey, ProgramBuilderOpts, SelfTableContext};
-use crate::vdbe::insn::{to_u32, ClearBtreeCount, Cookie};
+use crate::vdbe::builder::ProgramBuilderOpts;
 use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
-    schema::{BTreeTable, Index, IndexColumn, PseudoCursorType, SchemaObjectType},
-    storage::pager::CreateBTreeFlags,
+    schema::{BTreeTable, Index, IndexColumn, SchemaObjectType},
     util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
-    vdbe::{
-        builder::{CursorType, ProgramBuilder},
-        insn::{IdxInsertFlags, Insn, RegisterOrLiteral, SorterOpenData},
-    },
+    vdbe::{builder::ProgramBuilder, insn::Insn},
 };
 use rustc_hash::FxHashMap as HashMap;
 
@@ -368,23 +360,10 @@ pub fn translate_create_index(
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     cmd_context.alloc_sqlite_schema_cursor(program);
 
-    // Create a new B-Tree and store the root page index in a register
-    let root_page_reg = program.alloc_register();
-    let index_cursor_id = program.alloc_cursor_index(None, &idx)?;
-    if idx.index_method.is_some() && !idx.is_backing_btree_index() {
-        program.emit_insn(Insn::IndexMethodCreate {
-            db: database_id,
-            cursor_id: index_cursor_id,
-        });
-        // index method sqlite_schema row always has root_page equals to zero in the schema (same as virtual tables)
-        program.emit_int(0, root_page_reg);
-    } else {
-        program.emit_insn(Insn::CreateBtree {
-            db: database_id,
-            root: root_page_reg,
-            flags: CreateBTreeFlags::new_index(),
-        });
-    }
+    let storage = Scope::new(program).run(NewIndexStorage {
+        db: database_id,
+        index: &idx,
+    })?;
 
     resolver.catalog.dialect.catalog().emit(
         program,
@@ -397,27 +376,23 @@ pub fn translate_create_index(
             written_table: &original_tbl_name,
             declared_table: tbl.name.as_str(),
             statement: &written_stmt,
-            root_reg: root_page_reg,
+            root: storage.root(),
         }),
     )?;
 
-    emit_refill_index(
-        program,
+    Scope::new(program).run(BuildIndex {
         resolver,
         namespace,
-        &tbl,
-        &idx,
-        index_cursor_id,
-        RegisterOrLiteral::Register(root_page_reg),
-        None,
-    )?;
+        table: &tbl,
+        index: &idx,
+        target: Target::New(&storage),
+    })?;
 
     let current_schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: current_schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
     // Parse the schema table to get the index root page and add new index to Schema
     // The row of the index has the name as the statement wrote it.
@@ -425,10 +400,10 @@ pub fn translate_create_index(
         &resolver.mangle_name(namespace, original_idx_name.name.as_str()),
     );
     let parse_schema_where_clause = format!("name = '{escaped_idx_name}' AND type = 'index'");
-    program.emit_insn(Insn::ParseSchema {
+    Scope::new(program).run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(parse_schema_where_clause),
-        trigger_target_database_id: None,
+        filter: Some(parse_schema_where_clause),
+        trigger_target_db: None,
     });
     cmd_context.close_sqlite_schema_cursor(program);
 
@@ -463,333 +438,6 @@ fn stored_index_of_namespace(
             ast::Name::exact(bare_tbl_name.to_string()),
         ))
     })
-}
-
-/// Emits the bytecode that rebuilds `idx` from a full scan of `tbl`.
-///
-/// `CREATE INDEX` calls this with a newly allocated root page. `REINDEX` calls it with
-/// `clear_existing_root` so the existing b-tree is emptied only after all replacement
-/// records have been collected and sorted. Statement journaling is therefore required
-/// around REINDEX callers so any later refill error restores the original index b-tree.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_refill_index(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    namespace: NamespaceRef,
-    tbl: &Arc<BTreeTable>,
-    idx: &Arc<Index>,
-    index_cursor_id: usize,
-    index_root_page: RegisterOrLiteral<i64>,
-    clear_existing_root: Option<i64>,
-) -> crate::Result<()> {
-    let table_ref = program.table_reference_counter.next();
-    let table_cursor_id = program.alloc_cursor_id_keyed(
-        CursorKey::table(table_ref),
-        CursorType::BTreeTable(tbl.clone()),
-    );
-    let sorter_cursor_id = program.alloc_cursor_id(CursorType::Sorter);
-    let pseudo_cursor_id = program.alloc_cursor_id(CursorType::Pseudo(PseudoCursorType {
-        column_count: tbl.columns().len(),
-    }));
-    let columns = &idx.columns;
-    let tbl_name = tbl.name.to_ascii_lowercase();
-
-    let mut table_references = TableReferences::new(
-        vec![JoinedTable {
-            op: Operation::Scan(Scan::BTreeTable {
-                iter_dir: IterationDirection::Forwards,
-                index: None,
-            }),
-            unmatched_right_rows_plan: None,
-            table: Table::BTree(tbl.clone()),
-            identifier: tbl_name,
-            has_alias: false,
-            internal_id: table_ref,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-        }],
-        vec![],
-    );
-    let where_clause = match &idx.where_clause {
-        Some(where_clause) => {
-            let mut where_clause = where_clause.as_ref().clone();
-            bind_self_reference(
-                &mut where_clause,
-                &Table::BTree(tbl.clone()),
-                table_ref,
-                namespace,
-                SelfReference::PartialIndexWhere,
-                resolver,
-            )?;
-            Some(where_clause)
-        }
-        None => None,
-    };
-
-    if idx
-        .index_method
-        .as_ref()
-        .is_some_and(|m| !m.definition().backing_btree)
-    {
-        program.emit_insn(Insn::OpenRead {
-            cursor_id: table_cursor_id,
-            root_page: tbl.root_page,
-            db: namespace.database_id,
-        });
-
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: index_cursor_id,
-            root_page: index_root_page,
-            db: namespace.database_id,
-        });
-
-        let loop_start_label = program.allocate_label();
-        let loop_end_label = program.allocate_label();
-        program.emit_insn(Insn::Rewind {
-            cursor_id: table_cursor_id,
-            pc_if_empty: loop_end_label,
-        });
-        program.preassign_label_to_next_insn(loop_start_label);
-
-        let mut skip_row_label = None;
-        if let Some(where_clause) = where_clause {
-            let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &table_references,
-                &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
-                resolver,
-            )?;
-            program.preassign_label_to_next_insn(condition_true_label);
-            skip_row_label = Some(label);
-        }
-
-        let start_reg = program.alloc_registers(columns.len() + 1);
-        for (i, col) in columns.iter().enumerate() {
-            emit_index_column_value_from_cursor(
-                program,
-                resolver,
-                &mut table_references,
-                table_cursor_id,
-                tbl,
-                col,
-                start_reg + i,
-            )?;
-        }
-        let rowid_reg = start_reg + columns.len();
-        program.emit_insn(Insn::RowId {
-            cursor_id: table_cursor_id,
-            dest: rowid_reg,
-        });
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(start_reg),
-            count: to_u32(columns.len() + 1),
-            dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.as_str().to_string()),
-            affinity_str: None,
-        });
-
-        program.emit_insn(Insn::IdxInsert {
-            cursor_id: index_cursor_id,
-            record_reg,
-            unpacked_start: Some(start_reg),
-            unpacked_count: Some((columns.len() + 1) as u32),
-            flags: IdxInsertFlags::new().use_seek(false),
-        });
-
-        if let Some(skip_row_label) = skip_row_label {
-            program.preassign_label_to_next_insn(skip_row_label);
-        }
-        program.emit_insn(Insn::Next {
-            cursor_id: table_cursor_id,
-            pc_if_next: loop_start_label,
-            fullscan: false,
-            is_index: false,
-        });
-        program.preassign_label_to_next_insn(loop_end_label);
-    } else {
-        let order_collations_nulls = idx
-            .columns
-            .iter()
-            .map(|c| (c.order, c.collation.clone(), c.nulls_order))
-            .try_collect()?;
-        program.emit_insn(Insn::SorterOpen {
-            data: Box::new(SorterOpenData {
-                cursor_id: sorter_cursor_id,
-                columns: columns.len(),
-                order_collations_nulls,
-            }),
-        });
-        // SorterData moves each sorted record into the pseudo cursor's
-        // content register; the two must name the same register.
-        let content_reg = program.alloc_register();
-        program.emit_insn(Insn::OpenPseudo {
-            cursor_id: pseudo_cursor_id,
-            content_reg,
-            num_fields: columns.len() + 1,
-        });
-
-        program.emit_insn(Insn::OpenRead {
-            cursor_id: table_cursor_id,
-            root_page: tbl.root_page,
-            db: namespace.database_id,
-        });
-
-        let loop_start_label = program.allocate_label();
-        let loop_end_label = program.allocate_label();
-        program.emit_insn(Insn::Rewind {
-            cursor_id: table_cursor_id,
-            pc_if_empty: loop_end_label,
-        });
-        program.preassign_label_to_next_insn(loop_start_label);
-
-        let mut skip_row_label = None;
-        if let Some(where_clause) = where_clause {
-            let label = program.allocate_label();
-            let condition_true_label = program.allocate_label();
-            translate_condition_expr(
-                program,
-                &table_references,
-                &where_clause,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_false: label,
-                    jump_target_when_true: condition_true_label,
-                    jump_target_when_null: label,
-                },
-                resolver,
-            )?;
-            program.preassign_label_to_next_insn(condition_true_label);
-            skip_row_label = Some(label);
-        }
-
-        let start_reg = program.alloc_registers(columns.len() + 1);
-        for (i, col) in columns.iter().enumerate() {
-            emit_index_column_value_from_cursor(
-                program,
-                resolver,
-                &mut table_references,
-                table_cursor_id,
-                tbl,
-                col,
-                start_reg + i,
-            )?;
-        }
-        let rowid_reg = start_reg + columns.len();
-        program.emit_insn(Insn::RowId {
-            cursor_id: table_cursor_id,
-            dest: rowid_reg,
-        });
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(start_reg),
-            count: to_u32(columns.len() + 1),
-            dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.as_str().to_string()),
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::SorterInsert {
-            cursor_id: sorter_cursor_id,
-            record_reg,
-        });
-
-        if let Some(skip_row_label) = skip_row_label {
-            program.preassign_label_to_next_insn(skip_row_label);
-        }
-        program.emit_insn(Insn::Next {
-            cursor_id: table_cursor_id,
-            pc_if_next: loop_start_label,
-            fullscan: false,
-            is_index: false,
-        });
-        program.preassign_label_to_next_insn(loop_end_label);
-
-        if let Some(root) = clear_existing_root {
-            program.emit_insn(Insn::ClearBtree {
-                db: namespace.database_id,
-                root,
-                count: ClearBtreeCount::Nothing,
-            });
-        }
-        program.emit_insn(Insn::OpenWrite {
-            cursor_id: index_cursor_id,
-            root_page: index_root_page,
-            db: namespace.database_id,
-        });
-
-        let sorted_loop_start = program.allocate_label();
-        let sorted_loop_end = program.allocate_label();
-
-        program.emit_insn(Insn::SorterSort {
-            cursor_id: sorter_cursor_id,
-            pc_if_empty: sorted_loop_end,
-        });
-
-        if idx.unique {
-            let goto_label = program.allocate_label();
-            let label_after_sorter_compare = program.allocate_label();
-            program.preassign_label_to_next_insn(goto_label);
-            program.emit_insn(Insn::Goto {
-                target_pc: label_after_sorter_compare,
-            });
-            program.preassign_label_to_next_insn(sorted_loop_start);
-            program.emit_insn(Insn::SorterCompare {
-                cursor_id: sorter_cursor_id,
-                sorted_record_reg: content_reg,
-                num_regs: columns.len(),
-                pc_when_nonequal: goto_label,
-            });
-            program.emit_insn(Insn::Halt {
-                constraint_info: None,
-                err_code: SQLITE_CONSTRAINT_UNIQUE,
-                description: format_unique_violation_desc(tbl, idx),
-                on_error: None,
-                description_reg: None,
-            });
-            program.preassign_label_to_next_insn(label_after_sorter_compare);
-        } else {
-            program.preassign_label_to_next_insn(sorted_loop_start);
-        }
-
-        program.emit_insn(Insn::SorterData {
-            pseudo_cursor: pseudo_cursor_id,
-            cursor_id: sorter_cursor_id,
-            dest_reg: content_reg,
-        });
-
-        program.emit_insn(Insn::SeekEnd {
-            cursor_id: index_cursor_id,
-        });
-        program.emit_insn(Insn::IdxInsert {
-            cursor_id: index_cursor_id,
-            record_reg: content_reg,
-            unpacked_start: None,
-            unpacked_count: None,
-            flags: IdxInsertFlags::new().use_seek(false),
-        });
-        program.emit_insn(Insn::SorterNext {
-            cursor_id: sorter_cursor_id,
-            pc_if_next: sorted_loop_start,
-        });
-        program.preassign_label_to_next_insn(sorted_loop_end);
-    }
-
-    program.close_cursors(&[sorter_cursor_id, table_cursor_id, index_cursor_id]);
-    Ok(())
 }
 
 type ReindexTarget = (NamespaceRef, Arc<BTreeTable>, Arc<Index>);
@@ -843,17 +491,13 @@ pub fn translate_reindex(
         if !table.has_rowid {
             bail_parse_error!("REINDEX on WITHOUT ROWID tables is not supported");
         }
-        let index_cursor_id = program.alloc_cursor_index(None, &index)?;
-        emit_refill_index(
-            program,
+        Scope::new(program).run(BuildIndex {
             resolver,
             namespace,
-            &table,
-            &index,
-            index_cursor_id,
-            RegisterOrLiteral::Literal(index.root_page),
-            Some(index.root_page),
-        )?;
+            table: &table,
+            index: &index,
+            target: Target::Replace,
+        })?;
     }
 
     Ok(())
@@ -1291,61 +935,6 @@ fn resolve_index_column<'a>(
     Some((pos, column_name, column))
 }
 
-fn emit_index_column_value_from_cursor(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    table_references: &mut TableReferences,
-    table_cursor_id: usize,
-    table: &BTreeTable,
-    idx_col: &IndexColumn,
-    dest_reg: usize,
-) -> crate::Result<()> {
-    let target = table_references
-        .joined_tables()
-        .first()
-        .expect("CREATE INDEX reads one table");
-    let table_ref_id = target.internal_id;
-    if let Some(expr) = idx_col.expression() {
-        let mut expr = expr.clone();
-        bind_self_reference(
-            &mut expr,
-            &target.table,
-            table_ref_id,
-            target.namespace,
-            SelfReference::IndexExpression,
-            resolver,
-        )?;
-        let self_table_context = SelfTableContext::ForSelect {
-            table_ref_id,
-            referenced_tables: table_references.clone(),
-        };
-        resolver.with_self_table_context(program, Some(&self_table_context), |program, _| {
-            translate_expr(program, Some(table_references), &expr, dest_reg, resolver)?;
-            Ok(())
-        })?;
-    } else if table.columns()[idx_col.pos_in_table].is_virtual_generated() {
-        emit_table_column(
-            program,
-            table_cursor_id,
-            table_ref_id,
-            table_references,
-            &table.columns()[idx_col.pos_in_table],
-            idx_col.pos_in_table,
-            dest_reg,
-            resolver,
-        )?;
-    } else {
-        emit_stored_column(
-            program,
-            table_cursor_id,
-            idx_col.pos_in_table,
-            dest_reg,
-            resolver,
-        )?;
-    }
-    Ok(())
-}
-
 pub fn resolve_index_method_parameters(
     parameters: Vec<(crate::ast::Name, Box<Expr>)>,
 ) -> crate::Result<HashMap<String, crate::Value>> {
@@ -1445,11 +1034,10 @@ pub fn translate_drop_index(
     )?;
 
     let current_schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: current_schema_version as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     let index = maybe_index.unwrap();
@@ -1461,16 +1049,14 @@ pub fn translate_drop_index(
         });
     } else {
         // Destroy index btree
-        program.emit_insn(Insn::Destroy {
+        Scope::new(program).run(DestroyBtree {
             db: database_id,
             root: index.root_page,
-            former_root_reg: 0,
-            is_temp: 0,
         });
     }
 
     // Remove from the Schema any mention of the index
-    program.emit_insn(Insn::DropIndex {
+    Scope::new(program).run(ChangeSchemaInMemory::DropIndex {
         index: index.clone(),
         db: database_id,
         namespace: namespace.id,

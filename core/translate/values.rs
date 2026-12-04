@@ -1,9 +1,12 @@
+use crate::ops::{
+    coroutine::{BeginRows, Co, Coroutine, KeepRow, YieldRow},
+    state::{Counter, SkipOffsetRow},
+    Opens, Scope, Target, Vals,
+};
 use crate::translate::emitter::TranslateCtx;
 use crate::translate::expr::{translate_expr_no_constant_opt, NoConstantOptReason};
 use crate::translate::plan::{QueryDestination, SelectPlan};
-use crate::translate::result_row::{
-    emit_columns_to_destination, emit_offset, emit_result_row_and_limit,
-};
+use crate::translate::result_row::{emit_columns_to_destination, emit_result_row_and_limit};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{to_u32, IdxInsertFlags, InsertFlags, Insn};
 use crate::vdbe::BranchOffset;
@@ -21,9 +24,12 @@ pub fn emit_values(
 
     let reg_result_cols_start = match plan.query_destination {
         QueryDestination::ResultRows => emit_toplevel_values(program, plan, t_ctx)?,
-        QueryDestination::CoroutineYield { yield_reg, .. } => {
-            emit_values_in_subquery(program, plan, t_ctx, yield_reg)?
-        }
+        QueryDestination::CoroutineYield { yield_reg, .. } => emit_values_in_subquery(
+            program,
+            plan,
+            t_ctx,
+            Co::seam_from_yield_register(yield_reg),
+        )?,
         QueryDestination::EphemeralIndex { .. } => emit_toplevel_values(program, plan, t_ctx)?,
         QueryDestination::EphemeralTable { .. } => emit_toplevel_values(program, plan, t_ctx)?,
         QueryDestination::RecursiveCteQueue { .. } => emit_toplevel_values(program, plan, t_ctx)?,
@@ -51,7 +57,7 @@ fn emit_values_when_single_row(
     t_ctx: &mut TranslateCtx,
 ) -> Result<usize> {
     let end_label = program.allocate_label();
-    emit_offset(program, end_label, t_ctx.reg_offset);
+    skip_offset_row(program, t_ctx, Target::seam_from_label(end_label));
     let first_row = &plan.values[0];
     let row_len = first_row.len();
     let start_reg = if let Some(reg) = t_ctx.reg_result_cols_start {
@@ -83,64 +89,52 @@ fn emit_toplevel_values(
     plan: &SelectPlan,
     t_ctx: &mut TranslateCtx,
 ) -> Result<usize> {
-    let yield_reg = program.alloc_register();
-    let definition_label = program.allocate_label();
-    let start_offset_label = program.allocate_label();
-    program.emit_insn(Insn::InitCoroutine {
-        yield_reg,
-        jump_on_definition: definition_label,
-        start_offset: start_offset_label,
-    });
-    program.preassign_label_to_next_insn(start_offset_label);
+    let (start_reg, producer) = Scope::new(program).run(Coroutine::new(|cx, definition| {
+        emit_values_in_subquery(cx.seam_program(), plan, t_ctx, definition.co())
+    }));
+    let start_reg = start_reg?;
 
-    let start_reg = emit_values_in_subquery(program, plan, t_ctx, yield_reg)?;
-
-    program.emit_insn(Insn::EndCoroutine { yield_reg });
-    program.preassign_label_to_next_insn(definition_label);
-
-    program.emit_insn(Insn::InitCoroutine {
-        yield_reg,
-        jump_on_definition: BranchOffset::Offset(0),
-        start_offset: start_offset_label,
-    });
+    // The code that sends a row on jumps to this label when the LIMIT is
+    // reached.
     let end_label = program.allocate_label();
-    let yield_label = program.allocate_label();
-    program.preassign_label_to_next_insn(yield_label);
-    program.emit_insn(Insn::Yield {
-        yield_reg,
-        end_offset: end_label,
-        subtype_clear_start_reg: 0,
-        subtype_clear_count: 0,
-    });
-
-    let goto_label = program.allocate_label();
-    emit_offset(program, goto_label, t_ctx.reg_offset);
-    let row_len = plan.values[0].len();
-    let copy_start_reg = program.alloc_registers(row_len);
-    for i in 0..row_len {
-        program.emit_insn(Insn::Copy {
-            src_reg: start_reg + i,
-            dst_reg: copy_start_reg + i,
-            extra_amount: 0,
+    let rows = BeginRows {
+        from: producer,
+        end: Target::seam_from_label(end_label),
+    };
+    let copy_start_reg = Scope::new(program).run(rows.with(|cx, rows| -> Result<usize> {
+        let program = cx.seam_program();
+        skip_offset_row(program, t_ctx, rows.next_row());
+        let row_len = plan.values[0].len();
+        // The caller reads the result of the query in these registers.
+        let copy_start_reg = program.alloc_registers(row_len);
+        Scope::new(program).run(KeepRow {
+            from: Vals::seam_from_registers(start_reg, row_len),
+            into: Vals::seam_from_registers(copy_start_reg, row_len),
         });
-    }
-
-    emit_values_to_destination(program, plan, t_ctx, copy_start_reg, row_len, end_label)?;
-
-    program.preassign_label_to_next_insn(goto_label);
-    program.emit_insn(Insn::Goto {
-        target_pc: yield_label,
-    });
+        emit_values_to_destination(program, plan, t_ctx, copy_start_reg, row_len, end_label)?;
+        Ok(copy_start_reg)
+    }))?;
     program.preassign_label_to_next_insn(end_label);
 
     Ok(copy_start_reg)
+}
+
+/// Counts the current row against the OFFSET of the query, if it has one.
+/// A row that the OFFSET skips continues at `to`.
+fn skip_offset_row(program: &mut ProgramBuilder, t_ctx: &TranslateCtx, to: Target) {
+    if let Some(offset_reg) = t_ctx.reg_offset {
+        Scope::new(program).run(SkipOffsetRow {
+            offset: Counter::seam_from_register(offset_reg),
+            to,
+        });
+    }
 }
 
 fn emit_values_in_subquery(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     t_ctx: &mut TranslateCtx,
-    yield_reg: usize,
+    co: Co,
 ) -> Result<usize> {
     let row_len = plan.values[0].len();
     let start_reg = if let Some(reg) = t_ctx.reg_result_cols_start {
@@ -165,11 +159,9 @@ fn emit_values_in_subquery(
                 NoConstantOptReason::RegisterReuse,
             )?;
         }
-        program.emit_insn(Insn::Yield {
-            yield_reg,
-            end_offset: BranchOffset::Offset(0),
-            subtype_clear_start_reg: start_reg,
-            subtype_clear_count: row_len,
+        Scope::new(program).run(YieldRow {
+            co,
+            row: Vals::seam_from_registers(start_reg, row_len),
         });
     }
 
@@ -198,11 +190,9 @@ fn emit_values_to_destination(
             }
         }
         QueryDestination::CoroutineYield { yield_reg, .. } => {
-            program.emit_insn(Insn::Yield {
-                yield_reg: *yield_reg,
-                end_offset: BranchOffset::Offset(0),
-                subtype_clear_start_reg: start_reg,
-                subtype_clear_count: row_len,
+            Scope::new(program).run(YieldRow {
+                co: Co::seam_from_yield_register(*yield_reg),
+                row: Vals::seam_from_registers(start_reg, row_len),
             });
         }
         QueryDestination::EphemeralIndex { .. } => {

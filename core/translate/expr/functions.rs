@@ -1,5 +1,9 @@
 use super::*;
 use crate::namespace::NamespaceId;
+use crate::ops::{
+    function_call::{Arguments, CallFunction, CallFunctionOnValues, Computed},
+    Scope, Val, Vals,
+};
 use crate::translate::roles;
 use crate::translate::sequence::emit_sequence_descriptor_literals;
 use crate::vdbe::builder::CursorType;
@@ -44,30 +48,27 @@ pub(super) fn translate_like_base(
                 ast::LikeOperator::Glob => (ScalarFunc::Glob, "GLOB"),
                 _ => unreachable!(),
             };
-            let arg_count = if escape.is_some() { 3 } else { 2 };
             // As in SQLite, `x GLOB y ESCAPE z` is the call glob(y, x, z), so it has
             // the same argument count check as the function.
-            if !func.arities().contains(&(arg_count as i32)) {
+            let arg_count = if escape.is_some() { 3 } else { 2 };
+            if !func.arities().contains(&arg_count) {
                 crate::bail_parse_error!("wrong number of arguments to function {name}()");
             }
-            let start_reg = program.alloc_registers(arg_count);
-            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
-            // translate_expr moves a literal pattern to the init block itself.
-            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            if let Some(escape) = escape {
-                translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
-            }
-            let constant_mask = i32::from(matches!(rhs.as_ref(), ast::Expr::Literal(_)));
-            program.emit_insn(Insn::Function {
-                constant_mask,
-                start_reg: crate::vdbe::insn::to_u32(start_reg),
-                dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
+            Scope::new(program).run(CallFunction::new(
+                FuncCtx {
                     func: Func::Scalar(func),
-                    arg_count,
+                    arg_count: 0,
                     collation: CollationSeq::BINARY,
                 },
-            });
+                Arguments::LikeOperands {
+                    value: lhs,
+                    pattern: rhs,
+                    escape: escape.as_deref(),
+                },
+                Val::seam_from_register(target_register),
+                referenced_tables,
+                resolver,
+            ))?;
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         ast::LikeOperator::Match => {
@@ -85,21 +86,18 @@ pub(super) fn translate_like_base(
             let Some(func) = func else {
                 crate::bail_parse_error!("no such function: regexp");
             };
-            let arg_count = 2;
-            let start_reg = program.alloc_registers(arg_count);
             // regexp(pattern, haystack) — pattern is rhs, haystack is lhs
-            translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(start_reg),
-                dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
+            Scope::new(program).run(CallFunction::new(
+                FuncCtx {
                     func,
-                    arg_count,
+                    arg_count: 0,
                     collation: CollationSeq::BINARY,
                 },
-            });
+                Arguments::ExprRefs(&[rhs, lhs]),
+                Val::seam_from_register(target_register),
+                referenced_tables,
+                resolver,
+            ))?;
         }
     }
 
@@ -117,61 +115,14 @@ pub(super) fn translate_function(
     target_register: usize,
     func_ctx: FuncCtx,
 ) -> Result<usize> {
-    let start_reg = program.alloc_registers(args.len());
-    let mut current_reg = start_reg;
-
-    for arg in args.iter() {
-        translate_expr(program, referenced_tables, arg, current_reg, resolver)?;
-        current_reg += 1;
-    }
-
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(start_reg),
-        dest: crate::vdbe::insn::to_u32(target_register),
-        func: func_ctx,
-    });
-
+    Scope::new(program).run(CallFunction::new(
+        func_ctx,
+        Arguments::Exprs(args),
+        Val::seam_from_register(target_register),
+        referenced_tables,
+        resolver,
+    ))?;
     Ok(target_register)
-}
-
-pub(super) fn wrap_eval_jump_expr(
-    program: &mut ProgramBuilder,
-    insn: Insn,
-    target_register: usize,
-    if_true_label: BranchOffset,
-) {
-    program.emit_insn(Insn::Integer {
-        value: 1, // emit True by default
-        dest: target_register,
-    });
-    program.emit_insn(insn);
-    program.emit_insn(Insn::Integer {
-        value: 0, // emit False if we reach this point (no jump)
-        dest: target_register,
-    });
-    program.preassign_label_to_next_insn(if_true_label);
-}
-
-pub(super) fn wrap_eval_jump_expr_zero_or_null(
-    program: &mut ProgramBuilder,
-    insn: Insn,
-    target_register: usize,
-    if_true_label: BranchOffset,
-    e1_reg: usize,
-    e2_reg: usize,
-) {
-    program.emit_insn(Insn::Integer {
-        value: 1, // emit True by default
-        dest: target_register,
-    });
-    program.emit_insn(insn);
-    program.emit_insn(Insn::ZeroOrNull {
-        rg1: e1_reg,
-        rg2: e2_reg,
-        dest: target_register,
-    });
-    program.preassign_label_to_next_insn(if_true_label);
 }
 
 /// Translate nextval/setval with disk-only backing-table state.
@@ -274,11 +225,13 @@ pub(super) fn translate_sequence_function(
         // Function instruction performs argument validation and writes the
         // user-visible result into target_register. The handler no longer
         // mutates any in-memory atomic.
-        program.emit_insn(Insn::Function {
-            constant_mask: 0,
-            start_reg: crate::vdbe::insn::to_u32(start_reg),
-            dest: crate::vdbe::insn::to_u32(target_register),
-            func: func_ctx,
+        Scope::new(program).run(CallFunctionOnValues {
+            collation: func_ctx.collation,
+            ..CallFunctionOnValues::new(
+                func_ctx.func,
+                Computed::Values(Vals::seam_from_registers(start_reg, args.len())),
+                Val::seam_from_register(target_register),
+            )
         });
 
         let empty_label = program.allocate_label();

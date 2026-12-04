@@ -10,6 +10,10 @@ use crate::dialect::{
     ChosenOperator, Dialect, EngineType, FunctionChoice, OperandType, OperatorChoice,
 };
 use crate::function::Deterministic;
+use crate::ops::{
+    function_call::{CallFunctionOnValues, Computed},
+    Scope, Val, Vals,
+};
 use crate::schema::{OperatorArg, OperatorSignature, BINARY_OPERATORS, PREFIX_OPERATORS};
 use crate::translate::expr::expr_type::{
     dialect_operand_type, same_type_def, sqlite_operand_type, type_of, without_wrappers,
@@ -1027,16 +1031,11 @@ pub(crate) fn emit_operator_call_on_registers(
 }
 
 fn emit_function(program: &mut ProgramBuilder, call: &OperatorCall, start_reg: usize, dest: usize) {
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(start_reg),
-        dest: crate::vdbe::insn::to_u32(dest),
-        func: FuncCtx {
-            func: call.func.clone(),
-            arg_count: call.encode.len(),
-            collation: CollationSeq::BINARY,
-        },
-    });
+    Scope::new(program).run(CallFunctionOnValues::new(
+        call.func.clone(),
+        Computed::Values(Vals::seam_from_registers(start_reg, call.encode.len())),
+        Val::seam_from_register(dest),
+    ));
 }
 
 /// Converts an operand to the type. The column's type parameters are not

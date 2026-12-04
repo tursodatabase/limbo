@@ -1,4 +1,5 @@
 use super::*;
+use crate::ops::{state::SkipWhenNull, Opens, Scope, Val};
 use crate::schema::{ResolvedType, TypeDefKind};
 use crate::types::{Conversion, Representation, StorageClass, StrictType};
 
@@ -651,21 +652,20 @@ fn emit_decode_chain(
     if !resolved.has_decode() {
         return Ok(());
     }
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: skip_label,
-    });
+    // NULL is left as it is.
+    Scope::new(program).run(
+        SkipWhenNull(Val::seam_from_register(reg)).over(|cx| -> Result<()> {
+            let program = cx.seam_program();
 
-    // Apply decode in reverse order (parent/ancestor first, then child)
-    for td in resolved.chain.iter().rev() {
-        if let Some(decode) = td.decode() {
-            emit_conversion(program, td, "DECODE", decode, reg, resolver)?;
-        }
-    }
-
-    program.preassign_label_to_next_insn(skip_label);
-    Ok(())
+            // Apply decode in reverse order (parent/ancestor first, then child)
+            for td in resolved.chain.iter().rev() {
+                if let Some(decode) = td.decode() {
+                    emit_conversion(program, td, "DECODE", decode, reg, resolver)?;
+                }
+            }
+            Ok(())
+        }),
+    )
 }
 
 /// Emit domain constraint checks for CAST(expr AS domain).
@@ -785,27 +785,27 @@ pub(crate) fn emit_store_value(
             resolved.primitive.to_uppercase()
         ),
     };
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: skip_label,
-    });
-    for type_def in &resolved.chain {
-        if let Some(encode) = type_def.encode() {
-            emit_conversion(program, type_def, "ENCODE", encode, reg, resolver)?;
-        }
-        let type_params = match coerce {
-            Coerce::WithArgs(type_params) => type_params,
-            Coerce::Skip => continue,
-        };
-        if let Some(coerce) = coerce_to_run(type_def, type_params) {
-            program.emit_insn(convert.clone());
-            emit_coerce(program, type_def, coerce, reg, type_params, resolver)?;
-        }
-    }
-    program.emit_insn(convert);
-    program.preassign_label_to_next_insn(skip_label);
-    Ok(())
+    // NULL is left as it is.
+    Scope::new(program).run(
+        SkipWhenNull(Val::seam_from_register(reg)).over(|cx| -> Result<()> {
+            let program = cx.seam_program();
+            for type_def in &resolved.chain {
+                if let Some(encode) = type_def.encode() {
+                    emit_conversion(program, type_def, "ENCODE", encode, reg, resolver)?;
+                }
+                let type_params = match coerce {
+                    Coerce::WithArgs(type_params) => type_params,
+                    Coerce::Skip => continue,
+                };
+                if let Some(coerce) = coerce_to_run(type_def, type_params) {
+                    program.emit_insn(convert.clone());
+                    emit_coerce(program, type_def, coerce, reg, type_params, resolver)?;
+                }
+            }
+            program.emit_insn(convert);
+            Ok(())
+        }),
+    )
 }
 
 /// Runs the COERCE of the type of the rowid alias column `column` on the
@@ -958,32 +958,32 @@ fn emit_coerce(
             (param.name.as_str(), arg)
         })
         .collect();
-    let skip_null = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: skip_null,
-    });
-    match coerce {
-        Conversion::Unchanged => {}
-        Conversion::Function(function) => {
-            let params_reg = program.alloc_registers(bindings.len());
-            for (i, (_, arg)) in bindings.iter().enumerate() {
-                translate_expr(program, None, arg, params_reg + i, resolver)?;
+    // NULL is left as it is.
+    Scope::new(program).run(
+        SkipWhenNull(Val::seam_from_register(reg)).over(|cx| -> Result<()> {
+            let program = cx.seam_program();
+            match coerce {
+                Conversion::Unchanged => {}
+                Conversion::Function(function) => {
+                    let params_reg = program.alloc_registers(bindings.len());
+                    for (i, (_, arg)) in bindings.iter().enumerate() {
+                        translate_expr(program, None, arg, params_reg + i, resolver)?;
+                    }
+                    program.emit_insn(Insn::TypeConversion {
+                        function: *function,
+                        reg,
+                        params_reg,
+                        param_count: bindings.len(),
+                        description: format!("{} COERCE", type_def.name),
+                    });
+                }
+                Conversion::Expr(expr) => {
+                    emit_expr_with_bindings(program, expr, reg, reg, &bindings, resolver)?;
+                }
             }
-            program.emit_insn(Insn::TypeConversion {
-                function: *function,
-                reg,
-                params_reg,
-                param_count: bindings.len(),
-                description: format!("{} COERCE", type_def.name),
-            });
-        }
-        Conversion::Expr(expr) => {
-            emit_expr_with_bindings(program, expr, reg, reg, &bindings, resolver)?;
-        }
-    }
-    program.preassign_label_to_next_insn(skip_null);
-    Ok(())
+            Ok(())
+        }),
+    )
 }
 
 /// Translates `expr` with `value` referencing `value_reg` and each name in

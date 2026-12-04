@@ -21,6 +21,14 @@ use std::sync::Arc;
 use crate::ast;
 use crate::bail_parse_error;
 use crate::namespace::{NamespaceId, NamespaceRef, MANGLED_NAME_PREFIX};
+use crate::ops::plain_rows::{OpenPlainTable, PlainTable, Root};
+use crate::ops::schema_change::{CookieFlag, NewBtree, ReloadSchemaRows, SetSchemaCookie};
+use crate::ops::schema_memory::ChangeSchemaInMemory;
+use crate::ops::sequence_rows::{KeepOnlyRow, ReadSequenceRow, WriteSequenceRow};
+use crate::ops::table_storage::{
+    AddRowKeyedByFirstColumn, ClosePlainTable, DestroyBtreeReportingMove,
+};
+use crate::ops::{OpenCursor, Scope, Val, Value};
 use crate::schema::{
     BTreeTable, Sequence, AUTOINCREMENT_SEQ_PREFIX, SEQ_BACKING_TABLE_PREFIX,
     SQLITE_SEQUENCE_TABLE_NAME,
@@ -31,14 +39,14 @@ use crate::translate::expr::functions::{names_mangled_sequence, qualify_sequence
 use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::translate::schema;
 use crate::translate::schema::{
-    emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
-    SchemaEntryType,
+    add_schema_row, emit_delete_sequence_backing_table_row, open_schema_table, SchemaEntryType,
+    SchemaRow,
 };
 use crate::translate::trigger_exec::rewrite_select_expressions;
 use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
-    to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
+    to_u32, AddSequenceData, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral,
 };
 use crate::Connection;
 use crate::Result;
@@ -75,7 +83,7 @@ pub fn emit_sequence_backing_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
-    sqlite_schema_cursor_id: usize,
+    schema_table: &PlainTable,
     seq_name: &str,
     start: i64,
     increment: i64,
@@ -84,24 +92,29 @@ pub fn emit_sequence_backing_table(
     cycle: bool,
 ) -> Result<()> {
     let backing_table_name = sequence_backing_table_name(seq_name);
-    let table_root_reg = emit_create_sequence_btree(program, database_id);
-    emit_schema_entry(
-        program,
-        resolver,
-        sqlite_schema_cursor_id,
+    let cx = &mut Scope::new(program);
+    let table_root = cx.run(NewBtree {
+        db: database_id,
+        flags: CreateBTreeFlags::new_table(),
+    });
+    add_schema_row(
+        cx,
+        schema_table,
         None,
-        SchemaEntryType::Table,
-        &backing_table_name,
-        &backing_table_name,
-        table_root_reg,
-        Some(sequence_backing_table_sql(seq_name)),
+        SchemaRow {
+            entry_type: SchemaEntryType::Table,
+            name: &backing_table_name,
+            tbl_name: &backing_table_name,
+            root_page: Value::Of(table_root),
+            sql: Some(sequence_backing_table_sql(seq_name)),
+        },
     )?;
     emit_sequence_initial_row(
         program,
         resolver,
         database_id,
         seq_name,
-        table_root_reg,
+        table_root,
         start,
         increment,
         min_value,
@@ -110,20 +123,8 @@ pub fn emit_sequence_backing_table(
     )
 }
 
-/// Emits the creation of the B-tree of a sequence's backing table. Returns
-/// the register that holds its root page.
-fn emit_create_sequence_btree(program: &mut ProgramBuilder, database_id: usize) -> usize {
-    let table_root_reg = program.alloc_register();
-    program.emit_insn(Insn::CreateBtree {
-        db: database_id,
-        root: table_root_reg,
-        flags: CreateBTreeFlags::new_table(),
-    });
-    table_root_reg
-}
-
 /// Inserts the initial row into the new backing table of sequence
-/// `seq_name`, whose root page is in `table_root_reg`, and emits the
+/// `seq_name`, whose root page is `table_root`, and emits the
 /// ParseSchema that reads the table's `sqlite_schema` row.
 #[allow(clippy::too_many_arguments)]
 fn emit_sequence_initial_row(
@@ -131,7 +132,7 @@ fn emit_sequence_initial_row(
     resolver: &Resolver,
     database_id: usize,
     seq_name: &str,
-    table_root_reg: usize,
+    table_root: Val,
     start: i64,
     increment: i64,
     min_value: i64,
@@ -148,71 +149,36 @@ fn emit_sequence_initial_row(
         0,
         false,
     )?);
-    let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_btree));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: seq_cursor_id,
-        root_page: RegisterOrLiteral::Register(table_root_reg),
+    let cx = &mut Scope::new(program);
+    let seq_table = cx.run(OpenPlainTable {
+        table: seq_btree,
         db: database_id,
+        root: Root::Of(table_root),
     });
+    // `value` is the INTEGER PRIMARY KEY of the table, so the start value
+    // is the rowid of the row too.
+    cx.run(AddRowKeyedByFirstColumn {
+        table: &seq_table,
+        values: vec![
+            Value::Int(start),
+            // is_called = false
+            Value::Int(0),
+            Value::Int(start),
+            Value::Int(increment),
+            Value::Int(min_value),
+            Value::Int(max_value),
+            Value::Int(if cycle { 1 } else { 0 }),
+        ],
+        reported_as: seq_name.to_string(),
+    });
+    cx.run(ClosePlainTable(seq_table));
 
-    let base_reg = program.alloc_registers(7);
-    program.emit_insn(Insn::Integer {
-        dest: base_reg,
-        value: start,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 1,
-        value: 0, // is_called = false
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 2,
-        value: start,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 3,
-        value: increment,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 4,
-        value: min_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 5,
-        value: max_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 6,
-        value: if cycle { 1 } else { 0 },
-    });
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(base_reg),
-        count: 7,
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    // value is INTEGER PRIMARY KEY (= rowid alias), so use start value as key.
-    program.emit_insn(Insn::Insert {
-        cursor: seq_cursor_id,
-        key_reg: base_reg, // base_reg holds the start value
-        record_reg,
-        flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: seq_name.to_string(),
-    });
-
-    program.emit_insn(Insn::Close {
-        cursor_id: seq_cursor_id,
-    });
-
-    // ParseSchema to add the backing table to Schema.tables
+    // Load the backing table into the in-memory schema.
     let escaped = escape_sql_string_literal(&backing_table_name);
-    program.emit_insn(Insn::ParseSchema {
+    cx.run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(format!("name = '{escaped}'")),
-        trigger_target_database_id: None,
+        filter: Some(format!("name = '{escaped}'")),
+        trigger_target_db: None,
     });
 
     Ok(())
@@ -712,37 +678,13 @@ pub(crate) fn emit_backing_table_compaction(
     seq_name: &str,
     keep_value_reg: usize,
 ) {
-    let skip_label = program.allocate_label();
-    let loop_top_label = program.allocate_label();
-    let skip_delete_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id,
-        pc_if_empty: skip_label,
+    // The callers are the retry loops of nextval and advance_past, which
+    // own the cursor and the register of the new value.
+    Scope::new(program).run(KeepOnlyRow {
+        cursor: OpenCursor::seam_from_cursor_id(cursor_id),
+        table_name: seq_name,
+        keep: Val::seam_from_register(keep_value_reg),
     });
-    program.preassign_label_to_next_insn(loop_top_label);
-    let row_value_reg = program.alloc_register();
-    program.emit_column_or_rowid(cursor_id, 0, row_value_reg);
-    program.emit_insn(Insn::Eq {
-        lhs: row_value_reg,
-        rhs: keep_value_reg,
-        target_pc: skip_delete_label,
-        flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.emit_insn(Insn::Delete {
-        cursor_id,
-        table_name: seq_name.to_string(),
-        // Sequence compaction is internal bookkeeping, not a SQL row change.
-        is_part_of_update: true,
-    });
-    program.preassign_label_to_next_insn(skip_delete_label);
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: loop_top_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(skip_label);
 }
 
 /// Emit bytecode that mirrors a sequence watermark into the
@@ -806,73 +748,15 @@ pub fn emit_sqlite_sequence_row_read(
     value_reg: usize,
     rowid_reg: usize,
 ) {
-    program.emit_insn(Insn::Integer {
-        dest: value_reg,
-        value: 0,
+    // The callers own the cursor and the three registers: the
+    // AUTOINCREMENT code of INSERT, and the rowid watermark of `core/ops`.
+    Scope::new(program).run(ReadSequenceRow {
+        cursor: OpenCursor::seam_from_cursor_id(seq_cursor_id),
+        name: Val::seam_from_register(name_reg),
+        normalized_name: normalized_name_reg.map(Val::seam_from_register),
+        value: Val::seam_from_register(value_reg),
+        rowid: Val::seam_from_register(rowid_reg),
     });
-    program.emit_insn(Insn::Null {
-        dest: rowid_reg,
-        dest_end: None,
-    });
-
-    let loop_start_label = program.allocate_label();
-    let loop_end_label = program.allocate_label();
-    let next_label = program.allocate_label();
-
-    program.emit_insn(Insn::Rewind {
-        cursor_id: seq_cursor_id,
-        pc_if_empty: loop_end_label,
-    });
-    program.preassign_label_to_next_insn(loop_start_label);
-
-    let name_col_reg = program.alloc_register();
-    program.emit_column_or_rowid(seq_cursor_id, 0, name_col_reg);
-    let found_label = program.allocate_label();
-    if let Some(normalized_name_reg) = normalized_name_reg {
-        program.emit_insn(Insn::Eq {
-            lhs: name_col_reg,
-            rhs: normalized_name_reg,
-            target_pc: found_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    }
-    program.emit_insn(Insn::Ne {
-        lhs: name_reg,
-        rhs: name_col_reg,
-        target_pc: next_label,
-        flags: CmpInsFlags::default().jump_if_null(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.preassign_label_to_next_insn(found_label);
-    program.emit_insn(Insn::Copy {
-        src_reg: name_col_reg,
-        dst_reg: name_reg,
-        extra_amount: 0,
-    });
-
-    program.emit_column_or_rowid(seq_cursor_id, 1, value_reg);
-    // SQLite emits AddImm r[seq], 0 here. OP_AddImm always leaves an integer.
-    program.emit_insn(Insn::AddImm {
-        register: value_reg,
-        value: 0,
-    });
-    program.emit_insn(Insn::RowId {
-        cursor_id: seq_cursor_id,
-        dest: rowid_reg,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: loop_end_label,
-    });
-
-    program.preassign_label_to_next_insn(next_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: seq_cursor_id,
-        pc_if_next: loop_start_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(loop_end_label);
 }
 
 /// Emits the bytecode that makes `value_reg` the `seq` of the
@@ -909,94 +793,12 @@ fn emit_sqlite_sequence_row_write_of_table(
     normalized_name: &str,
     value_reg: usize,
 ) {
-    let sseq_root = sseq_table.root_page;
-    let sseq_cursor = program.alloc_cursor_id(CursorType::BTreeTable(sseq_table));
-
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: sseq_cursor,
-        root_page: RegisterOrLiteral::Literal(sseq_root),
+    Scope::new(program).run(WriteSequenceRow {
+        table: sseq_table,
         db: database_id,
-    });
-
-    let name_reg = program.emit_string8_new_reg(name.to_string());
-
-    // Delete every existing row matching `name` or `normalized_name`.
-    let insert_label = program.allocate_label();
-    let loop_top_label = program.allocate_label();
-    let skip_delete_label = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id: sseq_cursor,
-        pc_if_empty: insert_label,
-    });
-    program.preassign_label_to_next_insn(loop_top_label);
-    let col_name_reg = program.alloc_register();
-    program.emit_column_or_rowid(sseq_cursor, 0, col_name_reg);
-    let delete_label = program.allocate_label();
-    crate::translate::emitter::emit_jump_if_other_spelling(
-        program,
-        col_name_reg,
-        normalized_name,
         name,
-        delete_label,
-    );
-    program.emit_insn(Insn::Ne {
-        lhs: col_name_reg,
-        rhs: name_reg,
-        target_pc: skip_delete_label,
-        flags: CmpInsFlags::default().jump_if_null(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.preassign_label_to_next_insn(delete_label);
-    program.emit_insn(Insn::Delete {
-        cursor_id: sseq_cursor,
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
-        // sqlite_sequence maintenance is excluded from changes().
-        is_part_of_update: true,
-    });
-    program.preassign_label_to_next_insn(skip_delete_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: sseq_cursor,
-        pc_if_next: loop_top_label,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(insert_label);
-
-    // Insert the new (name, seq) row with an auto-allocated rowid.
-    let col_base = program.alloc_registers(2);
-    program.emit_insn(Insn::Copy {
-        src_reg: name_reg,
-        dst_reg: col_base,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: value_reg,
-        dst_reg: col_base + 1,
-        extra_amount: 0,
-    });
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(col_base),
-        count: to_u32(2),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: sseq_cursor,
-        rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: sseq_cursor,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-        table_name: SQLITE_SEQUENCE_TABLE_NAME.to_string(),
-    });
-    program.emit_insn(Insn::Close {
-        cursor_id: sseq_cursor,
+        normalized_name,
+        value: Val::seam_from_register(value_reg),
     });
 }
 
@@ -1148,14 +950,17 @@ pub fn translate_create_sequence(
     // B-tree. A catalog that writes a row for the sequence finds the cursor
     // open.
     cmd_context.sqlite_schema_cursor(program);
-    let root_reg = emit_create_sequence_btree(program, database_id);
+    let root = Scope::new(program).run(NewBtree {
+        db: database_id,
+        flags: CreateBTreeFlags::new_table(),
+    });
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
         &CatalogCmd::CreateSequence(CreateSequence {
             namespace: namespace.id,
             name: &normalized_name,
-            root_reg,
+            root,
         }),
     )?;
     emit_sequence_initial_row(
@@ -1163,7 +968,7 @@ pub fn translate_create_sequence(
         resolver,
         database_id,
         &mangled_seq_name,
-        root_reg,
+        root,
         seq.start_value,
         seq.increment_by,
         seq.min_value,
@@ -1172,7 +977,7 @@ pub fn translate_create_sequence(
     )?;
 
     // Add the fully-configured Sequence to the in-memory schema
-    program.emit_insn(Insn::AddSequence {
+    Scope::new(program).run(ChangeSchemaInMemory::AddSequence {
         data: Box::new(AddSequenceData {
             db: database_id,
             namespace: namespace.id,
@@ -1186,11 +991,10 @@ pub fn translate_create_sequence(
     });
 
     // Bump schema version so other connections detect the change
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: schema_cookie as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     Ok(())
@@ -1216,11 +1020,10 @@ pub(crate) fn emit_drop_sequence_cleanup(
     let Some(root_page) = sequence_backing_table_root_page(resolver, namespace, seq_name) else {
         return Ok(false);
     };
-    let sqlite_schema_cursor_id =
-        open_sqlite_schema_for_write(program, resolver, namespace.database_id);
+    let schema_table = open_schema_table(program, resolver, namespace.database_id);
     emit_delete_sequence_backing_table_row(
         program,
-        sqlite_schema_cursor_id,
+        &schema_table,
         sequence_backing_table_name(&resolver.mangle_name(namespace, seq_name)),
     );
     emit_destroy_sequence(program, namespace, seq_name, root_page);
@@ -1254,16 +1057,14 @@ fn emit_destroy_sequence(
     seq_name: &str,
     root_page: i64,
 ) {
-    let former_root_reg = program.alloc_register();
-    program.emit_insn(Insn::Destroy {
+    // Nothing reads the page number that the instruction reports.
+    Scope::new(program).run(DestroyBtreeReportingMove {
         db: namespace.database_id,
         root: root_page,
-        former_root_reg,
-        is_temp: 0,
     });
 
     // Remove from the in-memory schema (sequences + tables maps)
-    program.emit_insn(Insn::DropSequence {
+    Scope::new(program).run(ChangeSchemaInMemory::DropSequence {
         db: namespace.database_id,
         namespace: namespace.id,
         seq_name: seq_name.to_string(),
@@ -1320,11 +1121,10 @@ pub fn translate_drop_sequence(
     }
 
     // Bump schema version so other connections detect the change
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: schema_cookie as i32 + 1,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     Ok(())

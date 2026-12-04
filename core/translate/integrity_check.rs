@@ -1,8 +1,14 @@
 use crate::alloc::Arc;
 use crate::ast::{self, TableInternalId};
 use crate::namespace::NamespaceRef;
+use crate::ops::{
+    integrity::{
+        CheckBtrees, DeclareIntegrityReport, Holds, IntegrityReport, Problem, ReportOkIfClean,
+        ReportProblem, ReportUnless,
+    },
+    NewTarget, OpenCursor, PlaceTarget, Scope, Target, Val, Vals,
+};
 use crate::schema::Column;
-use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{emit_stored_column, emit_table_column};
 use crate::vdbe::builder::SelfTableContext;
 use crate::{
@@ -17,8 +23,8 @@ use crate::{
     },
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
-        insn::{CmpInsFlags, Insn, IntegrityCkData},
-        BranchOffset, CursorID,
+        insn::Insn,
+        CursorID,
     },
     HashSet,
 };
@@ -114,53 +120,6 @@ fn translate_integrity_check_impl(
     }
 }
 
-fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers) {
-    program.emit_int(1, registers.had_error);
-    program.emit_result_row(registers.message, 1);
-
-    let continue_label = program.allocate_label();
-    program.emit_insn(Insn::IfPos {
-        reg: registers.remaining_errors,
-        target_pc: continue_label,
-        decrement_by: 1,
-    });
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: 0,
-        on_error: None,
-        description_reg: None,
-        description: String::new(),
-    });
-    program.preassign_label_to_next_insn(continue_label);
-}
-
-fn emit_row_missing_from_index_error(
-    program: &mut ProgramBuilder,
-    registers: &Registers,
-    row_number_reg: usize,
-    index_name: &str,
-) {
-    program.emit_string8("row ".to_string(), registers.message);
-    program.emit_insn(Insn::Concat {
-        lhs: registers.message,
-        rhs: row_number_reg,
-        dest: registers.message,
-    });
-    program.emit_string8(" missing from index ".to_string(), registers.scratch);
-    program.emit_insn(Insn::Concat {
-        lhs: registers.message,
-        rhs: registers.scratch,
-        dest: registers.message,
-    });
-    program.emit_string8(index_name.to_string(), registers.scratch);
-    program.emit_insn(Insn::Concat {
-        lhs: registers.message,
-        rhs: registers.scratch,
-        dest: registers.message,
-    });
-    emit_integrity_result_row(program, registers);
-}
-
 #[allow(clippy::too_many_arguments)]
 fn translate_integrity_check_for_schema(
     schema: &Schema,
@@ -194,38 +153,18 @@ fn translate_integrity_check_for_schema(
         }
     }
 
-    let registers = Registers::init(program, max_errors);
-
-    program.emit_insn(Insn::IntegrityCk {
-        data: Box::new(IntegrityCkData {
-            db: database_id,
-            max_errors,
-            roots: root_pages,
-            dropped_roots,
-            message_register: registers.message,
-        }),
-    });
-
-    let no_structural_error_label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg: registers.message,
-        target_pc: no_structural_error_label,
-    });
-
+    let registers = Scope::new(program).run(DeclareIntegrityReport { max_errors });
     let database_name = resolver
         .namespace_name(database_id)
         .expect("resolved integrity-check database must still exist");
-    program.emit_string8(
-        format!("*** in database {database_name} ***\n"),
-        registers.scratch,
-    );
-    program.emit_insn(Insn::Concat {
-        lhs: registers.scratch,
-        rhs: registers.message,
-        dest: registers.message,
+    Scope::new(program).run(CheckBtrees {
+        report: registers,
+        db: database_id,
+        max_errors,
+        roots: root_pages,
+        dropped_roots,
+        database_name,
     });
-    emit_integrity_result_row(program, &registers);
-    program.preassign_label_to_next_insn(no_structural_error_label);
 
     // 2) For each ordinary btree table, scan every row and validate:
     //    - NOT NULL constraints
@@ -389,11 +328,11 @@ fn translate_integrity_check_for_schema(
             // As in SQLite, a NULL in a NOT NULL column is reported once and
             // skips the type check: a stored NaN reads as NULL but has the
             // REAL serial type, so the type check would report it again.
-            let column_checked = program.allocate_label();
+            let column_checked = Scope::new(program).run(NewTarget);
             if col.notnull() {
                 emit_notnull_check(
                     program,
-                    &registers,
+                    registers,
                     btree_table,
                     col_name,
                     col_reg,
@@ -411,7 +350,7 @@ fn translate_integrity_check_for_schema(
                 });
                 emit_strict_type_check(
                     program,
-                    &registers,
+                    registers,
                     btree_table,
                     type_check_col,
                     col_name,
@@ -419,11 +358,10 @@ fn translate_integrity_check_for_schema(
                     stored_column,
                 )?;
             }
-            program.preassign_label_to_next_insn(column_checked);
+            Scope::new(program).run(PlaceTarget(column_checked));
         }
 
         for check_expr in &bound_checks {
-            let check_ok = program.allocate_label();
             // Evaluate the CHECK expression into a register, then branch.
             // A CHECK constraint passes when the result is TRUE *or* NULL
             // (only explicit FALSE/0 is a violation), so we use
@@ -437,20 +375,15 @@ fn translate_integrity_check_for_schema(
                 resolver,
                 NoConstantOptReason::RegisterReuse,
             )?;
-            program.emit_insn(Insn::If {
-                reg: check_reg,
-                target_pc: check_ok,
-                jump_if_null: true,
-            });
-            program.emit_string8(
-                format!(
+            Scope::new(program).run(ReportUnless {
+                report: registers,
+                holds: Holds::TrueOrNull(Val::seam_from_register(check_reg)),
+                problem: Problem::Text(format!(
                     "CHECK constraint failed in {}",
                     btree_table.name.to_ascii_lowercase()
-                ),
-                registers.message,
-            );
-            emit_integrity_result_row(program, &registers);
-            program.preassign_label_to_next_insn(check_ok);
+                )),
+                then_jump: None,
+            });
         }
 
         for bound_index in &bound_indexes {
@@ -534,22 +467,22 @@ fn translate_integrity_check_for_schema(
             });
 
             if !quick {
-                let found_label = program.allocate_label();
                 // Verify the table row has a matching index entry (key columns + rowid).
-                program.emit_insn(Insn::Found {
-                    cursor_id: bound_index.cursor_id,
-                    target_pc: found_label,
-                    record_reg: key_start_reg,
-                    num_regs: bound_index.columns.len() + 1,
+                Scope::new(program).run(ReportUnless {
+                    report: registers,
+                    holds: Holds::InIndex {
+                        cursor: OpenCursor::seam_from_cursor_id(bound_index.cursor_id),
+                        key: Vals::seam_from_registers(
+                            key_start_reg,
+                            bound_index.columns.len() + 1,
+                        ),
+                    },
+                    problem: Problem::RowMissingFromIndex {
+                        row_number: Val::seam_from_register(row_number_reg),
+                        index: bound_index.index.name.as_str(),
+                    },
+                    then_jump: None,
                 });
-                //TODO these 3 registers are always used together, need to package them in a struct
-                emit_row_missing_from_index_error(
-                    program,
-                    &registers,
-                    row_number_reg,
-                    bound_index.index.name.as_str(),
-                );
-                program.preassign_label_to_next_insn(found_label);
 
                 if bound_index.index.unique {
                     // This intentionally runs even after a "missing from index"
@@ -588,14 +521,13 @@ fn translate_integrity_check_for_schema(
                         num_regs: bound_index.columns.len(),
                         target_pc: unique_ok,
                     });
-                    program.emit_string8(
-                        format!(
+                    Scope::new(program).run(ReportProblem {
+                        report: registers,
+                        problem: Problem::Text(format!(
                             "non-unique entry in index {}",
                             bound_index.index.name.as_str()
-                        ),
-                        registers.message,
-                    );
-                    emit_integrity_result_row(program, &registers);
+                        )),
+                    });
                     program.preassign_label_to_next_insn(unique_ok);
                 }
             }
@@ -619,23 +551,18 @@ fn translate_integrity_check_for_schema(
                     exact: true,
                 });
 
-                let counts_match = program.allocate_label();
-                program.emit_insn(Insn::Eq {
-                    lhs: actual_count_reg,
-                    rhs: bound_index.expected_count_reg,
-                    target_pc: counts_match,
-                    flags: CmpInsFlags::default(),
-                    collation: CollationSeq::for_internal_values(),
-                });
-                program.emit_string8(
-                    format!(
+                Scope::new(program).run(ReportUnless {
+                    report: registers,
+                    holds: Holds::Equal(
+                        Val::seam_from_register(actual_count_reg),
+                        Val::seam_from_register(bound_index.expected_count_reg),
+                    ),
+                    problem: Problem::Text(format!(
                         "wrong # of entries in index {}",
                         bound_index.index.name.as_str()
-                    ),
-                    registers.message,
-                );
-                emit_integrity_result_row(program, &registers);
-                program.preassign_label_to_next_insn(counts_match);
+                    )),
+                    then_jump: None,
+                });
             }
 
             program.emit_insn(Insn::Close {
@@ -648,15 +575,7 @@ fn translate_integrity_check_for_schema(
         });
     }
 
-    let has_errors_label = program.allocate_label();
-    program.emit_insn(Insn::If {
-        reg: registers.had_error,
-        target_pc: has_errors_label,
-        jump_if_null: false,
-    });
-    program.emit_string8("ok".to_string(), registers.message);
-    program.emit_result_row(registers.message, 1);
-    program.preassign_label_to_next_insn(has_errors_label);
+    Scope::new(program).run(ReportOkIfClean(registers));
 
     let column_name = if quick {
         "quick_check"
@@ -721,35 +640,9 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
     root_pages
 }
 
-struct Registers {
-    message: usize,
-    scratch: usize,
-    had_error: usize,
-    remaining_errors: usize,
-}
-
-impl Registers {
-    fn init(program: &mut ProgramBuilder, max_errors: usize) -> Self {
-        let remaining_errors = program.alloc_register();
-        let had_error = program.alloc_register();
-        let message = program.alloc_register();
-        let scratch = program.alloc_register();
-
-        program.emit_int(max_errors.saturating_sub(1) as i64, remaining_errors);
-        program.emit_int(0, had_error);
-
-        Self {
-            message,
-            scratch,
-            had_error,
-            remaining_errors,
-        }
-    }
-}
-
 fn emit_strict_type_check(
     program: &mut ProgramBuilder,
-    registers: &Registers,
+    registers: IntegrityReport,
     btree_table: &Arc<BTreeTable>,
     type_check_col: &Column,
     col_name: &str,
@@ -761,24 +654,22 @@ fn emit_strict_type_check(
         StrictType::Any => return Ok(()),
     };
 
-    let type_ok = program.allocate_label();
-    program.emit_insn(Insn::IsType {
-        reg: col_reg,
-        column: stored_column,
-        target_pc: type_ok,
-        value_type,
-    });
-    program.emit_string8(
-        format!(
+    Scope::new(program).run(ReportUnless {
+        report: registers,
+        holds: Holds::IsType {
+            value: Val::seam_from_register(col_reg),
+            column: stored_column
+                .map(|(cursor_id, column)| (OpenCursor::seam_from_cursor_id(cursor_id), column)),
+            value_type,
+        },
+        then_jump: None,
+        problem: Problem::Text(format!(
             "non-{} value in {}.{}",
             type_check_col.ty_str.to_ascii_uppercase(),
             btree_table.name.to_ascii_lowercase(),
             col_name
-        ),
-        registers.message,
-    );
-    emit_integrity_result_row(program, registers);
-    program.preassign_label_to_next_insn(type_ok);
+        )),
+    });
     Ok(())
 }
 
@@ -786,32 +677,22 @@ fn emit_strict_type_check(
 /// when it is given, so the column's type check does not run.
 fn emit_notnull_check(
     program: &mut ProgramBuilder,
-    registers: &Registers,
+    registers: IntegrityReport,
     btree_table: &Arc<BTreeTable>,
     col_name: &str,
     col_reg: usize,
-    after_type_check: Option<BranchOffset>,
+    after_type_check: Option<Target>,
 ) {
-    let not_null_ok = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg: col_reg,
-        target_pc: not_null_ok,
-    });
-    program.emit_string8(
-        format!(
+    Scope::new(program).run(ReportUnless {
+        report: registers,
+        holds: Holds::NotNull(Val::seam_from_register(col_reg)),
+        problem: Problem::Text(format!(
             "NULL value in {}.{}",
             btree_table.name.to_ascii_lowercase(),
             col_name
-        ),
-        registers.message,
-    );
-    emit_integrity_result_row(program, registers);
-    if let Some(after_type_check) = after_type_check {
-        program.emit_insn(Insn::Goto {
-            target_pc: after_type_check,
-        });
-    }
-    program.preassign_label_to_next_insn(not_null_ok);
+        )),
+        then_jump: after_type_check,
+    });
 }
 
 /// Reads a column as it is stored. A virtual column is computed and encoded,

@@ -335,8 +335,7 @@ impl Insn {
             }
             Insn::NotNull { reg, target_pc }
             | Insn::IsNull { reg, target_pc }
-            | Insn::IfNeg { reg, target_pc }
-            => {
+            | Insn::IfNeg { reg, target_pc } => {
                 reg!(reg, Read);
                 jump!(target_pc);
             }

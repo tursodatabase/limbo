@@ -4,14 +4,23 @@ use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{RefAct, ResolveType, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::env::{After, WithBindings};
+use crate::ops::row_write::{
+    AddIndexEntry, Affinities, BeforeWrite, CdcAfterImage, CdcBeforeImage, CdcChange, CdcRow,
+    ConstraintHalt, ConvertKey, CursorRow, DeleteCounts, DeleteRow, EntryRowid, Failed,
+    FireActions, FireTriggers, ForeignKeysOnDelete, FoundRowid, InIndex, IndexKey, IndexRecord,
+    Key, KeyOf, Membership, NewEntry, NotNullReport, OldRow, OnError, OnIgnore, PlainRecord,
+    ProbeRowid, ProbeUniqueIndex, RecordPlace, RemoveIndexEntry, RowImage, RowRecord, RowSource,
+    RowidAliasValue, RowidOf, RowidOfCursor, RowidReport, SeekForm, SeekRow, SkipUnlessRow,
+    WriteRow,
+};
+use crate::ops::{DeclareVal, Jump, NewVal, OpenCursor, Opens, Scope, Target, Val, Vals, Value};
 use crate::schema::{Column, ColumnLayout, GeneratedType, Table};
-use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::plan::ColumnMask;
 use crate::translate::stmt_journal::any_effective_replace;
 use crate::{
     ast, emit_explain,
-    error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Index,
         EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
@@ -19,25 +28,20 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_full_record, emit_cdc_insns,
-            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
-            emit_index_column_value_old_image, emit_make_record,
-            emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
-            UpdateRowSource,
+            emit_cdc_autocommit_commit, emit_check_constraints, emit_program_for_select,
+            OperationMode, Resolver, UpdateRowSource,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            bind_stored_self_reference, emit_constraint_values_decode, emit_dml_expr_index_value,
-            emit_returning_results, emit_returning_scan_back, emit_table_column,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, NoConstantOptReason,
-            ReturningBufferCtx, SelfReference, WalkControl,
+            bind_returning_row_image, bind_stored_self_reference, emit_returning_results,
+            emit_returning_scan_back, emit_table_column, translate_expr,
+            translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, ReturningBufferCtx,
+            SelfReference, WalkControl,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
-            emit_fk_update_parent_actions, fire_fk_update_actions, ForeignKeyActions,
+            emit_fk_update_parent_actions, fire_fk_update_actions,
         },
-        insert::format_unique_violation_desc,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
             EvalAt, IterationDirection, JoinOrderMember, JoinedTable, NonFromClauseSubquery,
@@ -45,19 +49,14 @@ use crate::{
             SubqueryEvalPhase, TableReferences, UpdatePlan, UpdateSetClause,
         },
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
-        trigger_exec::{
-            fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
-        },
+        trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
         ProgramBuilder,
     },
     util::normalize_ident,
     vdbe::{
         affinity::Affinity,
         builder::{CursorKey, DmlColumnContext, DmlRowForm},
-        insn::{
-            to_u32, CmpInsFlags, ConstraintInfo, IdxInsertFlags, InsertFlags, Insn,
-            RegisterOrLiteral,
-        },
+        insn::{Insn, RegisterOrLiteral},
         BranchOffset,
     },
     CaptureDataChangesExt, Connection, HashSet, Result, MAIN_DB_ID,
@@ -126,7 +125,16 @@ pub fn emit_program_for_update(
         update_loop.temp_cursor_id,
         &mut update_loop.t_ctx,
         program,
-        &update_loop.index_cursors,
+        &update_loop
+            .index_cursors
+            .iter()
+            .map(|&(cursor, record_reg)| {
+                (
+                    OpenCursor::seam_from_cursor_id(cursor),
+                    Val::seam_from_register(record_reg),
+                )
+            })
+            .collect::<Vec<_>>(),
         &update_loop.all_index_cursors,
         update_loop.target_table_cursor_id,
         update_loop.target_table.clone(),
@@ -152,7 +160,7 @@ struct UpdateLoop<'a> {
     target_table: Arc<JoinedTable>,
     target_table_cursor_id: usize,
     index_cursors: Vec<(usize, usize)>,
-    all_index_cursors: Vec<(Arc<Index>, usize)>,
+    all_index_cursors: Vec<(Arc<Index>, OpenCursor)>,
     update_subqueries: Vec<NonFromClauseSubquery>,
     returning_buffer: Option<ReturningBufferCtx>,
     set_value_sources: Vec<crate::dialect::CastSource>,
@@ -407,9 +415,9 @@ fn open_update_loop<'a>(
                     });
                     cursor
                 };
-                (index, cursor)
+                (index, OpenCursor::seam_from_cursor_id(cursor))
             })
-            .collect::<Vec<(Arc<Index>, usize)>>()
+            .collect::<Vec<(Arc<Index>, OpenCursor)>>()
     } else {
         Vec::new()
     };
@@ -683,24 +691,14 @@ fn emit_notnull_constraint_check(
     table_column: &Column,
     table_name: &str,
     or_conflict: ResolveType,
-    skip_row_label: BranchOffset,
+    skip_row: Target,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let description = || {
-        format!(
-            "{}.{}",
-            table_name,
-            table_column
-                .name
-                .as_ref()
-                .expect("Column name must be present")
-        )
-    };
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
                 reg: target_reg,
-                target_pc: skip_row_label,
+                target_pc: skip_row.seam_to_label(),
             });
         }
         ResolveType::Replace => {
@@ -728,58 +726,58 @@ fn emit_notnull_constraint_check(
         // (non-null) value or the substituted default: a column may declare
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
-        let col_name = table_column.name.as_deref().unwrap_or("").to_string();
-        program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(table_name, col_name))),
-            target_reg,
-            err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: description(),
-            on_error: program.constraint_halt_on_error(or_conflict),
-        });
+        Scope::new(program).run(ConstraintHalt {
+            failed: Failed::NotNull {
+                table: table_name,
+                column: table_column
+                    .name
+                    .as_deref()
+                    .expect("Column name must be present"),
+                value: Val::seam_from_register(target_reg),
+                report: NotNullReport::Column,
+            },
+            on_error: OnError::OfMode(or_conflict),
+        })?;
     }
     Ok(())
 }
 
-/// Build the `TriggerContext` used to fire BEFORE/AFTER row triggers for this
-/// UPDATE. Carries the NEW and OLD register snapshots the trigger body will
-/// read, and propagates a conflict-resolution override when one is in effect:
-/// a `trigger_conflict_override` pushed by an enclosing UPSERT `DO UPDATE`
-/// wins, otherwise the outer UPDATE's explicit `OR <conflict>` overrides the
-/// trigger's own conflict resolution. Without an OR clause the trigger's own
-/// resolution applies. `new_form` says which NEW registers hold stored values.
-fn update_trigger_context(
+/// The conflict resolution that the statements of an UPDATE trigger body
+/// use in place of their own, if any: a `trigger_conflict_override` pushed
+/// by an enclosing UPSERT `DO UPDATE` wins, otherwise the outer UPDATE's
+/// explicit `OR <conflict>` overrides the trigger's own conflict
+/// resolution. Without an OR clause the trigger's own resolution applies.
+fn update_trigger_conflict(
     program: &ProgramBuilder,
-    btree_table: &Arc<BTreeTable>,
-    new_registers: Option<Vec<usize>>,
-    new_form: DmlRowForm,
-    old_registers: Option<Vec<usize>>,
     or_conflict: ResolveType,
-) -> TriggerContext {
-    let override_conflict = program.trigger_conflict_override.or_else(|| {
+) -> Option<ResolveType> {
+    program.trigger_conflict_override.or_else(|| {
         program
             .flags
             .has_statement_conflict()
             .then_some(or_conflict)
-    });
+    })
+}
 
-    let trigger_ctx =
-        TriggerContext::new(btree_table.clone(), new_registers, new_form, old_registers);
-    match override_conflict {
-        Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
-        None => trigger_ctx,
-    }
+/// The row image of registers that trigger code keeps as one list, with the
+/// rowid register last.
+fn trigger_row(mut registers: Vec<usize>) -> RowImage {
+    let rowid = registers
+        .pop()
+        .expect("the registers of a trigger row end with the rowid");
+    RowImage::seam_from_registers(registers, rowid)
 }
 
 /// Emit the delete half of `OR REPLACE` conflict resolution during an UPDATE.
 ///
 /// When the new image of the row being updated would violate a UNIQUE or
 /// PRIMARY KEY constraint and `OR REPLACE` is in effect, the existing
-/// conflicting row (identified by `conflicting_rowid_reg`) must be removed
+/// conflicting row (identified by `conflicting_rowid`) must be removed
 /// before the UPDATE can proceed. This function emits that delete:
 /// it removes every index entry belonging to the conflicting row from
 /// `all_index_cursors`, deletes the btree row itself, and — when foreign
 /// keys are enabled — prepares and fires the appropriate FK actions and
-/// child-FK counter decrements. `recheck_after_replace_reg`, when provided,
+/// child-FK counter decrements. `recheck_after_replace`, when provided,
 /// is set to 1 after the delete.
 #[allow(clippy::too_many_arguments)]
 fn emit_replace_delete<'a>(
@@ -787,109 +785,35 @@ fn emit_replace_delete<'a>(
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
     target_table: &Arc<JoinedTable>,
-    target_table_cursor_id: usize,
-    all_index_cursors: &[(Arc<Index>, usize)],
-    conflicting_rowid_reg: usize,
-    recheck_after_replace_reg: Option<usize>,
+    target_table_cursor: OpenCursor,
+    all_index_cursors: &[(Arc<Index>, OpenCursor)],
+    conflicting_rowid: Val,
+    recheck_after_replace: Option<Val>,
     update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> crate::Result<()> {
-    let update_database_id = update_namespace.database_id;
     let table_name = target_table.table.legacy_name();
-    let internal_id = target_table.internal_id;
-    let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        ForeignKeyActions::prepare_fk_delete_actions(
-            program,
-            &mut t_ctx.resolver,
-            &table_name,
-            target_table_cursor_id,
-            conflicting_rowid_reg,
-            update_namespace,
-        )?
-    } else {
-        ForeignKeyActions::default()
-    };
-
-    for (other_index, other_idx_cursor_id) in all_index_cursors {
-        let skip_delete_label = emit_partial_index_where_old_image(
-            program,
-            &t_ctx.resolver,
-            table_references,
-            target_table_cursor_id,
-            internal_id,
-            other_index,
-        )?
-        .map(|where_reg| {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::IfNot {
-                reg: where_reg,
-                target_pc: label,
-                jump_if_null: true,
-            });
-            label
-        });
-        let other_num_regs = other_index.columns.len() + 1;
-        let other_start_reg = program.alloc_registers(other_num_regs);
-
-        for (reg_offset, column_index) in other_index.columns.iter().enumerate() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                target_table_cursor_id,
-                internal_id,
-                column_index,
-                other_start_reg + reg_offset,
-            )?;
-        }
-
-        program.emit_insn(Insn::Copy {
-            src_reg: conflicting_rowid_reg,
-            dst_reg: other_start_reg + other_num_regs - 1,
-            extra_amount: 0,
-        });
-
-        program.emit_insn(Insn::IdxDelete {
-            start_reg: other_start_reg,
-            num_regs: other_num_regs,
-            cursor_id: *other_idx_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        });
-        if let Some(label) = skip_delete_label {
-            program.preassign_label_to_next_insn(label);
-        }
-    }
-
-    if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-        emit_cdc_delete(
-            program,
-            &t_ctx.resolver,
-            cdc_cursor_id,
-            target_table.table.columns(),
-            target_table_cursor_id,
-            conflicting_rowid_reg,
-            &table_name,
-        )?;
-    }
-
-    program.emit_insn(Insn::Delete {
-        cursor_id: target_table_cursor_id,
-        table_name: table_name.to_string(),
-        is_part_of_update: true,
-    });
-
-    prepared_fk_actions.fire_prepared_fk_delete_actions(
-        program,
-        &mut t_ctx.resolver,
-        connection,
-        update_database_id,
-    )?;
-    if let Some(recheck_reg) = recheck_after_replace_reg {
-        program.emit_insn(Insn::Integer {
-            value: 1,
-            dest: recheck_reg,
-        });
-    }
+    // The actions of the foreign keys run right after the delete, so the
+    // operation leaves nothing to fire here.
+    let _fired = Scope::new(program).run(DeleteRow {
+        cursor: target_table_cursor,
+        table_name: &table_name,
+        columns: target_table.table.columns(),
+        table_id: target_table.internal_id,
+        tables: table_references,
+        rowid: conflicting_rowid,
+        indexes: all_index_cursors,
+        entry_rowid: EntryRowid::Known,
+        cdc: t_ctx.cdc_cursor_id.map(OpenCursor::seam_from_cursor_id),
+        counts: DeleteCounts::AsPartOfUpdate,
+        foreign_keys: Some(ForeignKeysOnDelete {
+            connection,
+            namespace: update_namespace,
+            fire: FireActions::AfterDelete,
+        }),
+        then_set: recheck_after_replace,
+        resolver: &mut t_ctx.resolver,
+    })?;
 
     Ok(())
 }
@@ -909,7 +833,7 @@ fn emit_update_column_values<'a>(
     column_ctx: &UpdateColumnCtx<'_>,
     t_ctx: &mut TranslateCtx<'a>,
     skip_set_clauses: bool,
-    skip_row_label: BranchOffset,
+    skip_row: Target,
     skip_notnull_checks: bool,
 ) -> crate::Result<bool> {
     let mut table_column_was_read = false;
@@ -978,7 +902,7 @@ fn emit_update_column_values<'a>(
                             table_column,
                             column_ctx.table_name,
                             notnull_conflict_resolution(program, table_column),
-                            skip_row_label,
+                            skip_row,
                             &t_ctx.resolver,
                         )?;
                     }
@@ -1046,7 +970,7 @@ fn emit_update_column_values<'a>(
                             table_column,
                             column_ctx.table_name,
                             notnull_conflict_resolution(program, table_column),
-                            skip_row_label,
+                            skip_row,
                             &t_ctx.resolver,
                         )?;
                     }
@@ -1164,7 +1088,7 @@ fn emit_deferred_notnull_checks<'a>(
     table_references: &mut TableReferences,
     target_table: &Arc<JoinedTable>,
     column_ctx: &UpdateColumnCtx<'_>,
-    skip_row_label: BranchOffset,
+    skip_row: Target,
     t_ctx: &mut TranslateCtx<'a>,
     include_column: impl Fn(&Column) -> bool,
 ) -> crate::Result<()> {
@@ -1183,7 +1107,7 @@ fn emit_deferred_notnull_checks<'a>(
             table_column,
             column_ctx.table_name,
             notnull_conflict_resolution(program, table_column),
-            skip_row_label,
+            skip_row,
             &t_ctx.resolver,
         )?;
     }
@@ -1233,8 +1157,8 @@ fn emit_update_insns<'a>(
     temp_cursor_id: Option<usize>,
     t_ctx: &mut TranslateCtx<'a>,
     program: &mut ProgramBuilder,
-    index_cursors: &[(usize, usize)],
-    all_index_cursors: &[(Arc<Index>, usize)],
+    index_cursors: &[(OpenCursor, Val)],
+    all_index_cursors: &[(Arc<Index>, OpenCursor)],
     target_table_cursor_id: usize,
     target_table: Arc<JoinedTable>,
     returning_buffer: Option<&ReturningBufferCtx>,
@@ -1243,15 +1167,17 @@ fn emit_update_insns<'a>(
 ) -> crate::Result<()> {
     let uses_write_set = temp_cursor_id.is_some();
     let iteration_cursor_id = temp_cursor_id.unwrap_or(target_table_cursor_id);
+    // The handles of the write cursor and of the row labels, for the
+    // operations of this function.
+    let table_cursor = OpenCursor::seam_from_cursor_id(target_table_cursor_id);
     let or_conflict = program.resolve_type;
     let internal_id = target_table.internal_id;
-    // Copy loop labels early to avoid borrow conflicts with mutable t_ctx borrow later
-    let loop_labels = *t_ctx
-        .labels_main_loop
+    // The place that skips to the next row on conflict (for IGNORE mode)
+    let skip_row = t_ctx
+        .main_loops
         .first()
-        .expect("loop labels to exist");
-    // Label to skip to the next row on conflict (for IGNORE mode)
-    let skip_row_label = loop_labels.next;
+        .expect("the loop of the table to exist")
+        .next();
     let access_table = table_references
         .joined_tables()
         .first()
@@ -1328,6 +1254,11 @@ fn emit_update_insns<'a>(
         None
     };
     let effective_rowid_reg = rowid_set_clause_reg.unwrap_or(beg);
+    // The rowid of the row under update, the rowid that SET gives it, and
+    // the rowid that it has after the update.
+    let old_rowid = Val::seam_from_register(beg);
+    let set_rowid = rowid_set_clause_reg.map(Val::seam_from_register);
+    let new_rowid = set_rowid.unwrap_or(old_rowid);
 
     // Effective INTEGER PK conflict resolution: statement-level OR clause takes precedence;
     // otherwise use the constraint-level rowid_alias_conflict_clause from the table DDL.
@@ -1378,14 +1309,17 @@ fn emit_update_insns<'a>(
         None
     };
 
+    let row_gone = check_rowid_not_exists_label.map(Target::seam_from_label);
+
     // Label for RAISE(IGNORE) to skip the current row during UPDATE triggers
     let trigger_ignore_jump_label = program.allocate_label();
 
     if not_exists_check_required {
-        program.emit_insn(Insn::NotExists {
-            cursor: target_table_cursor_id,
-            rowid_reg: beg,
-            target_pc: check_rowid_not_exists_label.unwrap(),
+        Scope::new(program).run(SeekRow {
+            cursor: table_cursor,
+            rowid: old_rowid,
+            form: SeekForm::NotExists,
+            if_missing: row_gone.unwrap(),
         });
     } else {
         // if no rowid, we're done
@@ -1518,7 +1452,7 @@ fn emit_update_insns<'a>(
         &column_ctx,
         t_ctx,
         skip_set_clauses,
-        skip_row_label,
+        skip_row,
         has_before_triggers || notnull_checks_follow_type_check,
     )?;
 
@@ -1620,41 +1554,35 @@ fn emit_update_insns<'a>(
                     )?;
                 }
 
-                let new_registers = (0..col_len)
-                    .map(|i| layout.to_register(start, i))
-                    .chain(std::iter::once(new_rowid_reg))
-                    .collect();
+                let new_row = RowImage::seam_from_registers(
+                    (0..col_len).map(|i| layout.to_register(start, i)).collect(),
+                    new_rowid_reg,
+                );
 
                 // Propagate conflict resolution to trigger context:
                 // 1. UPSERT DO UPDATE override takes precedence
                 // 2. Outer UPDATE's explicit ON CONFLICT overrides trigger body
                 // 3. Otherwise, use trigger's own conflict resolution
-                let trigger_ctx = update_trigger_context(
-                    program,
-                    &btree_table,
-                    Some(new_registers),
-                    DmlRowForm::StoredExceptUpdated(user_value_columns.clone()),
-                    Some(old_registers.clone()),
-                    or_conflict,
-                );
-
-                for trigger in relevant_before_update_triggers {
-                    fire_trigger(
-                        program,
-                        &mut t_ctx.resolver,
-                        trigger,
-                        &trigger_ctx,
-                        connection,
-                        update_namespace,
-                        trigger_ignore_jump_label,
-                    )?;
-                }
+                let override_conflict = update_trigger_conflict(program, or_conflict);
+                Scope::new(program).run(FireTriggers {
+                    triggers: relevant_before_update_triggers,
+                    table: &btree_table,
+                    new: Some(new_row),
+                    new_form: DmlRowForm::StoredExceptUpdated(user_value_columns.clone()),
+                    old: Some(trigger_row(old_registers.clone())),
+                    override_conflict,
+                    on_ignore: OnIgnore::JumpTo(Target::seam_from_label(trigger_ignore_jump_label)),
+                    connection,
+                    namespace: update_namespace,
+                    resolver: &mut t_ctx.resolver,
+                })?;
 
                 // BEFORE UPDATE Triggers may have altered the btree so we need to seek again.
-                program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: check_rowid_not_exists_label.expect(
+                Scope::new(program).run(SeekRow {
+                cursor: table_cursor,
+                rowid: old_rowid,
+                form: SeekForm::NotExists,
+                if_missing: row_gone.expect(
                     "check_rowid_not_exists_label must be set if there are BEFORE UPDATE triggers",
                 ),
             });
@@ -1709,7 +1637,7 @@ fn emit_update_insns<'a>(
             &column_ctx,
             t_ctx,
             skip_set_clauses,
-            skip_row_label,
+            skip_row,
             false,
         )?;
 
@@ -1722,7 +1650,7 @@ fn emit_update_insns<'a>(
             table_references,
             &target_table,
             &column_ctx,
-            skip_row_label,
+            skip_row,
             t_ctx,
             |column| !column.is_generated(),
         )?;
@@ -1769,7 +1697,7 @@ fn emit_update_insns<'a>(
                 table_references,
                 &target_table,
                 &column_ctx,
-                skip_row_label,
+                skip_row,
                 t_ctx,
                 |column| !column.is_generated(),
             )?;
@@ -1838,7 +1766,7 @@ fn emit_update_insns<'a>(
         table_references,
         &target_table,
         &column_ctx,
-        skip_row_label,
+        skip_row,
         t_ctx,
         |column| column.is_generated() && !computes_generated_columns_after_encode,
     )?;
@@ -1851,57 +1779,46 @@ fn emit_update_insns<'a>(
         && updates_rowid
         && !matches!(effective_rowid_alias_conflict, ResolveType::Replace)
     {
-        let record_label = program.allocate_label();
-        let target_reg = rowid_set_clause_reg.unwrap();
+        let target = set_rowid.unwrap();
 
-        // If the new rowid equals the old rowid, no conflict
-        program.emit_insn(Insn::Eq {
-            lhs: target_reg,
-            rhs: beg,
-            target_pc: record_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        // If a row with the new rowid doesn't exist, no conflict
-        program.emit_insn(Insn::NotExists {
-            cursor: target_table_cursor_id,
-            rowid_reg: target_reg,
-            target_pc: record_label,
-        });
+        // If the new rowid equals the old rowid, or no row has the new
+        // rowid, there is no conflict.
+        let probe = ProbeRowid {
+            cursor: table_cursor,
+            rowid: target,
+            own: Some(old_rowid),
+        };
 
         // Handle conflict resolution for rowid/primary key conflict.
         // Replace is excluded by the outer guard; only Ignore/Abort/Fail/Rollback reach here.
-        match effective_rowid_alias_conflict {
+        Scope::new(program).run(probe.over(|cx| match effective_rowid_alias_conflict {
             ResolveType::Ignore => {
                 // For IGNORE, skip this row's update but continue with other rows
-                program.emit_insn(Insn::Goto {
-                    target_pc: skip_row_label,
-                });
+                cx.run(Jump(skip_row));
+                Ok(())
             }
             _ => {
                 // ABORT/FAIL/ROLLBACK behavior
                 emit_rowid_conflict_halt(
-                    program,
+                    cx.seam_program(),
                     &target_table,
                     rowid_alias_index,
-                    target_reg,
+                    target,
                     effective_rowid_alias_conflict,
-                );
+                )
             }
-        }
-
-        program.preassign_label_to_next_insn(record_label);
+        }))?;
     }
 
     // After the PK check above, NotExists may have repositioned the cursor.
     // Re-seek to the row under update so old-image reads in Phase 2 are correct.
     if updates_rowid && !matches!(effective_rowid_alias_conflict, ResolveType::Replace) {
-        if let Some(label) = check_rowid_not_exists_label {
-            program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: label,
+        if let Some(row_gone) = row_gone {
+            Scope::new(program).run(SeekRow {
+                cursor: table_cursor,
+                rowid: old_rowid,
+                form: SeekForm::NotExists,
+                if_missing: row_gone,
             });
         }
     }
@@ -1959,7 +1876,7 @@ fn emit_update_insns<'a>(
                     table_references,
                     &target_table,
                     &column_ctx,
-                    skip_row_label,
+                    skip_row,
                     t_ctx,
                     Column::is_generated,
                 )?;
@@ -2040,7 +1957,7 @@ fn emit_update_insns<'a>(
                 connection,
                 or_conflict,
                 check_halt_on_error,
-                skip_row_label,
+                skip_row.seam_to_label(),
                 &check_constraint_tables,
             )?;
         }
@@ -2056,18 +1973,21 @@ fn emit_update_insns<'a>(
         index_cursors,
         all_index_cursors,
         target_table_cursor_id,
+        table_cursor,
         internal_id,
         &layout,
         beg,
+        old_rowid,
         start,
         effective_rowid_reg,
         rowid_set_clause_reg,
+        set_rowid,
         rowid_alias_index,
         updates_rowid,
         effective_rowid_alias_conflict,
         or_conflict,
-        skip_row_label,
-        check_rowid_not_exists_label,
+        skip_row,
+        row_gone,
         &table_name,
         update_namespace,
         update_database_id,
@@ -2076,169 +1996,146 @@ fn emit_update_insns<'a>(
         has_parent_fk_checks,
     )?;
 
+    let first_new_column = Val::seam_from_register(start);
     match &target_table.table {
         Table::BTree(ref table) => {
-            let record_reg = program.alloc_register();
-            emit_make_record(
-                program,
-                target_table.table.columns().iter(),
-                start,
-                record_reg,
-            );
+            let record = Scope::new(program).run(RowRecord {
+                columns: target_table.table.columns(),
+                first_column: first_new_column,
+                place: RecordPlace::New,
+            });
 
             if not_exists_check_required {
-                program.emit_insn(Insn::NotExists {
-                    cursor: target_table_cursor_id,
-                    rowid_reg: beg,
-                    target_pc: check_rowid_not_exists_label.unwrap(),
+                Scope::new(program).run(SeekRow {
+                    cursor: table_cursor,
+                    rowid: old_rowid,
+                    form: SeekForm::NotExists,
+                    if_missing: row_gone.unwrap(),
                 });
             }
 
-            // create alias for CDC rowid after the change (will differ from cdc_rowid_before_reg only in case of UPDATE with change in rowid alias)
-            let cdc_rowid_after_reg = effective_rowid_reg;
-
-            // create separate register with rowid before UPDATE for CDC
-            let cdc_rowid_before_reg = if t_ctx.cdc_cursor_id.is_some() {
-                let cdc_rowid_before_reg = program.alloc_register();
-                if updates_rowid {
-                    program.emit_insn(Insn::RowId {
-                        cursor_id: target_table_cursor_id,
-                        dest: cdc_rowid_before_reg,
-                    });
-                    Some(cdc_rowid_before_reg)
-                } else {
-                    Some(cdc_rowid_after_reg)
+            let cdc = t_ctx.cdc_cursor_id.map(OpenCursor::seam_from_cursor_id);
+            // The rowid of the row before the UPDATE, for CDC. It differs
+            // from the rowid after the change only when the UPDATE changes
+            // the rowid alias.
+            let cdc_rowid_before = match cdc {
+                Some(_) if updates_rowid => {
+                    Some(Scope::new(program).run(RowidOfCursor(table_cursor)))
                 }
-            } else {
-                None
+                Some(_) => Some(new_rowid),
+                None => None,
             };
 
-            // create full CDC record before update if necessary
-            let cdc_before_reg = if t_ctx.cdc_cursor_id.is_some() {
-                emit_cdc_full_record(
-                    program,
-                    &t_ctx.resolver,
-                    target_table.table.columns(),
-                    target_table_cursor_id,
-                    cdc_rowid_before_reg.expect("cdc_rowid_before_reg must be set"),
-                )?
-            } else {
-                None
+            // The full CDC record of the row before the update, if the
+            // capture mode keeps it.
+            let cdc_before = match cdc_rowid_before {
+                Some(rowid) => Scope::new(program).run(CdcBeforeImage {
+                    cursor: table_cursor,
+                    columns: target_table.table.columns(),
+                    rowid,
+                    resolver: &t_ctx.resolver,
+                })?,
+                None => None,
             };
 
             // If we are updating the rowid, we cannot rely on overwrite on the
             // Insert instruction to update the cell. We need to first delete the current cell
-            // and later insert the updated record.
+            // and later insert the updated record. The previous NotExists and the delete
+            // seek to the old rowid, so the insert of a new user-provided rowid must seek
+            // to the correct place.
             // In MVCC mode, we also need DELETE+INSERT to properly version the row (Hekaton model).
-            let needs_delete = not_exists_check_required
-                || connection.mv_store_for_db(update_database_id).is_some();
-            // Like SQLite, only an unchanged-column read for the new record counts:
-            // other table-column reads, such as the old value for a partial index,
-            // can sit in a branch that some rows skip.
-            if target_table.op.index().is_some() && !table_column_was_read {
-                program.emit_insn(Insn::FinishSeek {
-                    cursor_id: target_table_cursor_id,
-                });
-            }
-            if needs_delete {
-                program.emit_insn(Insn::Delete {
-                    cursor_id: target_table_cursor_id,
-                    table_name: table_name.to_string(),
-                    is_part_of_update: true,
-                });
-            }
-
-            program.emit_insn(Insn::Insert {
-                cursor: target_table_cursor_id,
-                key_reg: effective_rowid_reg,
-                record_reg,
-                flag: if not_exists_check_required {
-                    // The previous Insn::NotExists and Insn::Delete seek to the old rowid,
-                    // so to insert a new user-provided rowid, we need to seek to the correct place.
-                    InsertFlags::new().require_seek().update_rowid_change()
+            let old_row = if not_exists_check_required {
+                OldRow::Move {
+                    table_name: &table_name,
+                }
+            } else if connection.mv_store_for_db(update_database_id).is_some() {
+                OldRow::DeleteFirst {
+                    table_name: &table_name,
+                }
+            } else {
+                OldRow::Overwrite
+            };
+            Scope::new(program).run(WriteRow {
+                cursor: table_cursor,
+                rowid: new_rowid,
+                record,
+                old_row,
+                // Like SQLite, only an unchanged-column read for the new record counts:
+                // other table-column reads, such as the old value for a partial index,
+                // can sit in a branch that some rows skip.
+                before: if target_table.op.index().is_some() && !table_column_was_read {
+                    BeforeWrite::FinishDeferredSeek
                 } else {
-                    InsertFlags::new()
+                    BeforeWrite::Nothing
                 },
-                table_name: target_table.identifier.clone(),
+                changed_table: &target_table.identifier,
             });
 
             // CDC must capture the row exactly as written by this UPDATE, before any FK
             // action or AFTER trigger this UPDATE fires can write further CDC rows of
             // their own (an FK CASCADE/SET NULL/SET DEFAULT action on a child table, or
             // the AFTER trigger below), so build the full post-update CDC record now.
-            let cdc_after_reg = if t_ctx.cdc_cursor_id.is_some() {
-                emit_cdc_patch_record(
-                    program,
-                    &target_table.table,
-                    start,
-                    record_reg,
-                    cdc_rowid_after_reg,
-                    &layout,
-                )
-            } else {
-                None
+            let cdc_after = match cdc {
+                Some(_) => Scope::new(program).run(CdcAfterImage {
+                    table: &target_table.table,
+                    first_column: first_new_column,
+                    record,
+                    rowid: new_rowid,
+                    layout: &layout,
+                }),
+                None => None,
             };
 
-            let cdc_updates_record = if let Some(cdc_updates_register) = cdc_updates_register {
-                let record_reg = program.alloc_register();
-                program.emit_insn(Insn::MakeRecord {
-                    start_reg: to_u32(cdc_updates_register),
-                    count: to_u32(2 * layout.num_non_virtual_cols()),
-                    dest_reg: to_u32(record_reg),
-                    index_name: None,
-                    affinity_str: None,
-                });
-                Some(record_reg)
-            } else {
-                None
-            };
+            let cdc_updates = cdc_updates_register.map(|first| {
+                Scope::new(program).run(PlainRecord(Vals::seam_from_registers(
+                    first,
+                    2 * layout.num_non_virtual_cols(),
+                )))
+            });
 
-            // emit actual CDC instructions for write to the CDC table
-            if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-                let cdc_rowid_before_reg =
-                    cdc_rowid_before_reg.expect("cdc_rowid_before_reg must be set");
+            // Write the rows of the CDC table.
+            if let Some(cdc) = cdc {
+                let rowid_before = cdc_rowid_before.expect("cdc_rowid_before must be set");
+                let mut cx = Scope::new(program);
                 if updates_rowid {
-                    emit_cdc_insns(
-                        program,
-                        &t_ctx.resolver,
-                        OperationMode::DELETE,
-                        cdc_cursor_id,
-                        cdc_rowid_before_reg,
-                        cdc_before_reg,
-                        None,
-                        None,
-                        &table_name,
-                    )?;
-                    emit_cdc_insns(
-                        program,
-                        &t_ctx.resolver,
-                        OperationMode::INSERT,
-                        cdc_cursor_id,
-                        cdc_rowid_after_reg,
-                        None,
-                        cdc_after_reg,
-                        None,
-                        &table_name,
-                    )?;
+                    cx.run(CdcRow {
+                        cdc,
+                        change: CdcChange::Delete {
+                            rowid: rowid_before,
+                            before: cdc_before,
+                        },
+                        table_name: &table_name,
+                        resolver: &t_ctx.resolver,
+                    })?;
+                    cx.run(CdcRow {
+                        cdc,
+                        change: CdcChange::Insert {
+                            rowid: new_rowid,
+                            after: cdc_after,
+                        },
+                        table_name: &table_name,
+                        resolver: &t_ctx.resolver,
+                    })?;
                 } else {
-                    emit_cdc_insns(
-                        program,
-                        &t_ctx.resolver,
-                        OperationMode::UPDATE(if uses_write_set {
-                            UpdateRowSource::PrebuiltEphemeralTable {
-                                ephemeral_table_cursor_id: iteration_cursor_id,
-                                target_table: target_table.clone(),
-                            }
-                        } else {
-                            UpdateRowSource::Normal
-                        }),
-                        cdc_cursor_id,
-                        cdc_rowid_before_reg,
-                        cdc_before_reg,
-                        cdc_after_reg,
-                        cdc_updates_record,
-                        &table_name,
-                    )?;
+                    cx.run(CdcRow {
+                        cdc,
+                        change: CdcChange::Update {
+                            rowid: rowid_before,
+                            before: cdc_before,
+                            after: cdc_after,
+                            updates: cdc_updates,
+                            source: if uses_write_set {
+                                UpdateRowSource::PrebuiltEphemeralTable {
+                                    ephemeral_table_cursor_id: iteration_cursor_id,
+                                    target_table: target_table.clone(),
+                                }
+                            } else {
+                                UpdateRowSource::Normal
+                            },
+                        },
+                        table_name: &table_name,
+                        resolver: &t_ctx.resolver,
+                    })?;
                 }
             }
 
@@ -2323,36 +2220,38 @@ fn emit_update_insns<'a>(
                 .iter()
                 .any(|s| !s.has_been_evaluated() && s.is_post_write_returning());
             if has_post_write_returning_subqueries {
-                let cache_state = seed_returning_row_image_in_cache(
-                    program,
-                    table_references,
-                    start,
-                    effective_rowid_reg,
-                    &mut t_ctx.resolver,
-                    &layout,
-                )?;
-                let result: Result<()> = (|| {
-                    // Emit RETURNING subqueries after Insert so correlated references
-                    // resolve against the post-write row image, not the old cursor state.
-                    for subquery in non_from_clause_subqueries
-                        .iter_mut()
-                        .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
-                    {
-                        let rerun_for_target_scan =
-                            subquery.reads_table(target_table.namespace, target_table.table.name());
-                        let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-                        emit_non_from_clause_subquery(
+                WithBindings {
+                    after: After::Restore,
+                    body: |resolver: &mut Resolver<'_>| -> Result<()> {
+                        bind_returning_row_image(
                             program,
-                            &t_ctx.resolver,
-                            *subquery_plan,
-                            &subquery.query_type,
-                            subquery.correlated || rerun_for_target_scan,
+                            table_references,
+                            start,
+                            effective_rowid_reg,
+                            resolver,
+                            &layout,
                         )?;
-                    }
-                    Ok(())
-                })();
-                restore_returning_row_image_in_cache(&mut t_ctx.resolver, cache_state);
-                result?;
+                        // Emit RETURNING subqueries after Insert so correlated references
+                        // resolve against the post-write row image, not the old cursor state.
+                        for subquery in non_from_clause_subqueries
+                            .iter_mut()
+                            .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
+                        {
+                            let rerun_for_target_scan = subquery
+                                .reads_table(target_table.namespace, target_table.table.name());
+                            let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
+                            emit_non_from_clause_subquery(
+                                program,
+                                resolver,
+                                *subquery_plan,
+                                &subquery.query_type,
+                                subquery.correlated || rerun_for_target_scan,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                }
+                .run(&mut t_ctx.resolver)?;
             }
 
             // Emit RETURNING results if specified
@@ -2385,41 +2284,31 @@ fn emit_update_insns<'a>(
                     connection,
                 );
                 if !relevant_triggers.is_empty() {
-                    // Build raw NEW registers. Values are encoded at this point;
-                    // fire_trigger will decode them via decode_trigger_registers.
-                    let new_registers_after: Vec<usize> = (0..col_len)
-                        .map(|i| layout.to_register(start, i))
-                        .chain(std::iter::once(effective_rowid_reg))
-                        .collect();
-
-                    // Use preserved OLD registers from BEFORE trigger
-                    let old_registers_after = preserved_old_registers;
+                    // The NEW row. Values are encoded at this point; the
+                    // triggers see them decoded.
+                    let new_row = RowImage::seam_from_registers(
+                        (0..col_len).map(|i| layout.to_register(start, i)).collect(),
+                        effective_rowid_reg,
+                    );
 
                     // Propagate conflict resolution to AFTER trigger context (same logic as BEFORE)
-                    let trigger_ctx_after = update_trigger_context(
-                        program,
-                        &btree_table,
-                        Some(new_registers_after),
-                        DmlRowForm::Stored,
-                        old_registers_after,
-                        or_conflict,
-                    );
+                    let override_conflict = update_trigger_conflict(program, or_conflict);
 
                     // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body,
                     // not skip post-row work (RETURNING, CDC).
-                    let after_trigger_done = program.allocate_label();
-                    for trigger in relevant_triggers {
-                        fire_trigger(
-                            program,
-                            &mut t_ctx.resolver,
-                            trigger,
-                            &trigger_ctx_after,
-                            connection,
-                            update_namespace,
-                            after_trigger_done,
-                        )?;
-                    }
-                    program.preassign_label_to_next_insn(after_trigger_done);
+                    Scope::new(program).run(FireTriggers {
+                        triggers: relevant_triggers,
+                        table: &btree_table,
+                        new: Some(new_row),
+                        new_form: DmlRowForm::Stored,
+                        // The OLD row that the BEFORE triggers preserved.
+                        old: preserved_old_registers.map(trigger_row),
+                        override_conflict,
+                        on_ignore: OnIgnore::EndTriggers,
+                        connection,
+                        namespace: update_namespace,
+                        resolver: &mut t_ctx.resolver,
+                    })?;
                 }
             }
         }
@@ -2460,21 +2349,24 @@ fn emit_update_index_and_fk_checks(
     table_references: &mut TableReferences,
     target_table: &Arc<JoinedTable>,
     indexes_to_update: &[Arc<Index>],
-    index_cursors: &[(usize, usize)],
-    all_index_cursors: &[(Arc<Index>, usize)],
+    index_cursors: &[(OpenCursor, Val)],
+    all_index_cursors: &[(Arc<Index>, OpenCursor)],
     target_table_cursor_id: usize,
+    table_cursor: OpenCursor,
     internal_id: crate::ast::TableInternalId,
     layout: &ColumnLayout,
     beg: usize,
+    old_rowid: Val,
     start: usize,
     effective_rowid_reg: usize,
     rowid_set_clause_reg: Option<usize>,
+    set_rowid: Option<Val>,
     rowid_alias_index: Option<usize>,
     updates_rowid: bool,
     effective_rowid_alias_conflict: ResolveType,
     or_conflict: ResolveType,
-    skip_row_label: BranchOffset,
-    check_rowid_not_exists_label: Option<BranchOffset>,
+    skip_row: Target,
+    row_gone: Option<Target>,
     table_name: &str,
     update_namespace: NamespaceRef,
     update_database_id: usize,
@@ -2495,12 +2387,11 @@ fn emit_update_index_and_fk_checks(
 
     // Per-index context collected in Phase 1, consumed by Phases 2 and 3.
     struct IndexUpdatePhaseCtx {
-        idx_cursor_id: usize,
-        record_reg: usize,
-        idx_start_reg: usize,
-        num_cols: usize,
-        old_satisfies_where: Option<usize>,
-        new_satisfies_where: Option<usize>,
+        cursor: OpenCursor,
+        record: Val,
+        key: Key,
+        old_member: Membership,
+        new_member: Membership,
     }
 
     let mut idx_phase_ctxs: Vec<IndexUpdatePhaseCtx> = Vec::with_capacity(indexes_to_update.len());
@@ -2527,6 +2418,7 @@ fn emit_update_index_and_fk_checks(
         });
         reg
     });
+    let recheck_after_replace = recheck_after_replace_reg.map(Val::seam_from_register);
 
     // A rowid REPLACE runs before the UNIQUE index checks, unless the REPLACE
     // comes from the table definition and not from the statement. Then it runs
@@ -2542,132 +2434,75 @@ fn emit_update_index_and_fk_checks(
             connection,
             table_references,
             target_table,
-            target_table_cursor_id,
+            table_cursor,
             all_index_cursors,
-            rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
-            beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
-            recheck_after_replace_reg,
+            set_rowid.expect("rowid_set_clause_reg must be set"),
+            old_rowid,
+            row_gone.expect("check_rowid_not_exists_label must be set when rowid is updated"),
+            recheck_after_replace,
             update_namespace,
             t_ctx,
         )?;
     }
 
     // ---- Phase 1: Constraint checks + new key build ----
+    let new_row = RowImage::seam_from_registers(
+        (0..target_table.table.columns().len())
+            .map(|i| layout.to_register(start, i))
+            .collect(),
+        effective_rowid_reg,
+    );
     let mut seen_replace = false;
-    for (index, (idx_cursor_id, record_reg)) in indexes_to_update.iter().zip(index_cursors) {
-        let (old_satisfies_where, new_satisfies_where) = if index.where_clause.is_some() {
-            let old_satisfied_reg = emit_partial_index_where_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                target_table_cursor_id,
-                internal_id,
-                index,
-            )?
-            .expect("index.where_clause was checked to be Some above");
-
-            // Evaluate the partial index predicate against the NEW row image.
-            // We use emit_dml_expr_index_value which properly sets up SelfTableContext::ForDML,
-            // allowing resolve_union_from_column to find type definitions for custom type
-            // functions like union_tag() in the WHERE clause.
-            let new_where_expr = index
-                .where_clause
-                .as_ref()
-                .expect("checked where clause to exist")
-                .as_ref()
-                .clone();
-            let columns = target_table.table.columns();
-            let column_regs: Vec<usize> = columns
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    if col.is_rowid_alias() {
-                        effective_rowid_reg
-                    } else {
-                        layout.to_register(start, i)
-                    }
-                })
-                .collect();
-            let new_satisfied_reg = program.alloc_register();
-            let bt = target_table.table.require_btree()?;
-            emit_dml_expr_index_value(
-                program,
-                &t_ctx.resolver,
-                new_where_expr,
-                crate::translate::expr::SelfReference::PartialIndexWhere,
-                columns,
-                &column_regs,
-                effective_rowid_reg,
-                &bt,
-                new_satisfied_reg,
-            )?;
-
-            // now we have two registers that tell us whether or not the old and new values satisfy
-            // the partial index predicate, and we can use those to decide whether or not to
-            // delete/insert a new index entry for this partial index.
-            (Some(old_satisfied_reg), Some(new_satisfied_reg))
-        } else {
-            (None, None)
-        };
+    for (index, (idx_cursor, record_place)) in indexes_to_update.iter().zip(index_cursors) {
+        let bt = target_table
+            .table
+            .btree()
+            .expect("expected btree table: no indexes on virtual tables");
+        let mut cx = Scope::new(program);
+        // Whether the old row and the new row satisfy the predicate of a
+        // partial index. These decide whether to delete the old index entry
+        // and whether to insert the new one.
+        let old_member = cx.run(InIndex {
+            index,
+            row: RowSource::Cursor(CursorRow {
+                cursor: table_cursor,
+                table_id: internal_id,
+                tables: table_references,
+            }),
+            resolver: &t_ctx.resolver,
+        })?;
+        let new_member = cx.run(InIndex {
+            index,
+            row: RowSource::Image {
+                row: &new_row,
+                table: &bt,
+            },
+            resolver: &t_ctx.resolver,
+        })?;
 
         // Build new index key for constraint checking and later insertion (Phase 3).
-        let num_cols = index.columns.len();
-        let idx_start_reg = program.alloc_registers(num_cols + 1);
-        let rowid_reg = effective_rowid_reg;
-
-        for (i, col) in index.columns.iter().enumerate() {
-            emit_index_column_value_new_image(
-                program,
-                &t_ctx.resolver,
-                target_table.table.columns(),
-                start,
-                rowid_reg,
-                col,
-                idx_start_reg + i,
-                layout,
-                &target_table
-                    .table
-                    .btree()
-                    .expect("expected btree table: no indexes on virtual tables"),
-            )?;
-        }
-        // last register is the rowid
-        program.emit_insn(Insn::Copy {
-            src_reg: rowid_reg,
-            dst_reg: idx_start_reg + num_cols,
-            extra_amount: 0,
-        });
-
+        let key = cx.run(IndexKey {
+            index,
+            of: KeyOf::Image {
+                row: &new_row,
+                table: &bt,
+                rowid_alias: RowidAliasValue::InRowid,
+            },
+            resolver: &t_ctx.resolver,
+        })?;
         // Apply affinity BEFORE MakeRecord so the index record has correctly converted values.
         // This is needed for all indexes (not just unique) because the index should store
         // values with proper affinity conversion.
-        let aff = index
-            .columns
-            .iter()
-            .map(|ic| {
-                if ic.pos_in_table == EXPR_INDEX_SENTINEL {
-                    Affinity::Blob.aff_mask()
-                } else {
-                    target_table.table.columns()[ic.pos_in_table]
-                        .affinity()
-                        .aff_mask()
-                }
-            })
-            .collect::<String>();
-        program.emit_insn(Insn::Affinity {
-            start_reg: idx_start_reg,
-            count: NonZeroUsize::new(num_cols).expect("nonzero col count"),
-            affinities: aff,
+        cx.run(ConvertKey {
+            key,
+            index,
+            table: &bt,
+            affinities: Affinities::ByPosition,
         });
-
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(idx_start_reg),
-            count: to_u32(num_cols + 1),
-            dest_reg: to_u32(*record_reg),
-            index_name: Some(index.name.as_str().to_string()),
-            affinity_str: None,
+        let record = cx.run(IndexRecord {
+            key,
+            index,
+            place: RecordPlace::Declared(*record_place),
         });
 
         // Handle unique constraint BEFORE IdxDelete (matches SQLite order).
@@ -2691,111 +2526,80 @@ fn emit_update_index_and_fk_checks(
                 );
             }
 
-            let constraint_check = program.allocate_label();
-
-            // For partial indexes, skip the constraint check if new values don't
+            // For partial indexes, the probe is skipped if new values don't
             // satisfy the WHERE clause (no insert → no conflict possible).
-            if let Some(new_satisfied) = new_satisfies_where {
-                program.emit_insn(Insn::IfNot {
-                    reg: new_satisfied,
-                    target_pc: constraint_check,
-                    jump_if_null: true,
-                });
-            }
+            // A hit on the row that we are currently changing is not a
+            // conflict. The REPLACE delete below reads the rowid of the other
+            // row from this register.
+            let other_rowid = Scope::new(program).run(DeclareVal);
+            let probe = ProbeUniqueIndex {
+                cursor: *idx_cursor,
+                key: key.columns(),
+                only_if: Some(new_member),
+                found: FoundRowid::Into(other_rowid),
+                own: Some(old_rowid),
+            };
+            Scope::new(program).run(probe.over(|cx| -> Result<()> {
+                match idx_conflict {
+                    ResolveType::Ignore => {
+                        // For IGNORE, skip this row's update but continue with other rows
+                        cx.run(Jump(skip_row));
+                    }
+                    ResolveType::Replace => {
+                        let original_rowid = cx.run(NewVal(Value::Of(old_rowid)));
 
-            // check if the record already exists in the index for unique indexes and abort if so
-            program.emit_insn(Insn::NoConflict {
-                cursor_id: *idx_cursor_id,
-                target_pc: constraint_check,
-                record_reg: idx_start_reg,
-                num_regs: num_cols,
-            });
+                        // Seek to the conflicting row
+                        let other_row = SkipUnlessRow {
+                            cursor: table_cursor,
+                            rowid: other_rowid,
+                        };
+                        cx.run(other_row.over(|cx| {
+                            emit_replace_delete(
+                                cx.seam_program(),
+                                connection,
+                                table_references,
+                                target_table,
+                                table_cursor,
+                                all_index_cursors,
+                                other_rowid,
+                                recheck_after_replace,
+                                update_namespace,
+                                t_ctx,
+                            )
+                        }))?;
 
-            let idx_rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::IdxRowId {
-                cursor_id: *idx_cursor_id,
-                dest: idx_rowid_reg,
-            });
-
-            // Skip over the UNIQUE constraint failure if the existing row is the one that we are currently changing
-            program.emit_insn(Insn::Eq {
-                lhs: beg,
-                rhs: idx_rowid_reg,
-                target_pc: constraint_check,
-                flags: CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            match idx_conflict {
-                ResolveType::Ignore => {
-                    // For IGNORE, skip this row's update but continue with other rows
-                    program.emit_insn(Insn::Goto {
-                        target_pc: skip_row_label,
-                    });
+                        // Seek back to the original row we're updating. A foreign
+                        // key action run by the delete may have deleted it; then
+                        // skip it, like SQLite.
+                        cx.run(SeekRow {
+                            cursor: table_cursor,
+                            rowid: original_rowid,
+                            form: SeekForm::SeekRowid,
+                            if_missing: skip_row,
+                        });
+                    }
+                    _ => {
+                        // ABORT/FAIL/ROLLBACK behavior
+                        emit_unique_conflict_halt(
+                            cx.seam_program(),
+                            &t_ctx.resolver,
+                            &*target_table.table.require_btree()?,
+                            index,
+                            key,
+                            idx_conflict,
+                        )?;
+                    }
                 }
-                ResolveType::Replace => {
-                    let original_rowid_reg = program.alloc_register();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: beg,
-                        dst_reg: original_rowid_reg,
-                        extra_amount: 0,
-                    });
-
-                    // Seek to the conflicting row
-                    let after_delete_label = program.allocate_label();
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id: target_table_cursor_id,
-                        src_reg: idx_rowid_reg,
-                        target_pc: after_delete_label, // Skip if row doesn't exist
-                    });
-
-                    emit_replace_delete(
-                        program,
-                        connection,
-                        table_references,
-                        target_table,
-                        target_table_cursor_id,
-                        all_index_cursors,
-                        idx_rowid_reg,
-                        recheck_after_replace_reg,
-                        update_namespace,
-                        t_ctx,
-                    )?;
-
-                    program.preassign_label_to_next_insn(after_delete_label);
-
-                    // Seek back to the original row we're updating. A foreign
-                    // key action run by the delete may have deleted it; then
-                    // skip it, like SQLite.
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id: target_table_cursor_id,
-                        src_reg: original_rowid_reg,
-                        target_pc: skip_row_label,
-                    });
-                }
-                _ => {
-                    // ABORT/FAIL/ROLLBACK behavior
-                    emit_unique_conflict_halt(
-                        program,
-                        &t_ctx.resolver,
-                        &*target_table.table.require_btree()?,
-                        index,
-                        idx_start_reg,
-                        num_cols,
-                        idx_conflict,
-                    )?;
-                }
-            }
-
-            program.preassign_label_to_next_insn(constraint_check);
+                Ok(())
+            }))?;
         }
 
         idx_phase_ctxs.push(IndexUpdatePhaseCtx {
-            idx_cursor_id: *idx_cursor_id,
-            record_reg: *record_reg,
-            idx_start_reg,
-            num_cols,
-            old_satisfies_where,
-            new_satisfies_where,
+            cursor: *idx_cursor,
+            record,
+            key,
+            old_member,
+            new_member,
         });
     }
 
@@ -2811,13 +2615,12 @@ fn emit_update_index_and_fk_checks(
             connection,
             table_references,
             target_table,
-            target_table_cursor_id,
+            table_cursor,
             all_index_cursors,
-            rowid_set_clause_reg.expect("rowid_set_clause_reg must be set"),
-            beg,
-            check_rowid_not_exists_label
-                .expect("check_rowid_not_exists_label must be set when rowid is updated"),
-            recheck_after_replace_reg,
+            set_rowid.expect("rowid_set_clause_reg must be set"),
+            old_rowid,
+            row_gone.expect("check_rowid_not_exists_label must be set when rowid is updated"),
+            recheck_after_replace,
             update_namespace,
             t_ctx,
         )?;
@@ -2834,33 +2637,27 @@ fn emit_update_index_and_fk_checks(
             target_pc: recheck_done,
             jump_if_null: true,
         });
-        if let Some(target_reg) = rowid_set_clause_reg {
-            let rowid_ok = program.allocate_label();
-            program.emit_insn(Insn::Eq {
-                lhs: target_reg,
-                rhs: beg,
-                target_pc: rowid_ok,
-                flags: CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: target_reg,
-                target_pc: rowid_ok,
-            });
-            emit_rowid_conflict_halt(
-                program,
-                target_table,
-                rowid_alias_index,
-                target_reg,
-                ResolveType::Abort,
-            );
-            program.preassign_label_to_next_insn(rowid_ok);
+        if let Some(target) = set_rowid {
+            let probe = ProbeRowid {
+                cursor: table_cursor,
+                rowid: target,
+                own: Some(old_rowid),
+            };
+            Scope::new(program).run(probe.over(|cx| {
+                emit_rowid_conflict_halt(
+                    cx.seam_program(),
+                    target_table,
+                    rowid_alias_index,
+                    target,
+                    ResolveType::Abort,
+                )
+            }))?;
             // NotExists moved the table cursor off the row under update.
-            program.emit_insn(Insn::NotExists {
-                cursor: target_table_cursor_id,
-                rowid_reg: beg,
-                target_pc: check_rowid_not_exists_label
+            Scope::new(program).run(SeekRow {
+                cursor: table_cursor,
+                rowid: old_rowid,
+                form: SeekForm::NotExists,
+                if_missing: row_gone
                     .expect("check_rowid_not_exists_label must be set when rowid is updated"),
             });
         }
@@ -2868,42 +2665,23 @@ fn emit_update_index_and_fk_checks(
             if !index.unique {
                 continue;
             }
-            let index_ok = program.allocate_label();
-            if let Some(new_satisfied) = ctx.new_satisfies_where {
-                program.emit_insn(Insn::IfNot {
-                    reg: new_satisfied,
-                    target_pc: index_ok,
-                    jump_if_null: true,
-                });
-            }
-            program.emit_insn(Insn::NoConflict {
-                cursor_id: ctx.idx_cursor_id,
-                target_pc: index_ok,
-                record_reg: ctx.idx_start_reg,
-                num_regs: ctx.num_cols,
-            });
-            let idx_rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::IdxRowId {
-                cursor_id: ctx.idx_cursor_id,
-                dest: idx_rowid_reg,
-            });
-            program.emit_insn(Insn::Eq {
-                lhs: beg,
-                rhs: idx_rowid_reg,
-                target_pc: index_ok,
-                flags: CmpInsFlags::default(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            emit_unique_conflict_halt(
-                program,
-                &t_ctx.resolver,
-                &*target_table.table.require_btree()?,
-                index,
-                ctx.idx_start_reg,
-                ctx.num_cols,
-                ResolveType::Abort,
-            )?;
-            program.preassign_label_to_next_insn(index_ok);
+            let probe = ProbeUniqueIndex {
+                cursor: ctx.cursor,
+                key: ctx.key.columns(),
+                only_if: Some(ctx.new_member),
+                found: FoundRowid::New,
+                own: Some(old_rowid),
+            };
+            Scope::new(program).run(probe.over(|cx| {
+                emit_unique_conflict_halt(
+                    cx.seam_program(),
+                    &t_ctx.resolver,
+                    &*target_table.table.require_btree()?,
+                    index,
+                    ctx.key,
+                    ResolveType::Abort,
+                )
+            }))?;
         }
         program.preassign_label_to_next_insn(recheck_done);
     }
@@ -2978,70 +2756,32 @@ fn emit_update_index_and_fk_checks(
     // ---- Phase 2: Delete old index entries ----
     // All constraint checks passed. Now safe to mutate indexes.
     for (index, ctx) in indexes_to_update.iter().zip(idx_phase_ctxs.iter()) {
-        let mut skip_delete_label = None;
-
-        if let Some(old_satisfied) = ctx.old_satisfies_where {
-            skip_delete_label = Some(program.allocate_label());
-            program.emit_insn(Insn::IfNot {
-                reg: old_satisfied,
-                target_pc: skip_delete_label.unwrap(),
-                jump_if_null: true,
-            });
-        }
-
-        let num_regs = index.columns.len() + 1;
-        let delete_start_reg = program.alloc_registers(num_regs);
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                target_table_cursor_id,
-                internal_id,
-                column_index,
-                delete_start_reg + reg_offset,
-            )?;
-        }
-        program.emit_insn(Insn::RowId {
-            cursor_id: target_table_cursor_id,
-            dest: delete_start_reg + num_regs - 1,
-        });
-        program.emit_insn(Insn::IdxDelete {
-            start_reg: delete_start_reg,
-            num_regs,
-            cursor_id: ctx.idx_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        });
-
-        if let Some(label) = skip_delete_label {
-            program.preassign_label_to_next_insn(label);
-        }
+        Scope::new(program).run(RemoveIndexEntry {
+            cursor: ctx.cursor,
+            index,
+            of: KeyOf::Cursor {
+                row: CursorRow {
+                    cursor: table_cursor,
+                    table_id: internal_id,
+                    tables: table_references,
+                },
+                rowid: RowidOf::Cursor,
+            },
+            only_if: ctx.old_member,
+            resolver: &t_ctx.resolver,
+        })?;
     }
 
     // ---- Phase 3: Insert new index entries ----
     for ctx in idx_phase_ctxs.iter() {
-        let mut skip_insert_label = None;
-
-        if let Some(new_satisfied) = ctx.new_satisfies_where {
-            skip_insert_label = Some(program.allocate_label());
-            program.emit_insn(Insn::IfNot {
-                reg: new_satisfied,
-                target_pc: skip_insert_label.unwrap(),
-                jump_if_null: true,
-            });
-        }
-
-        program.emit_insn(Insn::IdxInsert {
-            cursor_id: ctx.idx_cursor_id,
-            record_reg: ctx.record_reg,
-            unpacked_start: Some(ctx.idx_start_reg),
-            unpacked_count: Some((ctx.num_cols + 1) as u32),
-            flags: IdxInsertFlags::new().nchange(true),
-        });
-
-        if let Some(label) = skip_insert_label {
-            program.preassign_label_to_next_insn(label);
-        }
+        Scope::new(program).run(AddIndexEntry {
+            cursor: ctx.cursor,
+            entry: NewEntry::Built {
+                key: ctx.key,
+                record: ctx.record,
+            },
+            only_if: ctx.new_member,
+        })?;
     }
 
     Ok(())
@@ -3055,45 +2795,39 @@ fn emit_rowid_replace<'a>(
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
     target_table: &Arc<JoinedTable>,
-    target_table_cursor_id: usize,
-    all_index_cursors: &[(Arc<Index>, usize)],
-    new_rowid_reg: usize,
-    old_rowid_reg: usize,
-    row_not_found_label: BranchOffset,
-    recheck_after_replace_reg: Option<usize>,
+    target_table_cursor: OpenCursor,
+    all_index_cursors: &[(Arc<Index>, OpenCursor)],
+    new_rowid: Val,
+    old_rowid: Val,
+    row_not_found: Target,
+    recheck_after_replace: Option<Val>,
     update_namespace: NamespaceRef,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> crate::Result<()> {
-    let no_rowid_conflict_label = program.allocate_label();
-    program.emit_insn(Insn::Eq {
-        lhs: new_rowid_reg,
-        rhs: old_rowid_reg,
-        target_pc: no_rowid_conflict_label,
-        flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.emit_insn(Insn::NotExists {
-        cursor: target_table_cursor_id,
-        rowid_reg: new_rowid_reg,
-        target_pc: no_rowid_conflict_label,
-    });
-    emit_replace_delete(
-        program,
-        connection,
-        table_references,
-        target_table,
-        target_table_cursor_id,
-        all_index_cursors,
-        new_rowid_reg,
-        recheck_after_replace_reg,
-        update_namespace,
-        t_ctx,
-    )?;
-    program.preassign_label_to_next_insn(no_rowid_conflict_label);
-    program.emit_insn(Insn::NotExists {
-        cursor: target_table_cursor_id,
-        rowid_reg: old_rowid_reg,
-        target_pc: row_not_found_label,
+    let probe = ProbeRowid {
+        cursor: target_table_cursor,
+        rowid: new_rowid,
+        own: Some(old_rowid),
+    };
+    Scope::new(program).run(probe.over(|cx| {
+        emit_replace_delete(
+            cx.seam_program(),
+            connection,
+            table_references,
+            target_table,
+            target_table_cursor,
+            all_index_cursors,
+            new_rowid,
+            recheck_after_replace,
+            update_namespace,
+            t_ctx,
+        )
+    }))?;
+    Scope::new(program).run(SeekRow {
+        cursor: target_table_cursor,
+        rowid: old_rowid,
+        form: SeekForm::NotExists,
+        if_missing: row_not_found,
     });
     Ok(())
 }
@@ -3103,71 +2837,51 @@ fn emit_rowid_conflict_halt(
     program: &mut ProgramBuilder,
     target_table: &JoinedTable,
     rowid_alias_index: Option<usize>,
-    target_reg: usize,
+    new_rowid: Val,
     on_conflict: ResolveType,
-) {
-    let table_name = target_table.table.name();
-    let raw_desc = if let Some(idx) = rowid_alias_index {
-        table_name.to_string()
-            + "."
-            + target_table
-                .table
-                .columns()
-                .get(idx)
-                .unwrap()
-                .name
-                .as_ref()
-                .map_or("", |v| v)
-    } else {
-        table_name.to_string() + ".rowid"
-    };
-    program.emit_insn(Insn::Halt {
-        constraint_info: Some(Box::new(ConstraintInfo::primary_key(
-            table_name,
-            target_table
-                .table
-                .btree()
-                .unwrap()
-                .primary_key_constraint_name
-                .clone(),
-            vec![rowid_alias_index.map_or_else(
-                || "rowid".to_string(),
-                |idx| target_table.table.columns()[idx].name.clone().unwrap(),
-            )],
-            vec![target_reg],
-        ))),
-        err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
-        description: raw_desc,
-        on_error: program.constraint_halt_on_error(on_conflict),
-        description_reg: None,
+) -> crate::Result<()> {
+    let column = rowid_alias_index.map_or("rowid", |idx| {
+        target_table.table.columns()[idx]
+            .name
+            .as_deref()
+            .expect("a rowid alias column has a name")
     });
+    Scope::new(program).run(ConstraintHalt {
+        failed: Failed::Rowid {
+            table: target_table.table.name(),
+            column,
+            report: RowidReport::Constraint {
+                constraint_name: target_table
+                    .table
+                    .btree()
+                    .unwrap()
+                    .primary_key_constraint_name
+                    .clone(),
+                value: new_rowid,
+            },
+        },
+        on_error: OnError::OfMode(on_conflict),
+    })
 }
 
-/// Halt with the UNIQUE error for the new key in `idx_start_reg..idx_start_reg + num_cols`.
+/// Halt with the UNIQUE error for the new key `key`.
 fn emit_unique_conflict_halt(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     btree_table: &BTreeTable,
     index: &Index,
-    idx_start_reg: usize,
-    num_cols: usize,
+    key: Key,
     on_conflict: ResolveType,
 ) -> crate::Result<()> {
-    let mut constraint_info = ConstraintInfo::unique_index(
-        btree_table,
-        index,
-        (idx_start_reg..idx_start_reg + num_cols).collect(),
-    );
-    emit_constraint_values_decode(program, resolver, btree_table, &mut constraint_info)?;
-    let err_code = constraint_info.kind.sqlite_extended_result_code();
-    program.emit_insn(Insn::Halt {
-        constraint_info: Some(Box::new(constraint_info)),
-        err_code,
-        description: format_unique_violation_desc(btree_table, index),
-        on_error: program.constraint_halt_on_error(on_conflict),
-        description_reg: None,
-    });
-    Ok(())
+    Scope::new(program).run(ConstraintHalt {
+        failed: Failed::UniqueIndex {
+            table: btree_table,
+            index,
+            key: key.columns(),
+            resolver,
+        },
+        on_error: OnError::OfMode(on_conflict),
+    })
 }
 
 /// Record in CDC the new values of the stored generated columns the UPDATE changes.

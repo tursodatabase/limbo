@@ -27,17 +27,21 @@ use std::sync::Arc;
 use turso_core::alloc::TryClone;
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
+use turso_core::rowid_watermark::{NewRowidNeverReused, OpenWatermarks, OpenWatermarksForRead};
 use turso_core::schema::{
     is_user_relation_name, BTreeTable, RelationKind, Schema, UniqueSet, SQLITE_SEQUENCE_TABLE_NAME,
 };
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
+use turso_core::table_rows::{
+    Action as RowAction, ApplyToCatalog, ChangeCounts, ChangeFirstRow, ConstantOrder, Find,
+    IfMissing, IndexKeys, InsertOrder, InsertRow, OnDuplicate, OpenTable, OpenTableForWrite,
+    Overwrite, Rowid, Set, Test, Update, Val, Value as RowValue,
+};
 use turso_core::{
-    emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write, to_u32, AccessStatement,
-    Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags, CollationSeq,
-    Connection, CreateTable, CursorType, DropColumn, InsertFlags, Insn, LimboError, LoadStep,
-    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RegisterOrLiteral, RelationName, SqliteCatalog,
-    Value,
+    AccessStatement, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CollationSeq,
+    Connection, CreateTable, DropColumn, LimboError, LoadStep, NewOwner, NewVal, Numeric,
+    OwnerColumn, ProgramBuilder, RelationName, Scope, SqliteCatalog, Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -55,8 +59,7 @@ use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::policies::{self, TablePolicies};
 use crate::roles::schema_roles;
 use crate::schema_init::{is_stored_catalog_table, TableInit};
-use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
-use crate::unique_index::emit_unique_index_insert;
+use crate::schema_state::{change_schema_state, schema_state};
 use turso_core::security::policy::RowPolicy;
 
 pub(crate) const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
@@ -100,6 +103,7 @@ const CLASS_COLUMNS: [&str; 12] = [
 
 const CLASS_COLUMN_COUNT: usize = CLASS_COLUMNS.len();
 
+const COLUMN_OID: usize = column_position("oid");
 const COLUMN_RELNAME: usize = column_position("relname");
 const COLUMN_RELENGINENAMESPACE: usize = column_position("relenginenamespace");
 const COLUMN_RELPRIVILEGES: usize = column_position("relprivileges");
@@ -908,17 +912,19 @@ impl Catalog for PostgresCatalog {
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
         SqliteCatalog.emit(program, ctx, cmd)?;
+        // The class rows follow the bytecode of the engine's catalog.
+        let cx = &mut Scope::new(program);
         match cmd {
             CatalogCmd::CreateTable(table) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
-                    emit_new_table_rows(program, &rows, table)?;
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, true)? {
+                    emit_new_table_rows(cx, &rows, table)?;
                 }
             }
             CatalogCmd::CreateIndex(index) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, true)? {
                     let table_oid = rows.oid_of(index.namespace, index.table);
                     rows.new_relation(
-                        program,
+                        cx,
                         NewRelation {
                             namespace: index.namespace,
                             name: index.written_name.as_str(),
@@ -931,14 +937,14 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropIndex(index) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.dropped_relation(program, index.namespace, index.name)?;
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, false)? {
+                    rows.dropped_relation(cx, index.namespace, index.name)?;
                 }
             }
             CatalogCmd::CreateSequence(sequence) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, true)? {
                     rows.new_relation(
-                        program,
+                        cx,
                         NewRelation::of_relation(
                             sequence.namespace,
                             sequence.name,
@@ -948,8 +954,8 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropSequence(sequence) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.dropped_relation(program, sequence.namespace, sequence.name)?;
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, false)? {
+                    rows.dropped_relation(cx, sequence.namespace, sequence.name)?;
                 }
             }
             CatalogCmd::DropTable(table) => {
@@ -959,19 +965,19 @@ impl Catalog for PostgresCatalog {
                 }
                 // The class rows that go away with the table: its own and
                 // those of its indexes.
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, false)? {
                     let table_oid = rows.oid_of(table.namespace, table.name);
-                    rows.dropped_relation(program, table.namespace, table.name)?;
+                    rows.dropped_relation(cx, table.namespace, table.name)?;
                     for index in table.indexes {
-                        rows.dropped_relation(program, table.namespace, index)?;
+                        rows.dropped_relation(cx, table.namespace, index)?;
                     }
-                    rows.dropped_rowid_primary_key_index(program, table.namespace, table_oid)?;
+                    rows.dropped_rowid_primary_key_index(cx, table.namespace, table_oid)?;
                 }
             }
             CatalogCmd::CreateView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, true)? {
                     rows.new_relation(
-                        program,
+                        cx,
                         NewRelation {
                             name: view.written_name.as_str(),
                             ..NewRelation::of_relation(
@@ -984,9 +990,9 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::CreateMaterializedView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, true)? {
                     rows.new_relation(
-                        program,
+                        cx,
                         NewRelation {
                             name: view.written_name.as_str(),
                             ..NewRelation::of_relation(
@@ -999,8 +1005,8 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::DropView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.dropped_relation(program, view.namespace, view.name)?;
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, false)? {
+                    rows.dropped_relation(cx, view.namespace, view.name)?;
                 }
             }
             CatalogCmd::RenameTable(table) => {
@@ -1009,21 +1015,21 @@ impl Catalog for PostgresCatalog {
                     return Ok(());
                 }
                 // The automatic indexes get their new names with the table.
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+                if let Some(rows) = ClassRowWriter::open(cx, ctx, false)? {
                     rows.renamed_relation(
-                        program,
+                        cx,
                         table.namespace,
                         table.old_name,
                         table.written_new_name,
                     )?;
                     for (old_name, new_name) in table.renamed_automatic_indexes() {
-                        rows.renamed_engine_name(program, table.namespace, old_name, &new_name);
+                        rows.renamed_engine_name(cx, table.namespace, old_name, &new_name);
                     }
                 }
             }
             CatalogCmd::RenameColumn(column) => {
                 rename_owner_column(
-                    program,
+                    cx,
                     ctx,
                     column.namespace,
                     column.table,
@@ -1033,7 +1039,7 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::AlterColumn(column) => {
                 rename_owner_column(
-                    program,
+                    cx,
                     ctx,
                     column.namespace,
                     column.table,
@@ -1060,7 +1066,7 @@ impl Catalog for PostgresCatalog {
                 }
                 refuse_changed_view_width(ctx.schema, column.namespace, column.name, column.table)?;
                 if ctx.origin != CmdOrigin::Engine && ctx.database_id == MAIN_DB_ID {
-                    emit_dropped_column_comments(program, ctx, column)?;
+                    emit_dropped_column_comments(cx, ctx, column)?;
                 }
             }
             CatalogCmd::DropType(ty) => {
@@ -1230,8 +1236,8 @@ enum IndexedTable {
     /// The relation is not an index.
     None,
     Oid(i64),
-    /// The register of a table that the same statement creates.
-    Register(usize),
+    /// The oid of a table that the same statement creates.
+    NewTable(Val),
 }
 
 /// Inserts the class rows of a table and of the indexes of its PRIMARY KEY
@@ -1239,12 +1245,12 @@ enum IndexedTable {
 /// constraint, and the schema names it `sqlite_autoindex_<table>_<n>`. The
 /// primary key of a rowid table has no object in the schema.
 fn emit_new_table_rows(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope<'_>,
     rows: &ClassRowWriter<'_>,
     table: &CreateTable<'_>,
 ) -> turso_core::Result<()> {
-    let Some(table_oid_reg) = rows.new_relation(
-        program,
+    let Some(table_oid) = rows.new_relation(
+        cx,
         NewRelation {
             name: table.written_name.as_str(),
             ..NewRelation::of_relation(table.namespace, table.name, RelationKind::Table)
@@ -1256,27 +1262,27 @@ fn emit_new_table_rows(
     let btree = table.table;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
-    let mut new_index = |program: &mut ProgramBuilder,
+    let mut new_index = |cx: &mut Scope<'_>,
                          key: ConstraintKey<'_>,
                          engine_name: Option<&str>|
      -> turso_core::Result<()> {
         let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
         rows.new_relation(
-            program,
+            cx,
             NewRelation {
                 namespace: table.namespace,
                 name: &name,
                 engine_name,
                 kind: RelationKind::Index,
                 table: Some(table.name),
-                indexed_table: IndexedTable::Register(table_oid_reg),
+                indexed_table: IndexedTable::NewTable(table_oid),
             },
         )?;
         Ok(())
     };
     if btree.get_rowid_alias_column().is_some() {
-        new_index(program, ConstraintKey::PrimaryKey, None)?;
+        new_index(cx, ConstraintKey::PrimaryKey, None)?;
     }
     for set in &btree.unique_sets {
         if btree.get_rowid_alias_column().is_some() && set.is_primary_key {
@@ -1290,7 +1296,7 @@ fn emit_new_table_rows(
         } else {
             ConstraintKey::Unique(set)
         };
-        new_index(program, key, Some(&index.name))?;
+        new_index(cx, key, Some(&index.name))?;
     }
     Ok(())
 }
@@ -1363,7 +1369,7 @@ fn constraint_index_name(
 /// moves the comments of the later columns to the numbers those columns now
 /// have.
 fn emit_dropped_column_comments(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope<'_>,
     ctx: &CmdContext<'_>,
     column: &DropColumn<'_>,
 ) -> turso_core::Result<()> {
@@ -1384,19 +1390,14 @@ fn emit_dropped_column_comments(
         .position(|(before, after)| before.name != after.name)
         .unwrap_or(remaining.len());
     let column_number = position as i64 + 1;
-    emit_delete_comments(
-        program,
-        ctx.schema,
-        class.oid,
-        Dropped::Column(column_number),
-    )
+    emit_delete_comments(cx, ctx.schema, class.oid, Dropped::Column(column_number))
 }
 
 /// Stores the new name of column `old_name` of `table` in the class rows
 /// of the sequences that the column owns. A column that keeps its name owns
 /// the same sequences as before.
 fn rename_owner_column(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope<'_>,
     ctx: &CmdContext<'_>,
     namespace: NamespaceId,
     table: &str,
@@ -1406,18 +1407,18 @@ fn rename_owner_column(
     if old_name == new_name {
         return Ok(());
     }
-    if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-        rows.renamed_owner_column(program, namespace, table, old_name, new_name);
+    if let Some(rows) = ClassRowWriter::open(cx, ctx, false)? {
+        rows.renamed_owner_column(cx, namespace, table, old_name, new_name);
     }
     Ok(())
 }
 
-/// Writes the class rows that one statement changes, with cursors that it
+/// Writes the class rows that one statement changes, in a table that it
 /// opens once.
 struct ClassRowWriter<'a> {
     schema: &'a Schema,
     connection: &'a Arc<Connection>,
-    cursors: ClassTableCursors,
+    classes: ClassTable,
 }
 
 impl<'a> ClassRowWriter<'a> {
@@ -1426,33 +1427,32 @@ impl<'a> ClassRowWriter<'a> {
     /// [`writes_class_rows`], or the database has no class table.
     /// `allocates_oids` says that the statement adds a class row.
     fn open(
-        program: &mut ProgramBuilder,
+        cx: &mut Scope<'_>,
         ctx: &CmdContext<'a>,
         allocates_oids: bool,
     ) -> turso_core::Result<Option<Self>> {
         if !writes_class_rows(ctx)? {
             return Ok(None);
         }
-        let cursors = open_class_table_for_writing(program, ctx.schema, allocates_oids)?;
-        Ok(cursors.map(|cursors| Self {
+        let classes = open_class_table_for_writing(cx, ctx.schema, allocates_oids)?;
+        Ok(classes.map(|classes| Self {
             schema: ctx.schema,
             connection: ctx.connection,
-            cursors,
+            classes,
         }))
     }
 
     /// Inserts the class row of a relation that the statement creates, and
-    /// returns the register that holds its oid, or None for an engine
-    /// relation, which has no row. `name` is the relation's PostgreSQL name
+    /// returns its oid, or None for an engine relation, which has no row. `name` is the relation's PostgreSQL name
     /// and `engine_name` the name its object has in the schema.
     /// `table` is the table of an index, in the same namespace: its owner
     /// owns the index. Anything else is owned by the current role, which is
     /// what PostgreSQL's `GetUserId()` gives after `SET ROLE`.
     fn new_relation(
         &self,
-        program: &mut ProgramBuilder,
+        cx: &mut Scope<'_>,
         new: NewRelation<'_>,
-    ) -> turso_core::Result<Option<usize>> {
+    ) -> turso_core::Result<Option<Val>> {
         // Relation names are unique per schema across kinds.
         if is_user_relation_name(new.kind, new.name)
             && class_catalog(self.schema)
@@ -1468,7 +1468,7 @@ impl<'a> ClassRowWriter<'a> {
             .table
             .and_then(|table| relation_owner(self.schema, new.namespace, table))
             .unwrap_or_else(|| self.connection.current_role());
-        Ok(emit_class_row_insert(program, &self.cursors, new, owner))
+        Ok(emit_class_row_insert(cx, &self.classes, new, owner))
     }
 
     /// The oid of the class row of the relation that the schema calls
@@ -1482,7 +1482,7 @@ impl<'a> ClassRowWriter<'a> {
     /// Deletes the class row of a relation that the statement drops.
     fn dropped_relation(
         &self,
-        program: &mut ProgramBuilder,
+        cx: &mut Scope<'_>,
         namespace: NamespaceId,
         name: &str,
     ) -> turso_core::Result<()> {
@@ -1492,8 +1492,8 @@ impl<'a> ClassRowWriter<'a> {
         else {
             return Ok(());
         };
-        emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
-        emit_class_row_delete(program, &self.cursors, namespace, name);
+        emit_delete_comments(cx, self.schema, class.oid, Dropped::Relation)?;
+        emit_class_row_delete(cx, &self.classes, namespace, name);
         Ok(())
     }
 
@@ -1501,7 +1501,7 @@ impl<'a> ClassRowWriter<'a> {
     /// with oid `table_oid`, which the schema has no object for.
     fn dropped_rowid_primary_key_index(
         &self,
-        program: &mut ProgramBuilder,
+        cx: &mut Scope<'_>,
         namespace: NamespaceId,
         table_oid: i64,
     ) -> turso_core::Result<()> {
@@ -1512,15 +1512,15 @@ impl<'a> ClassRowWriter<'a> {
         }) else {
             return Ok(());
         };
-        emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
-        emit_class_row_delete_rowid_primary_key_index(program, &self.cursors, namespace, table_oid);
+        emit_delete_comments(cx, self.schema, class.oid, Dropped::Relation)?;
+        emit_class_row_delete_rowid_primary_key_index(cx, &self.classes, namespace, table_oid);
         Ok(())
     }
 
     /// Stores the new name of a relation. Its row keeps its oid and owner.
     fn renamed_relation(
         &self,
-        program: &mut ProgramBuilder,
+        cx: &mut Scope<'_>,
         namespace: NamespaceId,
         old_name: &str,
         new_name: &str,
@@ -1537,7 +1537,7 @@ impl<'a> ClassRowWriter<'a> {
                     None,
                 ));
             }
-            emit_class_row_rename(program, &self.cursors, namespace, old_name, new_name);
+            emit_class_row_rename(cx, &self.classes, namespace, old_name, new_name);
         }
         Ok(())
     }
@@ -1546,7 +1546,7 @@ impl<'a> ClassRowWriter<'a> {
     /// when its table is renamed. PostgreSQL keeps the index's own name.
     fn renamed_engine_name(
         &self,
-        program: &mut ProgramBuilder,
+        cx: &mut Scope<'_>,
         namespace: NamespaceId,
         old_name: &str,
         new_name: &str,
@@ -1554,13 +1554,7 @@ impl<'a> ClassRowWriter<'a> {
         let has_row = class_catalog(self.schema)
             .is_some_and(|catalog| catalog.get_by_name(namespace, old_name).is_some());
         if has_row {
-            emit_class_row_rename_engine_name(
-                program,
-                &self.cursors,
-                namespace,
-                old_name,
-                new_name,
-            );
+            emit_class_row_rename_engine_name(cx, &self.classes, namespace, old_name, new_name);
         }
     }
 
@@ -1568,7 +1562,7 @@ impl<'a> ClassRowWriter<'a> {
     /// rows of the sequences that the column owns.
     fn renamed_owner_column(
         &self,
-        program: &mut ProgramBuilder,
+        cx: &mut Scope<'_>,
         namespace: NamespaceId,
         table: &str,
         old_name: &str,
@@ -1591,21 +1585,25 @@ impl<'a> ClassRowWriter<'a> {
         }
         for (sequence, table_oid) in owned {
             emit_class_row_set_owned_by(
-                program,
-                &self.cursors,
+                cx,
+                &self.classes,
                 namespace,
                 &sequence,
                 table_oid,
                 Some(new_name),
             );
         }
-        OwnerColumnRenamed {
-            namespace,
-            table: table.to_string(),
-            old_name: old_name.to_string(),
-            new_name: new_name.to_string(),
-        }
-        .emit(program);
+        apply_to_catalog(
+            cx,
+            &self.classes,
+            OwnerColumnRenamed {
+                namespace,
+                table: table.to_string(),
+                old_name: old_name.to_string(),
+                new_name: new_name.to_string(),
+            },
+            [],
+        );
     }
 }
 
@@ -1639,8 +1637,9 @@ pub(crate) fn translate_access_statement(
     connection: &Arc<Connection>,
     statement: &AccessStatement<'_>,
 ) -> turso_core::Result<()> {
+    let cx = &mut Scope::new(program);
     let allocates_oids = matches!(statement, AccessStatement::CreatePolicy { .. });
-    let Some(cursors) = open_class_table_for_writing(program, schema, allocates_oids)? else {
+    let Some(classes) = open_class_table_for_writing(cx, schema, allocates_oids)? else {
         return match statement {
             AccessStatement::ChangeOwner {
                 owner: NewOwner::Column(_),
@@ -1674,19 +1673,23 @@ pub(crate) fn translate_access_statement(
                 None => 0,
             };
             emit_class_row_set_owned_by(
-                program,
-                &cursors,
+                cx,
+                &classes,
                 *namespace,
                 name,
                 table_oid,
                 owner.as_ref().map(|owner| owner.column.as_str()),
             );
-            OwnerColumnSet {
-                namespace: *namespace,
-                name: name.to_string(),
-                owner: owner.clone(),
-            }
-            .emit(program);
+            apply_to_catalog(
+                cx,
+                &classes,
+                OwnerColumnSet {
+                    namespace: *namespace,
+                    name: name.to_string(),
+                    owner: owner.clone(),
+                },
+                [],
+            );
         }
         AccessStatement::ChangeOwner {
             namespace,
@@ -1724,7 +1727,7 @@ pub(crate) fn translate_access_statement(
                     acl.change_owner(role_oid(other.relowner), role_oid(owner));
                     acl
                 });
-                emit_class_row_set_owner(program, &cursors, other.oid, owner, acl.as_ref());
+                emit_class_row_set_owner(cx, &classes, other.oid, owner, acl.as_ref());
             }
         }
         AccessStatement::Grant {
@@ -1827,7 +1830,7 @@ pub(crate) fn translate_access_statement(
                 if class.relacl.as_ref() == Some(&acl) {
                     continue;
                 }
-                emit_class_row_set_acl(program, &cursors, *namespace, name, &acl);
+                emit_class_row_set_acl(cx, &classes, *namespace, name, &acl);
             }
         }
         AccessStatement::SetRowSecurity {
@@ -1839,7 +1842,7 @@ pub(crate) fn translate_access_statement(
             if class.relrowsecurity == *enabled {
                 return Ok(());
             }
-            emit_class_row_set_row_security(program, &cursors, *namespace, name, *enabled);
+            emit_class_row_set_row_security(cx, &classes, *namespace, name, *enabled);
         }
         AccessStatement::CreatePolicy {
             namespace,
@@ -1884,8 +1887,8 @@ pub(crate) fn translate_access_statement(
                 ));
             }
             emit_class_row_set_policies(
-                program,
-                &cursors,
+                cx,
+                &classes,
                 *namespace,
                 name,
                 StoredPolicies::WithNewOid {
@@ -1920,7 +1923,7 @@ pub(crate) fn translate_access_statement(
             } else {
                 StoredPolicies::Text(relpolicies.stored_text())
             };
-            emit_class_row_set_policies(program, &cursors, *namespace, name, stored);
+            emit_class_row_set_policies(cx, &classes, *namespace, name, stored);
         }
         AccessStatement::CreateRole { .. }
         | AccessStatement::DropRole { .. }
@@ -2026,238 +2029,146 @@ fn resolve_role(
     })
 }
 
-/// PostgreSQL's error for a role name that names no role.
-/// The cursors of one statement's class row writes: the classes table, its
-/// name index, and `sqlite_sequence`, which keeps the highest oid ever used
-/// under the classes table's own name.
-struct ClassTableCursors {
-    table_cursor_id: usize,
-    index_cursor_id: usize,
-    index_name: String,
-    /// Only opened when the statement inserts a row, which allocates an oid.
-    seq_cursor_id: Option<usize>,
-    seq_table: Option<Arc<BTreeTable>>,
+/// The classes table of the main database, open for the writes of one
+/// statement.
+struct ClassTable {
+    table: OpenTable,
+    /// `sqlite_sequence`, which keeps the highest oid ever used under the
+    /// classes table's own name. Only opened when the statement inserts a
+    /// row or a policy, which allocates an oid.
+    watermarks: Option<OpenWatermarks>,
 }
 
 /// Opens the classes table of the main database for writing, or returns None
 /// when the database has no catalog, which only happens outside the
 /// frontend's own open path, such as a core-level open for tests.
-/// `allocates_oids` also opens `sqlite_sequence`, which inserting a class
-/// row updates.
+/// `allocates_oids` also opens `sqlite_sequence`, which allocating an oid
+/// updates.
 fn open_class_table_for_writing(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope<'_>,
     schema: &Schema,
     allocates_oids: bool,
-) -> turso_core::Result<Option<ClassTableCursors>> {
-    let Some(table) = schema.get_btree_table(NamespaceId::ROOT, CLASSES_TABLE_NAME) else {
+) -> turso_core::Result<Option<ClassTable>> {
+    let Some(table) = cx.run(OpenTableForWrite {
+        schema,
+        db: MAIN_DB_ID,
+        namespace: NamespaceId::ROOT,
+        table: CLASSES_TABLE_NAME,
+    })?
+    else {
         return Ok(None);
     };
-    let name_index = schema
-        .get_indices(NamespaceId::ROOT, CLASSES_TABLE_NAME)
-        .find(|index| index.name.as_str() == CLASSES_NAME_INDEX_NAME)
-        .cloned()
-        .ok_or_else(|| LimboError::Corrupt(format!("{CLASSES_TABLE_NAME} has no name index")))?;
-
-    let table_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: table_cursor_id,
-        root_page: RegisterOrLiteral::Literal(table.root_page),
-        db: MAIN_DB_ID,
-    });
-    let index_cursor_id = program.alloc_cursor_index(None, &name_index)?;
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: index_cursor_id,
-        root_page: RegisterOrLiteral::Literal(name_index.root_page),
-        db: MAIN_DB_ID,
-    });
-    let (seq_cursor_id, seq_table) = if allocates_oids {
-        let Some(seq_table) = schema.get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
-        else {
+    if !table.has_index(CLASSES_NAME_INDEX_NAME) {
+        return Err(LimboError::Corrupt(format!(
+            "{CLASSES_TABLE_NAME} has no name index"
+        )));
+    }
+    let watermarks = if allocates_oids {
+        let Some(watermarks) = cx.run(OpenWatermarksForRead {
+            schema,
+            db: MAIN_DB_ID,
+        }) else {
             return Err(LimboError::Corrupt(format!(
                 "a database with {CLASSES_TABLE_NAME} has no {SQLITE_SEQUENCE_TABLE_NAME}"
             )));
         };
-        let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_table.clone()));
-        program.emit_insn(Insn::OpenRead {
-            cursor_id: seq_cursor_id,
-            root_page: seq_table.root_page,
-            db: MAIN_DB_ID,
-        });
-        (Some(seq_cursor_id), Some(seq_table))
+        Some(watermarks)
     } else {
-        (None, None)
+        None
     };
-    Ok(Some(ClassTableCursors {
-        table_cursor_id,
-        index_cursor_id,
-        index_name: name_index.name.as_str().to_string(),
-        seq_cursor_id,
-        seq_table,
-    }))
+    Ok(Some(ClassTable { table, watermarks }))
 }
 
 /// Inserts the class row of a new relation under the next oid, owned by
-/// `owner`, and returns the register of the oid. Engine relations get no
-/// row, and no register.
+/// `owner`, and returns the oid. Engine relations get no row, and no oid.
+///
+/// The entry of the name index fails if another relation of the namespace
+/// has the name. The schema has already rejected a name it knows, so this
+/// only fails if the stored table has a relation the schema does not.
 fn emit_class_row_insert(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     new: NewRelation<'_>,
     owner: RoleId,
-) -> Option<usize> {
+) -> Option<Val> {
     if !is_user_relation_name(new.kind, new.engine_name.unwrap_or(new.name)) {
         return None;
     }
-    let oid_reg = emit_allocate_oid(program, cursors);
-
-    emit_class_name_index_insert(program, cursors, new.namespace, new.name, oid_reg);
-
-    let first_column_reg = program.alloc_registers(CLASS_COLUMN_COUNT);
-    for (column, value) in new_class_values(&new, owner).into_iter().enumerate() {
-        emit_class_value(program, value, first_column_reg + column);
-    }
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(first_column_reg),
-        count: to_u32(CLASS_COLUMN_COUNT),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: cursors.table_cursor_id,
-        key_reg: oid_reg,
-        record_reg,
-        flag: InsertFlags::new().skip_all_change_counts(),
-        table_name: CLASSES_TABLE_NAME.to_string(),
+    let oid = emit_allocate_oid(cx, classes);
+    let row = cx.run(InsertRow {
+        table: &classes.table,
+        rowid: Rowid::Is(oid),
+        values: new_class_values(&new, owner),
+        order: InsertOrder::IndexEntriesThenRow,
+        on_duplicate: OnDuplicate::Halt(class_row_exists(new.name)),
+        change_counts: ChangeCounts::NotCounted,
     });
 
-    let engine_owner_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: owner.get(),
-        dest: engine_owner_reg,
-    });
-    ClassCreated {
-        namespace: new.namespace,
-        name: new.name.to_string(),
-        engine_name: new.engine_name.map(str::to_string),
-        kind: new.kind,
-    }
-    .emit(
-        program,
-        oid_reg,
-        engine_owner_reg,
-        first_column_reg + COLUMN_RELINDRELID,
+    // The row stores the oid of the owner. The in-memory catalog takes the
+    // id of the role.
+    let engine_owner = cx.run(NewVal(RowValue::Int(owner.get())));
+    apply_to_catalog(
+        cx,
+        classes,
+        ClassCreated {
+            namespace: new.namespace,
+            name: new.name.to_string(),
+            engine_name: new.engine_name.map(str::to_string),
+            kind: new.kind,
+        },
+        [row.rowid(), engine_owner, row.column(COLUMN_RELINDRELID)],
     );
-    Some(oid_reg)
+    Some(oid)
 }
 
-/// A value written into a column of a new class row.
-#[derive(Clone)]
-enum ClassValue {
-    Null,
-    Int(i64),
-    Text(String),
-    Register(usize),
-}
-
-/// The columns of a new class row, in table order. The oid is the rowid, so
-/// the record keeps NULL for it, as SQLite does for an INTEGER PRIMARY KEY
-/// column. No GRANT has touched a new relation, so `relacl` is NULL, and it
-/// has no row-level security and no policies.
-fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
-    let mut values = vec![ClassValue::Null; CLASS_COLUMN_COUNT];
-    let mut set = |column: &str, value: ClassValue| values[column_position(column)] = value;
-    set("relname", ClassValue::Text(new.name.to_string()));
+/// The columns of a new class row after the oid, in table order. The oid is
+/// the rowid, so the insert gives it no value. No GRANT has touched a new
+/// relation, so `relacl` is NULL, and it has no row-level security and no
+/// policies.
+fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<RowValue> {
+    let mut values = vec![RowValue::Null; CLASS_COLUMN_COUNT];
+    let mut set = |column: &str, value: RowValue| values[column_position(column)] = value;
+    set("relname", RowValue::from(new.name));
     set(
         "relenginenamespace",
-        ClassValue::Int(i64::from(new.namespace.as_u32())),
+        RowValue::Int(i64::from(new.namespace.as_u32())),
     );
-    set(
-        "relkind",
-        ClassValue::Text(relkind_letter(new.kind).to_string()),
-    );
-    set("relowner", ClassValue::Int(role_oid(owner)));
-    set("relownedby", ClassValue::Int(0));
-    set("relrowsecurity", ClassValue::Int(0));
+    set("relkind", RowValue::from(relkind_letter(new.kind)));
+    set("relowner", RowValue::Int(role_oid(owner)));
+    set("relownedby", RowValue::Int(0));
+    set("relrowsecurity", RowValue::Int(0));
     set(
         "relenginename",
-        new.engine_name
-            .map_or(ClassValue::Null, |name| ClassValue::Text(name.to_string())),
+        new.engine_name.map_or(RowValue::Null, RowValue::from),
     );
     set(
         "relindrelid",
         match new.indexed_table {
-            IndexedTable::None => ClassValue::Int(0),
-            IndexedTable::Oid(oid) => ClassValue::Int(oid),
-            IndexedTable::Register(register) => ClassValue::Register(register),
+            IndexedTable::None => RowValue::Int(0),
+            IndexedTable::Oid(oid) => RowValue::Int(oid),
+            IndexedTable::NewTable(oid) => RowValue::Of(oid),
         },
     );
+    values.remove(COLUMN_OID);
     values
 }
 
-fn emit_class_value(program: &mut ProgramBuilder, value: ClassValue, dest: usize) {
-    match value {
-        ClassValue::Null => program.emit_insn(Insn::Null {
-            dest,
-            dest_end: None,
-        }),
-        ClassValue::Int(value) => program.emit_insn(Insn::Integer { value, dest }),
-        ClassValue::Text(value) => program.emit_insn(Insn::String8 { value, dest }),
-        ClassValue::Register(src_reg) => program.emit_insn(Insn::Copy {
-            src_reg,
-            dst_reg: dest,
-            extra_amount: 0,
-        }),
-    }
-}
-
-/// Puts the next oid in the returned register and records it as the
-/// highest oid ever used.
-fn emit_allocate_oid(program: &mut ProgramBuilder, cursors: &ClassTableCursors) -> usize {
-    let seq_cursor_id = cursors
-        .seq_cursor_id
-        .expect("the caller opened the cursors with allocates_oids");
-
-    // oid = max(largest oid in the table + 1, highest oid ever used + 1,
-    // FIRST_NORMAL_OBJECT_ID), so an oid is never reused even after the
-    // relation or policy with the largest oid is dropped.
-    let watermark_reg = emit_read_oid_watermark(program, seq_cursor_id);
-    let oid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: cursors.table_cursor_id,
-        rowid_reg: oid_reg,
-        prev_largest_reg: 0,
-    });
-    let floor_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: FIRST_NORMAL_OBJECT_ID - 1,
-        dest: floor_reg,
-    });
-    program.emit_insn(Insn::MemMax {
-        dest_reg: watermark_reg,
-        src_reg: floor_reg,
-    });
-    program.emit_insn(Insn::AddImm {
-        register: watermark_reg,
-        value: 1,
-    });
-    program.emit_insn(Insn::MemMax {
-        dest_reg: oid_reg,
-        src_reg: watermark_reg,
-    });
-
-    emit_sqlite_sequence_row_write(
-        program,
-        cursors
-            .seq_table
-            .clone()
-            .expect("the caller opened the cursors with allocates_oids"),
-        MAIN_DB_ID,
-        CLASSES_TABLE_NAME,
-        oid_reg,
-    );
-    oid_reg
+/// Gives the next oid and records it as the highest oid ever used.
+///
+/// oid = max(largest oid in the table + 1, highest oid ever used + 1,
+/// FIRST_NORMAL_OBJECT_ID), so an oid is never reused even after the
+/// relation or policy with the largest oid is dropped.
+fn emit_allocate_oid(cx: &mut Scope<'_>, classes: &ClassTable) -> Val {
+    let watermarks = classes
+        .watermarks
+        .as_ref()
+        .expect("the caller opened the classes table with allocates_oids");
+    cx.run(NewRowidNeverReused {
+        table: &classes.table,
+        watermarks,
+        name: CLASSES_TABLE_NAME,
+        above: FIRST_NORMAL_OBJECT_ID - 1,
+    })
 }
 
 /// Makes column `column` of the table with oid `table_oid` the owner of
@@ -2265,241 +2176,241 @@ fn emit_allocate_oid(program: &mut ProgramBuilder, cursors: &ClassTableCursors) 
 /// 0 and None make the relation nobody's. The caller tells the in-memory
 /// catalog.
 fn emit_class_row_set_owned_by(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     name: &str,
     table_oid: i64,
     column: Option<&str>,
 ) {
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
-            program,
-            row,
-            vec![
-                (COLUMN_RELOWNEDBY, ClassRecordColumn::LiteralInt(table_oid)),
-                (
-                    COLUMN_RELOWNEDBYCOLUMN,
-                    match column {
-                        Some(column) => ClassRecordColumn::Literal(column.to_string()),
-                        None => ClassRecordColumn::Null,
-                    },
-                ),
-            ],
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
+    emit_class_row_update(
+        cx,
+        classes,
+        ClassKey::EngineName(namespace, name),
+        vec![
+            Set::To {
+                column: COLUMN_RELOWNEDBY,
+                value: RowValue::Int(table_oid),
+            },
+            Set::To {
+                column: COLUMN_RELOWNEDBYCOLUMN,
+                value: column.map_or(RowValue::Null, RowValue::from),
+            },
+        ],
+    );
 }
 
 /// Deletes the class row of the relation that the schema calls `name` in
 /// `namespace`.
 fn emit_class_row_delete(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     name: &str,
 ) {
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        emit_class_row_delete_found(program, cursors, namespace, row);
-    });
-    ClassDropped::EngineName {
-        namespace,
-        name: name.to_string(),
-    }
-    .emit(program);
+    emit_class_row_change(
+        cx,
+        classes,
+        ClassKey::EngineName(namespace, name),
+        Some(namespace),
+        RowAction::Delete,
+    );
+    apply_to_catalog(
+        cx,
+        classes,
+        ClassDropped::EngineName {
+            namespace,
+            name: name.to_string(),
+        },
+        [],
+    );
 }
 
 /// Deletes the class row of the primary key index of the rowid table with
 /// oid `table_oid`.
 fn emit_class_row_delete_rowid_primary_key_index(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     table_oid: i64,
 ) {
-    emit_find_class_row_by(
-        program,
-        cursors,
+    emit_class_row_change(
+        cx,
+        classes,
         ClassKey::RowidPrimaryKeyIndexOf(table_oid),
-        |program, row| emit_class_row_delete_found(program, cursors, namespace, row),
+        Some(namespace),
+        RowAction::Delete,
     );
-    ClassDropped::RowidPrimaryKeyIndexOf { table_oid }.emit(program);
-}
-
-fn emit_class_row_delete_found(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    row: &FoundClassRow,
-) {
-    emit_class_name_index_delete(
-        program,
-        cursors,
-        namespace,
-        row.first_column_reg + COLUMN_RELNAME,
-        row.rowid_reg,
+    apply_to_catalog(
+        cx,
+        classes,
+        ClassDropped::RowidPrimaryKeyIndexOf { table_oid },
+        [],
     );
-    // Marked as part of an update so that changes() does not count it.
-    program.emit_insn(Insn::Delete {
-        cursor_id: cursors.table_cursor_id,
-        table_name: CLASSES_TABLE_NAME.to_string(),
-        is_part_of_update: true,
-    });
 }
 
 /// Renames the class row of relation `old_name` of `namespace` to
 /// `new_name`, in PostgreSQL and in the schema, keeping its oid and owner.
+///
+/// The new entry of the name index fails if another relation of the
+/// namespace has the name, as the insert of a class row does.
 fn emit_class_row_rename(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     old_name: &str,
     new_name: &str,
 ) {
-    emit_find_class_row(program, cursors, namespace, old_name, |program, row| {
-        emit_class_name_index_delete(
-            program,
-            cursors,
-            namespace,
-            row.first_column_reg + COLUMN_RELNAME,
-            row.rowid_reg,
-        );
-        emit_class_name_index_insert(program, cursors, namespace, new_name, row.rowid_reg);
-        let record_reg = emit_class_record(
-            program,
-            row,
-            vec![
-                (
-                    COLUMN_RELNAME,
-                    ClassRecordColumn::Literal(new_name.to_string()),
-                ),
-                (
-                    COLUMN_RELENGINENAME,
-                    ClassRecordColumn::Literal(new_name.to_ascii_lowercase()),
-                ),
+    emit_class_row_change(
+        cx,
+        classes,
+        ClassKey::EngineName(namespace, old_name),
+        Some(namespace),
+        RowAction::Update(Update {
+            set: vec![
+                Set::To {
+                    column: COLUMN_RELNAME,
+                    value: RowValue::from(new_name),
+                },
+                Set::To {
+                    column: COLUMN_RELENGINENAME,
+                    value: RowValue::Text(new_name.to_ascii_lowercase()),
+                },
             ],
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
-    ClassRenamed {
-        namespace,
-        old_name: old_name.to_string(),
-        new_name: new_name.to_string(),
-    }
-    .emit(program);
+            on_duplicate: OnDuplicate::Halt(class_row_exists(new_name)),
+            overwrite: Overwrite::DeleteFirstInMvcc,
+            change_counts: ChangeCounts::NotCounted,
+        }),
+    );
+    apply_to_catalog(
+        cx,
+        classes,
+        ClassRenamed {
+            namespace,
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        },
+        [],
+    );
 }
 
 /// Changes the name that the schema gives the relation `old_name` of
 /// `namespace` to `new_name`. The relation keeps its PostgreSQL name.
 fn emit_class_row_rename_engine_name(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     old_name: &str,
     new_name: &str,
 ) {
-    emit_find_class_row(program, cursors, namespace, old_name, |program, row| {
-        let record_reg = emit_class_record(
-            program,
-            row,
-            vec![(
-                COLUMN_RELENGINENAME,
-                ClassRecordColumn::Literal(new_name.to_string()),
-            )],
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
-    ClassEngineNameChanged {
-        namespace,
-        old_name: old_name.to_string(),
-        new_name: new_name.to_string(),
-    }
-    .emit(program);
+    emit_class_row_update(
+        cx,
+        classes,
+        ClassKey::EngineName(namespace, old_name),
+        vec![Set::To {
+            column: COLUMN_RELENGINENAME,
+            value: RowValue::from(new_name),
+        }],
+    );
+    apply_to_catalog(
+        cx,
+        classes,
+        ClassEngineNameChanged {
+            namespace,
+            old_name: old_name.to_string(),
+            new_name: new_name.to_string(),
+        },
+        [],
+    );
 }
 
-/// Sets the owner of the class row of relation `name` of `namespace` to
+/// Sets the owner of the class row of the relation with oid `oid` to
 /// `owner`, and its access control list to `acl`.
 fn emit_class_row_set_owner(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     oid: i64,
     owner: RoleId,
     acl: Option<&Acl>,
 ) {
-    let owner_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: owner.get(),
-        dest: owner_reg,
-    });
-    let acl_reg = emit_acl(program, acl);
-    emit_find_class_row_by(program, cursors, ClassKey::Oid(oid), |program, row| {
-        let record_reg = emit_class_record(
-            program,
-            row,
-            vec![
-                (
-                    COLUMN_RELOWNER,
-                    ClassRecordColumn::LiteralInt(role_oid(owner)),
-                ),
-                (COLUMN_RELPRIVILEGES, ClassRecordColumn::Register(acl_reg)),
-            ],
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
-    OwnerSet { oid }.emit(program, owner_reg, acl_reg);
+    let engine_owner = cx.run(NewVal(RowValue::Int(owner.get())));
+    let stored_acl = cx.run(NewVal(stored_acl(acl)));
+    emit_class_row_update(
+        cx,
+        classes,
+        ClassKey::Oid(oid),
+        vec![
+            Set::To {
+                column: COLUMN_RELOWNER,
+                value: RowValue::Int(role_oid(owner)),
+            },
+            Set::To {
+                column: COLUMN_RELPRIVILEGES,
+                value: RowValue::Of(stored_acl),
+            },
+        ],
+    );
+    apply_to_catalog(cx, classes, OwnerSet { oid }, [engine_owner, stored_acl]);
 }
 
 /// Sets the access control list of the class row of relation `name` of
 /// `namespace` to `acl`.
 fn emit_class_row_set_acl(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     name: &str,
     acl: &Acl,
 ) {
-    let acl_reg = emit_acl(program, Some(acl));
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
-            program,
-            row,
-            vec![(COLUMN_RELPRIVILEGES, ClassRecordColumn::Register(acl_reg))],
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
-    AclSet {
-        namespace,
-        name: name.to_string(),
-    }
-    .emit(program, acl_reg);
+    let stored_acl = cx.run(NewVal(stored_acl(Some(acl))));
+    emit_class_row_update(
+        cx,
+        classes,
+        ClassKey::EngineName(namespace, name),
+        vec![Set::To {
+            column: COLUMN_RELPRIVILEGES,
+            value: RowValue::Of(stored_acl),
+        }],
+    );
+    apply_to_catalog(
+        cx,
+        classes,
+        AclSet {
+            namespace,
+            name: name.to_string(),
+        },
+        [stored_acl],
+    );
 }
 
 /// Sets `relrowsecurity` of the class row of table `name` of `namespace` to
 /// `enabled`.
 fn emit_class_row_set_row_security(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     name: &str,
     enabled: bool,
 ) {
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
-            program,
-            row,
-            vec![(
-                COLUMN_RELROWSECURITY,
-                ClassRecordColumn::LiteralInt(i64::from(enabled)),
-            )],
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
-    RowSecuritySet {
-        namespace,
-        name: name.to_string(),
-        enabled,
-    }
-    .emit(program);
+    emit_class_row_update(
+        cx,
+        classes,
+        ClassKey::EngineName(namespace, name),
+        vec![Set::To {
+            column: COLUMN_RELROWSECURITY,
+            value: RowValue::from(enabled),
+        }],
+    );
+    apply_to_catalog(
+        cx,
+        classes,
+        RowSecuritySet {
+            namespace,
+            name: name.to_string(),
+            enabled,
+        },
+        [],
+    );
 }
 
 /// What a statement stores in `relpolicies`.
@@ -2518,67 +2429,165 @@ enum StoredPolicies {
 /// Sets `relpolicies` of the class row of table `name` of `namespace` to
 /// `stored`.
 fn emit_class_row_set_policies(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
     namespace: NamespaceId,
     name: &str,
     stored: StoredPolicies,
 ) {
-    let policies_reg = program.alloc_register();
-    match stored {
-        StoredPolicies::None => {
-            program.emit_insn(Insn::Null {
-                dest: policies_reg,
-                dest_end: None,
-            });
-        }
-        StoredPolicies::Text(text) => {
-            program.emit_insn(Insn::String8 {
-                value: text,
-                dest: policies_reg,
-            });
-        }
+    let policies = match stored {
+        StoredPolicies::None => RowValue::Null,
+        StoredPolicies::Text(text) => RowValue::Text(text),
         StoredPolicies::WithNewOid {
             before_oid,
             after_oid,
         } => {
-            let oid_reg = emit_allocate_oid(program, cursors);
-            program.emit_insn(Insn::String8 {
-                value: before_oid,
-                dest: policies_reg,
-            });
-            program.emit_insn(Insn::Concat {
-                lhs: policies_reg,
-                rhs: oid_reg,
-                dest: policies_reg,
-            });
-            let after_oid_reg = program.emit_string8_new_reg(after_oid);
-            program.emit_insn(Insn::Concat {
-                lhs: policies_reg,
-                rhs: after_oid_reg,
-                dest: policies_reg,
-            });
+            let oid = emit_allocate_oid(cx, classes);
+            RowValue::Concat(vec![
+                RowValue::Text(before_oid),
+                RowValue::Of(oid),
+                RowValue::Text(after_oid),
+            ])
         }
-    }
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
-            program,
-            row,
-            vec![(
-                COLUMN_RELPOLICIES,
-                ClassRecordColumn::Register(policies_reg),
-            )],
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
-    PoliciesSet {
-        namespace,
-        name: name.to_string(),
-    }
-    .emit(program, policies_reg);
+    };
+    let policies = cx.run(NewVal(policies));
+    emit_class_row_update(
+        cx,
+        classes,
+        ClassKey::EngineName(namespace, name),
+        vec![Set::To {
+            column: COLUMN_RELPOLICIES,
+            value: RowValue::Of(policies),
+        }],
+    );
+    apply_to_catalog(
+        cx,
+        classes,
+        PoliciesSet {
+            namespace,
+            name: name.to_string(),
+        },
+        [policies],
+    );
 }
 
-/// A class row that the statement inserted.
+/// `acl` in its stored form, or NULL for none.
+fn stored_acl(acl: Option<&Acl>) -> RowValue {
+    acl.map_or(RowValue::Null, |acl| RowValue::Text(acl.stored_text()))
+}
+
+/// The error of a name index entry that the stored table already has.
+fn class_row_exists(name: &str) -> String {
+    format!("relation \"{name}\" already has a class row")
+}
+
+/// How a write of the classes table recognizes its row.
+#[derive(Clone, Copy)]
+enum ClassKey<'a> {
+    Oid(i64),
+    /// The relation that the schema calls this in the namespace.
+    EngineName(NamespaceId, &'a str),
+    /// The primary key index of the rowid table with this oid, which has no
+    /// name in the schema.
+    RowidPrimaryKeyIndexOf(i64),
+}
+
+/// Sets columns of the class row of `key` that the name index does not
+/// have. The row keeps its entry in the index.
+fn emit_class_row_update(
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
+    key: ClassKey<'_>,
+    set: Vec<Set>,
+) {
+    emit_class_row_change(
+        cx,
+        classes,
+        key,
+        None,
+        RowAction::Update(Update {
+            set,
+            on_duplicate: OnDuplicate::Unchecked,
+            overwrite: Overwrite::DeleteFirstInMvcc,
+            change_counts: ChangeCounts::NotCounted,
+        }),
+    );
+}
+
+/// Deletes or updates the class row of `key`. Does nothing when the row
+/// does not exist, so a relation without a row is tolerated.
+///
+/// `namespace` is the namespace of the relation, for a change of the name
+/// index. A change that keeps the entry of the row there gives None.
+fn emit_class_row_change(
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
+    key: ClassKey<'_>,
+    namespace: Option<NamespaceId>,
+    action: RowAction,
+) {
+    let namespace_value = |namespace: NamespaceId| RowValue::Int(i64::from(namespace.as_u32()));
+    let find = match key {
+        ClassKey::Oid(oid) => Find::Rowid(RowValue::Int(oid)),
+        // A scan: the name index is on the PostgreSQL name, and the
+        // statement knows the name that the schema has.
+        ClassKey::EngineName(namespace, name) => Find::FirstMatch {
+            tests: vec![
+                Test::Equal {
+                    column: COLUMN_RELENGINENAMESPACE,
+                    value: namespace_value(namespace),
+                    collation: CollationSeq::for_internal_values(),
+                },
+                Test::Equal {
+                    column: COLUMN_RELENGINENAME,
+                    value: RowValue::from(name),
+                    collation: CollationSeq::NOCASE,
+                },
+            ],
+            constants: ConstantOrder::LastTestFirst,
+        },
+        ClassKey::RowidPrimaryKeyIndexOf(table_oid) => Find::FirstMatch {
+            tests: vec![
+                Test::Equal {
+                    column: COLUMN_RELINDRELID,
+                    value: RowValue::Int(table_oid),
+                    collation: CollationSeq::for_internal_values(),
+                },
+                Test::IsNull {
+                    column: COLUMN_RELENGINENAME,
+                },
+            ],
+            constants: ConstantOrder::LastTestFirst,
+        },
+    };
+    cx.run(ChangeFirstRow {
+        table: &classes.table,
+        find,
+        if_missing: IfMissing::Nothing,
+        index_keys: IndexKeys::PartlyKnown(
+            namespace
+                .map(|namespace| (COLUMN_RELENGINENAMESPACE, namespace_value(namespace)))
+                .into_iter()
+                .collect(),
+        ),
+        action,
+    });
+}
+
+/// Makes the change `change` in the in-memory catalog, with `values`. It
+/// follows the write of the class rows that it repeats, and runs also when
+/// the write found no row.
+fn apply_to_catalog(
+    cx: &mut Scope<'_>,
+    classes: &ClassTable,
+    change: impl CatalogApply + 'static,
+    values: impl IntoIterator<Item = Val>,
+) {
+    cx.run(ApplyToCatalog::of(&classes.table, change, values));
+}
+
+/// A class row that the statement inserted. Its values are the oid the row
+/// was stored under, its owner as a role id, and its `relindrelid`.
 #[derive(Debug)]
 struct ClassCreated {
     namespace: NamespaceId,
@@ -2588,18 +2597,6 @@ struct ClassCreated {
 }
 
 impl ClassCreated {
-    /// `oid_reg` holds the oid the row was stored under, `owner_reg` its
-    /// `relowner` and `indexed_table_reg` its `relindrelid`.
-    fn emit(
-        self,
-        program: &mut ProgramBuilder,
-        oid_reg: usize,
-        owner_reg: usize,
-        indexed_table_reg: usize,
-    ) {
-        emit_catalog_apply(program, self, vec![oid_reg, owner_reg, indexed_table_reg]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
         let [oid, owner, indexed_table] = values else {
             return Err(LimboError::InternalError(
@@ -2637,10 +2634,6 @@ enum ClassDropped {
 }
 
 impl ClassDropped {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         match self {
             Self::EngineName { namespace, name } => {
@@ -2669,10 +2662,6 @@ struct ClassRenamed {
 }
 
 impl ClassRenamed {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
             class.relname.clone_from(&self.new_name);
@@ -2693,10 +2682,6 @@ struct ClassEngineNameChanged {
 }
 
 impl ClassEngineNameChanged {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
             class.engine_name = Some(self.new_name.clone());
@@ -2716,10 +2701,6 @@ struct OwnerColumnSet {
 }
 
 impl OwnerColumnSet {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         let table_oid = self
             .owner
@@ -2745,10 +2726,6 @@ struct OwnerColumnRenamed {
 }
 
 impl OwnerColumnRenamed {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         let Some(table_oid) = classes
             .get_by_name(self.namespace, &self.table)
@@ -2765,18 +2742,14 @@ impl OwnerColumnRenamed {
     }
 }
 
-/// A class row whose `relowner` and `relacl` the statement set.
+/// A class row whose `relowner` and `relacl` the statement set. Its values
+/// are the new owner as a role id, and the new `relacl`.
 #[derive(Debug)]
 struct OwnerSet {
     oid: i64,
 }
 
 impl OwnerSet {
-    /// `owner_reg` holds the new `relowner` and `acl_reg` the new `relacl`.
-    fn emit(self, program: &mut ProgramBuilder, owner_reg: usize, acl_reg: usize) {
-        emit_catalog_apply(program, self, vec![owner_reg, acl_reg]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
         let [owner, acl] = values else {
             return Err(LimboError::InternalError(
@@ -2791,7 +2764,8 @@ impl OwnerSet {
     }
 }
 
-/// A class row whose `relacl` the statement set.
+/// A class row whose `relacl` the statement set. Its value is the new
+/// `relacl`.
 #[derive(Debug)]
 struct AclSet {
     namespace: NamespaceId,
@@ -2799,11 +2773,6 @@ struct AclSet {
 }
 
 impl AclSet {
-    /// `acl_reg` holds the new `relacl`.
-    fn emit(self, program: &mut ProgramBuilder, acl_reg: usize) {
-        emit_catalog_apply(program, self, vec![acl_reg]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
         let [acl] = values else {
             return Err(LimboError::InternalError(
@@ -2826,10 +2795,6 @@ struct RowSecuritySet {
 }
 
 impl RowSecuritySet {
-    fn emit(self, program: &mut ProgramBuilder) {
-        emit_catalog_apply(program, self, vec![]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         if let Some(class) = classes.get_mut_by_name(self.namespace, &self.name) {
             class.relrowsecurity = self.enabled;
@@ -2838,7 +2803,8 @@ impl RowSecuritySet {
     }
 }
 
-/// A class row whose `relpolicies` the statement set.
+/// A class row whose `relpolicies` the statement set. Its value is the new
+/// `relpolicies`.
 #[derive(Debug)]
 struct PoliciesSet {
     namespace: NamespaceId,
@@ -2846,11 +2812,6 @@ struct PoliciesSet {
 }
 
 impl PoliciesSet {
-    /// `policies_reg` holds the new `relpolicies`.
-    fn emit(self, program: &mut ProgramBuilder, policies_reg: usize) {
-        emit_catalog_apply(program, self, vec![policies_reg]);
-    }
-
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
         let [relpolicies] = values else {
             return Err(LimboError::InternalError(
@@ -2929,356 +2890,6 @@ fn read_back_policies(value: &Value) -> turso_core::Result<TablePolicies> {
             "the relation change read back {other:?} where policies were written"
         ))),
     }
-}
-
-/// Puts `acl` in its stored form, or NULL for none, in a new register.
-fn emit_acl(program: &mut ProgramBuilder, acl: Option<&Acl>) -> usize {
-    match acl {
-        Some(acl) => program.emit_string8_new_reg(acl.stored_text()),
-        None => {
-            let acl_reg = program.alloc_register();
-            program.emit_insn(Insn::Null {
-                dest: acl_reg,
-                dest_end: None,
-            });
-            acl_reg
-        }
-    }
-}
-
-/// The registers that [`emit_find_class_row`] fills for the found row: its
-/// rowid, and its columns from `first_column_reg` on, in table order.
-struct FoundClassRow {
-    rowid_reg: usize,
-    first_column_reg: usize,
-}
-
-/// Scans the classes table for the row of the relation that the schema calls
-/// `name` in `namespace` and runs `found` with the cursor on it. Emits nothing
-/// after the scan when the row does not exist, so a relation without a row is
-/// tolerated.
-fn emit_find_class_row(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
-    found: impl FnOnce(&mut ProgramBuilder, &FoundClassRow),
-) {
-    emit_find_class_row_by(
-        program,
-        cursors,
-        ClassKey::EngineName(namespace, name),
-        found,
-    );
-}
-
-/// How a scan of the classes table recognizes its row.
-#[derive(Clone, Copy)]
-enum ClassKey<'a> {
-    Oid(i64),
-    /// The relation that the schema calls this in the namespace.
-    EngineName(NamespaceId, &'a str),
-    /// The primary key index of the rowid table with this oid, which has no
-    /// name in the schema.
-    RowidPrimaryKeyIndexOf(i64),
-}
-
-fn emit_find_class_row_by(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    key: ClassKey<'_>,
-    found: impl FnOnce(&mut ProgramBuilder, &FoundClassRow),
-) {
-    let loop_start = program.allocate_label();
-    let loop_end = program.allocate_label();
-    let done = program.allocate_label();
-    let next = program.allocate_label();
-    let column_reg = program.alloc_register();
-    match key {
-        ClassKey::Oid(oid) => {
-            program.emit_insn(Insn::Integer {
-                value: oid,
-                dest: column_reg,
-            });
-            program.emit_insn(Insn::SeekRowid {
-                cursor_id: cursors.table_cursor_id,
-                src_reg: column_reg,
-                target_pc: loop_end,
-            });
-            program.preassign_label_to_next_insn(loop_start);
-        }
-        ClassKey::EngineName(namespace, name) => {
-            let name_reg = program.emit_string8_new_reg(name.to_string());
-            let namespace_reg = program.alloc_register();
-            program.emit_insn(Insn::Integer {
-                value: i64::from(namespace.as_u32()),
-                dest: namespace_reg,
-            });
-            program.emit_insn(Insn::Rewind {
-                cursor_id: cursors.table_cursor_id,
-                pc_if_empty: loop_end,
-            });
-            program.preassign_label_to_next_insn(loop_start);
-            program.emit_column_or_rowid(
-                cursors.table_cursor_id,
-                COLUMN_RELENGINENAMESPACE,
-                column_reg,
-            );
-            program.emit_insn(Insn::Ne {
-                lhs: column_reg,
-                rhs: namespace_reg,
-                target_pc: next,
-                flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            program.emit_column_or_rowid(cursors.table_cursor_id, COLUMN_RELENGINENAME, column_reg);
-            program.emit_insn(Insn::Ne {
-                lhs: column_reg,
-                rhs: name_reg,
-                target_pc: next,
-                flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::NOCASE,
-            });
-        }
-        ClassKey::RowidPrimaryKeyIndexOf(table_oid) => {
-            let table_oid_reg = program.alloc_register();
-            program.emit_insn(Insn::Integer {
-                value: table_oid,
-                dest: table_oid_reg,
-            });
-            program.emit_insn(Insn::Rewind {
-                cursor_id: cursors.table_cursor_id,
-                pc_if_empty: loop_end,
-            });
-            program.preassign_label_to_next_insn(loop_start);
-            program.emit_column_or_rowid(cursors.table_cursor_id, COLUMN_RELINDRELID, column_reg);
-            program.emit_insn(Insn::Ne {
-                lhs: column_reg,
-                rhs: table_oid_reg,
-                target_pc: next,
-                flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            program.emit_column_or_rowid(cursors.table_cursor_id, COLUMN_RELENGINENAME, column_reg);
-            program.emit_insn(Insn::NotNull {
-                reg: column_reg,
-                target_pc: next,
-            });
-        }
-    }
-
-    let row = FoundClassRow {
-        rowid_reg: program.alloc_register(),
-        first_column_reg: program.alloc_registers(CLASS_COLUMN_COUNT),
-    };
-    program.emit_insn(Insn::RowId {
-        cursor_id: cursors.table_cursor_id,
-        dest: row.rowid_reg,
-    });
-    for column in COLUMN_RELNAME..CLASS_COLUMN_COUNT {
-        program.emit_column_or_rowid(
-            cursors.table_cursor_id,
-            column,
-            row.first_column_reg + column,
-        );
-    }
-    found(program, &row);
-    program.emit_insn(Insn::Goto { target_pc: done });
-
-    program.preassign_label_to_next_insn(next);
-    if !matches!(key, ClassKey::Oid(_)) {
-        program.emit_insn(Insn::Next {
-            cursor_id: cursors.table_cursor_id,
-            pc_if_next: loop_start,
-            fullscan: false,
-            is_index: false,
-        });
-    }
-    program.preassign_label_to_next_insn(loop_end);
-    program.preassign_label_to_next_insn(done);
-}
-
-/// What a column of a rewritten class record is built from.
-enum ClassRecordColumn {
-    Literal(String),
-    LiteralInt(i64),
-    Null,
-    Register(usize),
-}
-
-/// Builds the record of the found class row with the columns of `changes`
-/// replaced, and returns its register. The oid is the rowid, so the record
-/// keeps NULL for it.
-struct ClassRecord {
-    record_reg: usize,
-}
-
-fn emit_class_record(
-    program: &mut ProgramBuilder,
-    row: &FoundClassRow,
-    changes: Vec<(usize, ClassRecordColumn)>,
-) -> ClassRecord {
-    let first_column_reg = program.alloc_registers(CLASS_COLUMN_COUNT);
-    program.emit_insn(Insn::Null {
-        dest: first_column_reg,
-        dest_end: None,
-    });
-    let mut changes: HashMap<usize, ClassRecordColumn> = changes.into_iter().collect();
-    for column in COLUMN_RELNAME..CLASS_COLUMN_COUNT {
-        let dest = first_column_reg + column;
-        match changes.remove(&column) {
-            None => {
-                program.emit_insn(Insn::Copy {
-                    src_reg: row.first_column_reg + column,
-                    dst_reg: dest,
-                    extra_amount: 0,
-                });
-            }
-            Some(ClassRecordColumn::Literal(value)) => {
-                program.emit_insn(Insn::String8 { value, dest });
-            }
-            Some(ClassRecordColumn::LiteralInt(value)) => {
-                program.emit_insn(Insn::Integer { value, dest });
-            }
-            Some(ClassRecordColumn::Null) => {
-                program.emit_insn(Insn::Null {
-                    dest,
-                    dest_end: None,
-                });
-            }
-            Some(ClassRecordColumn::Register(src_reg)) => {
-                program.emit_insn(Insn::Copy {
-                    src_reg,
-                    dst_reg: dest,
-                    extra_amount: 0,
-                });
-            }
-        }
-    }
-    assert!(
-        changes.is_empty(),
-        "a change names a column of no class row"
-    );
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(first_column_reg),
-        count: to_u32(CLASS_COLUMN_COUNT),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    ClassRecord { record_reg }
-}
-
-/// Replaces the class row at `rowid_reg` with `record_reg`. The cursor is on
-/// the row. The delete first ends the old version under MVCC, where an
-/// update is a delete and an insert.
-fn emit_class_row_overwrite(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    rowid_reg: usize,
-    record: ClassRecord,
-) {
-    if program.is_mvcc_enabled() {
-        program.emit_insn(Insn::Delete {
-            cursor_id: cursors.table_cursor_id,
-            table_name: CLASSES_TABLE_NAME.to_string(),
-            is_part_of_update: true,
-        });
-    }
-    program.emit_insn(Insn::Insert {
-        cursor: cursors.table_cursor_id,
-        key_reg: rowid_reg,
-        record_reg: record.record_reg,
-        flag: InsertFlags::new().skip_all_change_counts().require_seek(),
-        table_name: CLASSES_TABLE_NAME.to_string(),
-    });
-}
-
-/// Adds `(namespace, name, rowid)` to the name index, failing if another
-/// relation of the namespace has the name. The schema has already rejected a
-/// name it knows, so this only fails if the stored table has a relation the
-/// schema does not.
-fn emit_class_name_index_insert(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
-    rowid_reg: usize,
-) {
-    let key_reg = program.alloc_registers(3);
-    program.emit_insn(Insn::Integer {
-        value: i64::from(namespace.as_u32()),
-        dest: key_reg,
-    });
-    program.emit_insn(Insn::String8 {
-        value: name.to_string(),
-        dest: key_reg + 1,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: rowid_reg,
-        dst_reg: key_reg + 2,
-        extra_amount: 0,
-    });
-    emit_unique_index_insert(
-        program,
-        cursors.index_cursor_id,
-        &cursors.index_name,
-        key_reg,
-        3,
-        format!("relation \"{name}\" already has a class row"),
-    );
-}
-
-/// Removes `(namespace, name, rowid)` from the name index, with the name in
-/// register `name_reg`.
-fn emit_class_name_index_delete(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name_reg: usize,
-    rowid_reg: usize,
-) {
-    let key_reg = program.alloc_registers(3);
-    program.emit_insn(Insn::Integer {
-        value: i64::from(namespace.as_u32()),
-        dest: key_reg,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: name_reg,
-        dst_reg: key_reg + 1,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: rowid_reg,
-        dst_reg: key_reg + 2,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::IdxDelete {
-        start_reg: key_reg,
-        num_regs: 3,
-        cursor_id: cursors.index_cursor_id,
-        raise_error_if_no_matching_entry: true,
-    });
-}
-
-/// Reads the highest oid ever used from the `sqlite_sequence` row named
-/// after the classes table into the returned register: an integer, zero
-/// when the row does not exist.
-fn emit_read_oid_watermark(program: &mut ProgramBuilder, seq_cursor_id: usize) -> usize {
-    let name_reg = program.emit_string8_new_reg(CLASSES_TABLE_NAME.to_string());
-    let watermark_reg = program.alloc_register();
-    let rowid_reg = program.alloc_register();
-    // The name of the classes table is in lowercase, so it has one spelling.
-    emit_sqlite_sequence_row_read(
-        program,
-        seq_cursor_id,
-        name_reg,
-        None,
-        watermark_reg,
-        rowid_reg,
-    );
-    watermark_reg
 }
 
 #[cfg(test)]

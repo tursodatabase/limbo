@@ -106,7 +106,7 @@ fn emit_conditions(
     join_order: &[JoinOrderMember],
     predicates: &[WhereTerm],
     join_index: usize,
-    next: BranchOffset,
+    next: Target,
     from_outer_join: bool,
     subqueries: &[NonFromClauseSubquery],
     subquery_ref_filter: SubqueryRefFilter,
@@ -157,27 +157,18 @@ pub(super) fn emit_where_term(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     term: &WhereTerm,
-    next: BranchOffset,
+    next: Target,
     resolver: &Resolver,
 ) -> Result<()> {
     let Some((table, query)) =
         crate::translate::optimizer::plan_index_method_predicate(term, table_references, resolver)
     else {
-        let matched = program.allocate_label();
-        translate_condition_expr(
-            program,
-            table_references,
-            &term.expr,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: matched,
-                jump_target_when_false: next,
-                jump_target_when_null: next,
-            },
+        return Scope::new(program).run(JumpUnless {
+            condition: &term.expr,
+            tables: table_references,
             resolver,
-        )?;
-        program.preassign_label_to_next_insn(matched);
-        return Ok(());
+            to: next,
+        });
     };
 
     emit_index_method_predicate(program, table_references, table, &query, next, resolver)
@@ -188,93 +179,94 @@ fn emit_index_method_predicate(
     table_references: &TableReferences,
     table: &JoinedTable,
     query: &IndexMethodQuery,
-    next: BranchOffset,
+    next: Target,
     resolver: &Resolver,
 ) -> Result<()> {
-    let matched = program.allocate_label();
-    emit_explain!(
-        program,
-        false,
-        crate::translate::eqp::EqpDetail::IndexMethod {
-            method: query
-                .index
-                .index_method
-                .as_ref()
-                .unwrap()
-                .definition()
-                .method_name
-                .to_string(),
-            estimate: None,
-        }
-    );
-    let cursor_id = program.alloc_cursor_index(None, &query.index)?;
-    let opened = program.allocate_label();
-    program.emit_insn(Insn::Once {
-        target_pc_when_reentered: opened,
-    });
-    program.emit_insn(Insn::OpenRead {
-        cursor_id,
-        root_page: query.index.root_page,
-        db: table.namespace.database_id,
-    });
-    program.preassign_label_to_next_insn(opened);
+    // The search jumps to the end of this block when the index method
+    // gives the rowid of the current row.
+    Scope::new(program).run(Block::new(|cx, matched| -> Result<()> {
+        let program = cx.seam_program();
+        emit_explain!(
+            program,
+            false,
+            crate::translate::eqp::EqpDetail::IndexMethod {
+                method: query
+                    .index
+                    .index_method
+                    .as_ref()
+                    .unwrap()
+                    .definition()
+                    .method_name
+                    .to_string(),
+                estimate: None,
+            }
+        );
+        let cursor_id = program.alloc_cursor_index(None, &query.index)?;
+        Scope::new(program).run(SkipAfterFirstRun.over(|cx| {
+            cx.seam_program().emit_insn(Insn::OpenRead {
+                cursor_id,
+                root_page: query.index.root_page,
+                db: table.namespace.database_id,
+            });
+        }));
 
-    let rowid_reg = program.alloc_register();
-    translate_expr(
-        program,
-        Some(table_references),
-        &Expr::RowId {
-            database: None,
-            table: table.internal_id,
-        },
-        rowid_reg,
-        resolver,
-    )?;
-    program.emit_insn(Insn::IsNull {
-        reg: rowid_reg,
-        target_pc: next,
-    });
-    let start_reg = program.alloc_registers(query.arguments.len() + 1);
-    program.emit_int(query.pattern_idx as i64, start_reg);
-    for (i, argument) in query.arguments.iter().enumerate() {
+        let rowid_reg = program.alloc_register();
         translate_expr(
             program,
             Some(table_references),
-            argument,
-            start_reg + i + 1,
+            &Expr::RowId {
+                database: None,
+                table: table.internal_id,
+            },
+            rowid_reg,
             resolver,
         )?;
-    }
-    program.emit_insn(Insn::IndexMethodQuery {
-        db: table.namespace.database_id,
-        cursor_id,
-        start_reg,
-        count_reg: query.arguments.len() + 1,
-        pc_if_empty: next,
-    });
-    let result_rowid = program.alloc_register();
-    let search_next = program.allocate_label();
-    program.preassign_label_to_next_insn(search_next);
-    program.emit_insn(Insn::IdxRowId {
-        cursor_id,
-        dest: result_rowid,
-    });
-    program.emit_insn(Insn::Eq {
-        lhs: rowid_reg,
-        rhs: result_rowid,
-        target_pc: matched,
-        flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.emit_insn(Insn::Next {
-        cursor_id,
-        pc_if_next: search_next,
-        fullscan: false,
-        is_index: false,
-    });
-    program.emit_insn(Insn::Goto { target_pc: next });
-    program.preassign_label_to_next_insn(matched);
-    Ok(())
+        program.emit_insn(Insn::IsNull {
+            reg: rowid_reg,
+            target_pc: next.seam_to_label(),
+        });
+        let start_reg = program.alloc_registers(query.arguments.len() + 1);
+        program.emit_int(query.pattern_idx as i64, start_reg);
+        for (i, argument) in query.arguments.iter().enumerate() {
+            translate_expr(
+                program,
+                Some(table_references),
+                argument,
+                start_reg + i + 1,
+                resolver,
+            )?;
+        }
+        program.emit_insn(Insn::IndexMethodQuery {
+            db: table.namespace.database_id,
+            cursor_id,
+            start_reg,
+            count_reg: query.arguments.len() + 1,
+            pc_if_empty: next.seam_to_label(),
+        });
+        let result_rowid = program.alloc_register();
+        Scope::new(program).run(Repeat::new(|cx, search_next| {
+            let program = cx.seam_program();
+            program.emit_insn(Insn::IdxRowId {
+                cursor_id,
+                dest: result_rowid,
+            });
+            program.emit_insn(Insn::Eq {
+                lhs: rowid_reg,
+                rhs: result_rowid,
+                target_pc: matched.seam_to_label(),
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            program.emit_insn(Insn::Next {
+                cursor_id,
+                pc_if_next: search_next.seam_to_label(),
+                fullscan: false,
+                is_index: false,
+            });
+        }));
+        Scope::new(program).run(Jump(next));
+        Ok(())
+    }))
 }
 
 /// Where-clause indices already applied while building the hash table this
@@ -315,7 +307,7 @@ pub(super) struct LoopConditionEmitter<'a, 'ctx> {
     join_order: &'a [JoinOrderMember],
     predicates: &'a [WhereTerm],
     join_index: usize,
-    condition_fail_target: BranchOffset,
+    condition_fail_target: Target,
     from_outer_join: bool,
     subqueries: &'a mut [NonFromClauseSubquery],
 }
@@ -329,7 +321,7 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         join_order: &'a [JoinOrderMember],
         predicates: &'a [WhereTerm],
         join_index: usize,
-        condition_fail_target: BranchOffset,
+        condition_fail_target: Target,
         from_outer_join: bool,
         subqueries: &'a mut [NonFromClauseSubquery],
     ) -> Self {

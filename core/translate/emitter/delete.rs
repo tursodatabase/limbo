@@ -1,26 +1,26 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
 use crate::ast::TriggerEvent;
 use crate::namespace::NamespaceRef;
+use crate::ops::env::{After, WithBindings};
+use crate::ops::row_write::{
+    CursorRow, DeleteCounts, DeleteIndexEntry, DeleteRow, EntryRowid, FireActions, FireFkActions,
+    FireTriggers, FkStep, ForeignKeysOnDelete, IndexKey, IndexLookupForm, KeyOf, OnIgnore,
+    ParentLookup, RowImage, RowidOf, SeekForm, SeekRow, Via,
+};
+use crate::ops::{OpenCursor, Scope, Target, Val};
 use crate::{
     emit_explain,
     schema::{BTreeTable, ColumnLayout, ForeignKey, ResolvedFkRef},
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
-            emit_partial_index_where_old_image, emit_program_for_select,
-            gencol::emit_row_from_cursor, get_triggers_including_temp, has_triggers_including_temp,
-            OperationMode, TriggerTime,
+            emit_cdc_autocommit_commit, emit_program_for_select, gencol::emit_row_from_cursor,
+            get_triggers_including_temp, has_triggers_including_temp, OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_returning_results, emit_returning_scan_back, emit_table_column,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            ReturningBufferCtx,
-        },
-        fkeys::{
-            build_index_affinity_string, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions,
+            bind_returning_row_image, emit_returning_results, emit_returning_scan_back,
+            emit_table_column, ReturningBufferCtx,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -28,7 +28,6 @@ use crate::{
             ResultSetColumn, Search, TableReferences,
         },
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
-        trigger_exec::{fire_trigger, TriggerContext},
     },
     vdbe::{
         builder::{CursorKey, DmlRowForm, ProgramBuilder},
@@ -442,96 +441,37 @@ pub fn emit_fk_child_decrement_for_key(
         resolver,
     )?;
 
-    // Fast path: if any FK column is NULL can't be a violation
-    for &pos in &child_positions {
-        program.emit_insn(Insn::IsNull {
-            reg: child_key.to_column_reg(pos),
-            target_pc: skip_decrement,
-        });
-    }
-
-    let Some(fk_ref) = fk_ref else {
-        emit_guarded_fk_decrement(program, skip_decrement, is_deferred);
-        program.preassign_label_to_next_insn(skip_decrement);
-        return Ok(());
+    let parent_tbl = fk_ref.map(|fk_ref| {
+        resolver
+            .with_schema(database_id, |s| {
+                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
+            })
+            .expect("parent btree")
+    });
+    let via = match fk_ref {
+        None => Via::NoParentTable,
+        Some(fk_ref) if fk_ref.parent_uses_rowid => Via::Rowid,
+        Some(fk_ref) => Via::Index {
+            index: fk_ref.parent_unique_index.as_ref().expect("unique index"),
+            form: IndexLookupForm::CloseTwice,
+        },
     };
-    if fk_ref.parent_uses_rowid {
-        // Probe parent table by rowid
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
-        let pcur = open_read_table(program, &parent_tbl, database_id);
-
-        let tmpi = program.alloc_register();
-        program.emit_insn(Insn::Copy {
-            src_reg: child_key.to_column_reg(child_positions[0]),
-            dst_reg: tmpi,
-            extra_amount: 0,
-        });
-        // A key that is not an integer cannot match a parent rowid, so the
-        // parent is missing, and NotExists jumps there too
-        let missing = program.allocate_label();
-        let done = program.allocate_label();
-        program.emit_insn(Insn::MustBeInt {
-            reg: tmpi,
-            target_pc: Some(missing),
-        });
-
-        program.emit_insn(Insn::NotExists {
-            cursor: pcur,
-            rowid_reg: tmpi,
-            target_pc: missing,
-        });
-
-        // Parent FOUND, no decrement
-        program.emit_insn(Insn::Close { cursor_id: pcur });
-        program.emit_insn(Insn::Goto { target_pc: done });
-
-        // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
-        program.preassign_label_to_next_insn(missing);
-        program.emit_insn(Insn::Close { cursor_id: pcur });
-        emit_guarded_fk_decrement(program, done, is_deferred);
-        program.preassign_label_to_next_insn(done);
-    } else {
-        // Probe parent unique index
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
-        let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
-        let icur = open_read_index(program, idx, database_id);
-
-        // Build probe from current child row
-        let n = fk_ref.fk.child_columns.len();
-        let probe = program.alloc_registers(n);
-        for (i, &pos) in child_positions.iter().enumerate() {
-            program.emit_insn(Insn::Copy {
-                src_reg: child_key.to_column_reg(pos),
-                dst_reg: probe + i,
-                extra_amount: 0,
-            });
-        }
-        program.emit_insn(Insn::Affinity {
-            start_reg: probe,
-            count: std::num::NonZeroUsize::new(n).unwrap(),
-            affinities: build_index_affinity_string(idx, &parent_tbl),
-        });
-
-        let ok = program.allocate_label();
-        program.emit_insn(Insn::Found {
-            cursor_id: icur,
-            target_pc: ok,
-            record_reg: probe,
-            num_regs: n,
-        });
-        program.emit_insn(Insn::Close { cursor_id: icur });
-        emit_guarded_fk_decrement(program, ok, is_deferred);
-        program.preassign_label_to_next_insn(ok);
-        program.emit_insn(Insn::Close { cursor_id: icur });
-    }
+    // If any FK column is NULL, the row can't be a violation, and the lookup
+    // is skipped. A key that is not an integer cannot match a parent rowid,
+    // so the parent is missing. The decrement is guarded to avoid underflow.
+    Scope::new(program).run(ParentLookup {
+        parent: parent_tbl.as_ref(),
+        db: database_id,
+        key: child_positions
+            .iter()
+            .map(|&pos| Val::seam_from_register(child_key.to_column_reg(pos)))
+            .collect(),
+        via,
+        same_row: None,
+        on_missing: FkStep::Repair {
+            deferred: is_deferred,
+        },
+    })?;
     program.preassign_label_to_next_insn(skip_decrement);
     Ok(())
 }
@@ -650,24 +590,19 @@ fn emit_delete_insns<'a>(
     let iteration_idx_delete_ctx = if let Some(index) = iteration_index {
         let iteration_index_cursor =
             program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
-        let num_regs = index.columns.len() + 1;
-        let start_reg = program.alloc_registers(num_regs);
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                main_table_cursor_id,
-                internal_id,
-                column_index,
-                start_reg + reg_offset,
-            )?;
-        }
-        program.emit_insn(Insn::RowId {
-            cursor_id: main_table_cursor_id,
-            dest: start_reg + num_regs - 1,
-        });
-        Some((iteration_index_cursor, start_reg, num_regs))
+        let key = Scope::new(program).run(IndexKey {
+            index,
+            of: KeyOf::Cursor {
+                row: CursorRow {
+                    cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+                    table_id: internal_id,
+                    tables: table_references,
+                },
+                rowid: RowidOf::Cursor,
+            },
+            resolver: &t_ctx.resolver,
+        })?;
+        Some((iteration_index_cursor, key))
     } else {
         None
     };
@@ -690,12 +625,10 @@ fn emit_delete_insns<'a>(
 
     // Delete from the iteration index after deleting from the main table,
     // using the key values captured above.
-    if let Some((iteration_index_cursor, start_reg, num_regs)) = iteration_idx_delete_ctx {
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs,
-            cursor_id: iteration_index_cursor,
-            raise_error_if_no_matching_entry: true,
+    if let Some((iteration_index_cursor, key)) = iteration_idx_delete_ctx {
+        Scope::new(program).run(DeleteIndexEntry {
+            cursor: OpenCursor::seam_from_cursor_id(iteration_index_cursor),
+            key,
         });
     }
     Ok(())
@@ -727,24 +660,11 @@ fn emit_delete_row_common(
     let internal_id = unsafe { (*table_reference).internal_id };
     let table_name = unsafe { &*table_reference }.table.legacy_name();
 
-    // Phase 1: Before Delete - cancel the violations of the row's own child
-    // keys, build parent key registers and handle NoAction/Restrict.
-    // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
-    let prepared_fk_actions =
-        if connection.foreign_keys_enabled() && unsafe { &*table_reference }.btree().is_some() {
-            ForeignKeyActions::prepare_fk_delete_actions(
-                program,
-                &mut t_ctx.resolver,
-                &table_name,
-                main_table_cursor_id,
-                rowid_reg,
-                unsafe { (*table_reference).namespace },
-            )?
-        } else {
-            ForeignKeyActions::default()
-        };
-
-    if unsafe { &*table_reference }.virtual_table().is_some() {
+    // The foreign key checks, the index entries and the CDC row come before
+    // the delete of the row. The CASCADE, SET NULL and SET DEFAULT actions
+    // are prepared there and run after RETURNING, below.
+    let delete_namespace = unsafe { (*table_reference).namespace };
+    let pending_fk_actions = if unsafe { &*table_reference }.virtual_table().is_some() {
         let conflict_action = 0u16;
         let cursor_id = virtual_table_cursor_id.unwrap_or(main_table_cursor_id);
 
@@ -754,9 +674,8 @@ fn emit_delete_row_common(
             start_reg: rowid_reg,
             conflict_action,
         });
+        None
     } else {
-        // Delete from all indexes before deleting from the main table.
-        let delete_namespace = unsafe { (*table_reference).namespace };
         let all_indices: Vec<_> = t_ctx
             .resolver
             .with_schema(delete_namespace.database_id, |s| {
@@ -776,80 +695,33 @@ fn emit_delete_row_common(
             .map(|index| {
                 (
                     index.clone(),
-                    program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone())),
+                    OpenCursor::seam_from_cursor_id(
+                        program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone())),
+                    ),
                 )
             })
             .collect::<Vec<_>>();
-
-        for (index, index_cursor_id) in indexes_to_delete {
-            let skip_delete_label = emit_partial_index_where_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                main_table_cursor_id,
-                internal_id,
-                &index,
-            )?
-            .map(|where_reg| {
-                let skip_label = program.allocate_label();
-                program.emit_insn(Insn::IfNot {
-                    reg: where_reg,
-                    jump_if_null: true,
-                    target_pc: skip_label,
-                });
-                skip_label
-            });
-            let num_regs = index.columns.len() + 1;
-            let start_reg = program.alloc_registers(num_regs);
-            for (reg_offset, column_index) in index.columns.iter().enumerate() {
-                emit_index_column_value_old_image(
-                    program,
-                    &t_ctx.resolver,
-                    table_references,
-                    main_table_cursor_id,
-                    internal_id,
-                    column_index,
-                    start_reg + reg_offset,
-                )?;
-            }
-            program.emit_insn(Insn::RowId {
-                cursor_id: main_table_cursor_id,
-                dest: start_reg + num_regs - 1,
-            });
-            program.emit_insn(Insn::IdxDelete {
-                start_reg,
-                num_regs,
-                cursor_id: index_cursor_id,
-                raise_error_if_no_matching_entry: true,
-            });
-            if let Some(label) = skip_delete_label {
-                program.preassign_label_to_next_insn(label);
-            }
-        }
-
-        // Emit update in the CDC table if necessary (before DELETE updated the table)
-        if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-            let columns = {
-                let table_reference = unsafe { &*table_reference };
-                table_reference.table.columns()
-            };
-            emit_cdc_delete(
-                program,
-                &t_ctx.resolver,
-                cdc_cursor_id,
-                columns,
-                main_table_cursor_id,
-                rowid_reg,
-                &table_name,
-            )?;
-        }
-
-        program.emit_insn(Insn::Delete {
-            cursor_id: main_table_cursor_id,
-            table_name: table_name.to_string(),
-            is_part_of_update: false,
-        });
-    }
+        let is_btree = unsafe { &*table_reference }.btree().is_some();
+        Some(Scope::new(program).run(DeleteRow {
+            cursor: OpenCursor::seam_from_cursor_id(main_table_cursor_id),
+            table_name: &table_name,
+            columns: unsafe { &*table_reference }.table.columns(),
+            table_id: internal_id,
+            tables: table_references,
+            rowid: Val::seam_from_register(rowid_reg),
+            indexes: &indexes_to_delete,
+            entry_rowid: EntryRowid::FromCursor,
+            cdc: t_ctx.cdc_cursor_id.map(OpenCursor::seam_from_cursor_id),
+            counts: DeleteCounts::AsDelete,
+            foreign_keys: is_btree.then_some(ForeignKeysOnDelete {
+                connection,
+                namespace: delete_namespace,
+                fire: FireActions::BySite,
+            }),
+            then_set: None,
+            resolver: &mut t_ctx.resolver,
+        })?)
+    };
 
     // Emit RETURNING after the row is deleted, but against the cached OLD row image.
     // This matches SQLite: target-table scans inside RETURNING see the post-delete table
@@ -861,34 +733,36 @@ fn emit_delete_row_common(
         let delete_layout = ColumnLayout::Identity {
             column_count: delete_table.columns().len(),
         };
-        let cache_state = seed_returning_row_image_in_cache(
-            program,
-            table_references,
-            columns_start_reg,
-            rowid_reg,
-            &mut t_ctx.resolver,
-            &delete_layout,
-        )?;
-        let result: Result<()> = (|| {
-            for subquery in non_from_clause_subqueries
-                .iter_mut()
-                .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
-            {
-                let rerun_for_target_scan =
-                    subquery.reads_table(delete_table.namespace, delete_table.table.name());
-                let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
-                emit_non_from_clause_subquery(
+        WithBindings {
+            after: After::Restore,
+            body: |resolver: &mut Resolver<'_>| -> Result<()> {
+                bind_returning_row_image(
                     program,
-                    &t_ctx.resolver,
-                    *subquery_plan,
-                    &subquery.query_type,
-                    subquery.correlated || rerun_for_target_scan,
+                    table_references,
+                    columns_start_reg,
+                    rowid_reg,
+                    resolver,
+                    &delete_layout,
                 )?;
-            }
-            Ok(())
-        })();
-        restore_returning_row_image_in_cache(&mut t_ctx.resolver, cache_state);
-        result?;
+                for subquery in non_from_clause_subqueries
+                    .iter_mut()
+                    .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
+                {
+                    let rerun_for_target_scan =
+                        subquery.reads_table(delete_table.namespace, delete_table.table.name());
+                    let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
+                    emit_non_from_clause_subquery(
+                        program,
+                        resolver,
+                        *subquery_plan,
+                        &subquery.query_type,
+                        subquery.correlated || rerun_for_target_scan,
+                    )?;
+                }
+                Ok(())
+            },
+        }
+        .run(&mut t_ctx.resolver)?;
         emit_returning_results(
             program,
             table_references,
@@ -901,17 +775,15 @@ fn emit_delete_row_common(
         )?;
     }
 
-    // Phase 2: After Delete - fire CASCADE/SetNull/SetDefault FK actions.
     // Per SQLite docs, the parent row must be deleted before FK cascade actions fire,
     // so triggers during cascade see the parent row as already deleted.
-    {
-        let delete_db_id = unsafe { (*table_reference).namespace.database_id };
-        prepared_fk_actions.fire_prepared_fk_delete_actions(
-            program,
-            &mut t_ctx.resolver,
+    if let Some(pending) = pending_fk_actions {
+        Scope::new(program).run(FireFkActions {
+            pending,
             connection,
-            delete_db_id,
-        )?;
+            database_id: delete_namespace.database_id,
+            resolver: &mut t_ctx.resolver,
+        })?;
     }
 
     Ok(())
@@ -935,12 +807,18 @@ fn emit_delete_insns_when_triggers_present(
 ) -> Result<()> {
     // Seek to the rowid and delete it
     let skip_not_found_label = program.allocate_label();
+    // The handles of the write cursor, the rowid and the row label, for
+    // the operations of this function.
+    let table_cursor = OpenCursor::seam_from_cursor_id(main_table_cursor_id);
+    let rowid = Val::seam_from_register(rowid_reg);
+    let skip_not_found = Target::seam_from_label(skip_not_found_label);
 
     // Skip if row with rowid pulled from the rowset does not exist in the table.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
+    Scope::new(program).run(SeekRow {
+        cursor: table_cursor,
+        rowid,
+        form: SeekForm::NotExists,
+        if_missing: skip_not_found,
     });
 
     let table_reference: *const JoinedTable = table_references.joined_tables().first().unwrap();
@@ -983,6 +861,14 @@ fn emit_delete_insns_when_triggers_present(
     };
 
     let cols_len = unsafe { &*table_reference }.columns().len();
+    // The row that the triggers see as OLD: the columns that were read
+    // above, and the rowid.
+    let old_row_of = |columns_start_reg: usize| {
+        RowImage::seam_from_registers(
+            (0..cols_len).map(|i| columns_start_reg + i).collect(),
+            rowid_reg,
+        )
+    };
 
     // Fire BEFORE DELETE triggers
     if let Some(btree_table) = unsafe { &*table_reference }.btree() {
@@ -998,42 +884,34 @@ fn emit_delete_insns_when_triggers_present(
         if !relevant_triggers.is_empty() {
             let columns_start_reg = columns_start_reg
                 .expect("columns_start_reg must be provided when there are triggers or RETURNING");
-            let old_registers = (0..cols_len)
-                .map(|i| columns_start_reg + i)
-                .chain(std::iter::once(rowid_reg))
-                .collect::<Vec<_>>();
+            let old_row = old_row_of(columns_start_reg);
             // A DELETE always fires its triggers with the default conflict
             // resolution, never the enclosing statement's OR clause: SQLite
             // codes row-delete triggers with OE_Default (delete.c). So a plain
             // INSERT inside such a trigger aborts on a constraint violation
             // even when an outer UPDATE/INSERT OR REPLACE is what ultimately
             // fired this DELETE.
-            let trigger_ctx = TriggerContext::new(
-                btree_table,
-                None, // No NEW for DELETE
-                DmlRowForm::Stored,
-                Some(old_registers),
-            );
-
-            for trigger in relevant_triggers {
-                fire_trigger(
-                    program,
-                    &mut t_ctx.resolver,
-                    trigger,
-                    &trigger_ctx,
-                    connection,
-                    namespace,
-                    skip_not_found_label,
-                )?;
-            }
+            Scope::new(program).run(FireTriggers {
+                triggers: relevant_triggers,
+                table: &btree_table,
+                new: None, // No NEW for DELETE
+                new_form: DmlRowForm::Stored,
+                old: Some(old_row),
+                override_conflict: None,
+                on_ignore: OnIgnore::JumpTo(skip_not_found),
+                connection,
+                namespace,
+                resolver: &mut t_ctx.resolver,
+            })?;
         }
     }
 
     // BEFORE DELETE Triggers may have altered the btree so we need to seek again.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
+    Scope::new(program).run(SeekRow {
+        cursor: table_cursor,
+        rowid,
+        form: SeekForm::NotExists,
+        if_missing: skip_not_found,
     });
 
     emit_delete_row_common(
@@ -1066,31 +944,22 @@ fn emit_delete_insns_when_triggers_present(
         if !relevant_triggers.is_empty() {
             let columns_start_reg = columns_start_reg
                 .expect("columns_start_reg must be provided when there are triggers or RETURNING");
-            let old_registers = (0..cols_len)
-                .map(|i| columns_start_reg + i)
-                .chain(std::iter::once(rowid_reg))
-                .collect::<Vec<_>>();
+            let old_row = old_row_of(columns_start_reg);
             // A DELETE always fires its triggers with the default conflict
             // resolution, never the enclosing statement's OR clause (see the
             // BEFORE-trigger case above and SQLite's delete.c).
-            let trigger_ctx_after = TriggerContext::new(
-                btree_table,
-                None, // No NEW for DELETE
-                DmlRowForm::Stored,
-                Some(old_registers),
-            );
-
-            for trigger in relevant_triggers {
-                fire_trigger(
-                    program,
-                    &mut t_ctx.resolver,
-                    trigger,
-                    &trigger_ctx_after,
-                    connection,
-                    namespace,
-                    skip_not_found_label,
-                )?;
-            }
+            Scope::new(program).run(FireTriggers {
+                triggers: relevant_triggers,
+                table: &btree_table,
+                new: None, // No NEW for DELETE
+                new_form: DmlRowForm::Stored,
+                old: Some(old_row),
+                override_conflict: None,
+                on_ignore: OnIgnore::JumpTo(skip_not_found),
+                connection,
+                namespace,
+                resolver: &mut t_ctx.resolver,
+            })?;
         }
     }
 

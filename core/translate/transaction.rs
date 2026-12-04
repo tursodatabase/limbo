@@ -1,8 +1,9 @@
 use crate::ast::{AccessMode, Name, TransactionType};
+use crate::ops::statement::{BeginTransaction, CommitTransaction, TakeWriteLock};
+use crate::ops::Scope;
 use crate::schema::Schema;
-use crate::translate::emitter::{emit_cdc_explicit_commit_insns, Resolver, TransactionMode};
+use crate::translate::emitter::{emit_cdc_explicit_commit_insns, Resolver};
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
-use crate::vdbe::insn::Insn;
 use crate::Result;
 
 pub fn translate_tx_begin(
@@ -24,9 +25,7 @@ pub fn translate_tx_begin(
         TransactionType::Deferred => {
             // SQLite emits only AutoCommit for deferred — no
             // Transaction opcodes at all (for any database).
-            program.emit_insn(Insn::AutoCommit {
-                auto_commit: false,
-                rollback: false,
+            Scope::new(program).run(BeginTransaction {
                 concurrent: false,
                 read_only,
             });
@@ -36,28 +35,23 @@ pub fn translate_tx_begin(
             // on BEGIN IMMEDIATE / EXCLUSIVE. We match that exactly. As in SQLite, the temp
             // Transaction is a no-op in op_transaction while the temp database has not been
             // created yet, so BEGIN IMMEDIATE alone never materializes it.
-            program.emit_insn(Insn::Transaction {
+            Scope::new(program).run(TakeWriteLock {
                 db: crate::MAIN_DB_ID,
-                tx_mode: TransactionMode::Write,
                 schema_cookie: schema.schema_version,
             });
             let temp_schema_cookie = temp_schema_cookie(resolver);
-            program.emit_insn(Insn::Transaction {
+            Scope::new(program).run(TakeWriteLock {
                 db: crate::TEMP_DB_ID,
-                tx_mode: TransactionMode::Write,
                 schema_cookie: temp_schema_cookie,
             });
             for db_id in resolver.attached_database_ids_in_search_order()? {
                 let cookie = resolver.with_schema(db_id, |s| s.schema_version);
-                program.emit_insn(Insn::Transaction {
+                Scope::new(program).run(TakeWriteLock {
                     db: db_id,
-                    tx_mode: TransactionMode::Write,
                     schema_cookie: cookie,
                 });
             }
-            program.emit_insn(Insn::AutoCommit {
-                auto_commit: false,
-                rollback: false,
+            Scope::new(program).run(BeginTransaction {
                 concurrent: false,
                 read_only,
             });
@@ -66,9 +60,7 @@ pub fn translate_tx_begin(
             // Like SQLite's begin-concurrent, BEGIN CONCURRENT is a deferred
             // transaction: nothing is opened here, and the first statement
             // materializes the MVCC transaction in concurrent mode.
-            program.emit_insn(Insn::AutoCommit {
-                auto_commit: false,
-                rollback: false,
+            Scope::new(program).run(BeginTransaction {
                 concurrent: true,
                 read_only,
             });
@@ -101,11 +93,6 @@ pub fn translate_tx_commit(
         emit_cdc_explicit_commit_insns(program, schema, resolver)?;
     }
 
-    program.emit_insn(Insn::AutoCommit {
-        auto_commit: true,
-        rollback: false,
-        concurrent: false,
-        read_only: false,
-    });
+    Scope::new(program).run(CommitTransaction);
     Ok(())
 }

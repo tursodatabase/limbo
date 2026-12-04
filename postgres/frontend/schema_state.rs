@@ -7,10 +7,7 @@
 use std::sync::Arc;
 
 use turso_core::schema::Schema;
-use turso_core::{
-    CatalogApply, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder, Row, SchemaLoad, Value,
-    MAIN_DB_ID,
-};
+use turso_core::{LimboError, LoadQuery, LoadStep, Row, SchemaLoad, Value};
 
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
@@ -131,18 +128,4 @@ pub(crate) fn change_schema_state(
     let result = change(Arc::make_mut(&mut state));
     schema.dialect_schema = Some(state);
     result
-}
-
-/// Emits the instruction that makes the change `apply` to the in-memory
-/// schema state of the main database, with the values of `value_regs`.
-pub(crate) fn emit_catalog_apply(
-    program: &mut ProgramBuilder,
-    apply: impl CatalogApply + 'static,
-    value_regs: Vec<usize>,
-) {
-    program.emit_insn(Insn::CatalogApply {
-        db: MAIN_DB_ID,
-        apply: Arc::new(apply),
-        value_regs,
-    });
 }

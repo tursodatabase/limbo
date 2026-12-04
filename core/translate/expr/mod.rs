@@ -117,13 +117,11 @@ pub(crate) use custom_types::{
     emit_trigger_decode_registers, emit_untyped_operand_store,
 };
 pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};
-pub use emission::{
-    emit_function_call, emit_literal, process_returning_clause, ReturningBufferCtx,
-};
+pub(crate) use custom_types::{translate_compared_args, translate_compared_pair};
 pub(crate) use emission::{
-    emit_returning_results, emit_returning_scan_back, restore_returning_row_image_in_cache,
-    seed_returning_row_image_in_cache,
+    bind_returning_row_image, emit_returning_results, emit_returning_scan_back,
 };
+pub use emission::{emit_literal, process_returning_clause, ReturningBufferCtx};
 pub use metadata::ConditionMetadata;
 pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{

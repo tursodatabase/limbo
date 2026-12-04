@@ -14,7 +14,7 @@ use super::{
         NoConstantOptReason, SelfReference, WalkControl,
     },
     group_by::GroupByMetadata,
-    main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
+    main_loop::{LeftJoinMetadata, RightJoinMetadata, SemiAntiJoinMetadata},
     order_by::SortMetadata,
     plan::{
         BitSet, HashJoinType, JoinedTable, NonFromClauseSubquery, Plan, ResultSetColumn,
@@ -25,11 +25,16 @@ use super::{
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::ast::{
-    self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
-};
+use crate::ast::{self, Expr, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime};
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::{
+    env::{After, WithBindings},
+    row_loop::{DeclareLoop, RowLoop},
+    slot::{Counter, Counts, JumpIfZero, SetCounter, SetLimitPlusOffset},
+    subroutine::Sub,
+    Scope, Target,
+};
 use crate::schema::{
     BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
     Table,
@@ -52,7 +57,7 @@ use crate::{
     error::SQLITE_CONSTRAINT_CHECK,
     function::Func,
     sync::Arc,
-    util::{exprs_are_equivalent, normalize_ident, parse_numeric_literal},
+    util::{exprs_are_equivalent, normalize_ident},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
 use rustc_hash::FxHashMap as HashMap;
@@ -1013,36 +1018,38 @@ impl LimitCtx {
             initialize_counter: false,
         }
     }
+
+    /// The LIMIT counter, for the operations of `core/ops/slot.rs`.
+    pub fn counter(&self) -> Counter {
+        Counter::seam_from_register(self.reg_limit)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct HashLabels {
     /// Label for hash join match processing (points to just after HashProbe instruction)
     /// Used by HashNext to jump back to process additional matches without re-probing
-    pub match_found: BranchOffset,
+    pub match_found: Target,
     /// Label for advancing to the next hash match (points to HashNext instruction).
     /// When conditions fail within a hash join, they should jump here to try the next
     /// hash match, rather than jumping to the outer loop's next label.
-    pub next: BranchOffset,
+    pub next: Target,
     /// Jump target for unmatched probe rows (outer joins only).
-    pub check_outer: Option<BranchOffset>,
-    /// Entry label for the inner-loop subroutine.
-    pub inner_loop_gosub: Option<BranchOffset>,
+    pub check_outer: Option<Target>,
     /// Return label for the inner-loop subroutine.
-    pub inner_loop_return: Option<BranchOffset>,
+    pub inner_loop_return: Option<Target>,
     /// Label that skips past the subroutine body (resolved after Return).
-    pub inner_loop_skip: Option<BranchOffset>,
+    pub inner_loop_skip: Option<Target>,
     /// Label for the grace loop's own HashNext (resolved during grace loop emission).
-    pub grace_hash_next: Option<BranchOffset>,
+    pub grace_hash_next: Option<Target>,
 }
 
 impl HashLabels {
-    pub fn new(match_found: BranchOffset, next: BranchOffset) -> Self {
+    pub fn new(match_found: Target, next: Target) -> Self {
         Self {
             match_found,
             next,
             check_outer: None,
-            inner_loop_gosub: None,
             inner_loop_return: None,
             inner_loop_skip: None,
             grace_hash_next: None,
@@ -1065,9 +1072,9 @@ pub struct HashCtx {
     pub payload_columns: Vec<MaterializedColumnRef>,
     pub build_table_cursor_id: Option<CursorID>,
     pub join_type: HashJoinType,
-    /// Gosub register for the inner-loop subroutine wrapping subsequent tables.
+    /// The inner-loop subroutine wrapping subsequent tables.
     /// Outer hash joins wrap inner loops so unmatched-row paths can re-enter via Gosub.
-    pub inner_loop_gosub_reg: Option<usize>,
+    pub inner_loops: Option<Sub>,
     /// Probe-side rowid register for grace hash join (from RowId before HashProbe).
     pub probe_rowid_reg: Option<usize>,
     /// Starting register for probe key values.
@@ -1083,8 +1090,10 @@ pub struct HashCtx {
 /// It is used for maintaining state and control flow during the bytecode
 /// generation process.
 pub struct TranslateCtx<'a> {
-    // A typical query plan is a nested loop. Each loop has its own LoopLabels (see the definition of LoopLabels for more details)
-    pub labels_main_loop: Vec<LoopLabels>,
+    /// A typical query plan is a nested loop. This is the loop of each table
+    /// of the FROM clause. The code that starts a loop puts the started loop
+    /// here, for the code that ends it.
+    pub main_loops: Vec<RowLoop>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
     pub label_main_loop_end: Option<BranchOffset>,
@@ -1156,9 +1165,8 @@ pub struct TranslateCtx<'a> {
 /// Metadata for the two-level loop emitted by `Search::InSeek`.
 #[derive(Debug)]
 pub struct InSeekMetadata {
-    pub ephemeral_cursor_id: CursorID,
-    pub outer_loop_start: BranchOffset,
-    pub next_val_label: BranchOffset,
+    /// The outer loop, over the values of the `IN` list.
+    pub values: RowLoop,
 }
 
 impl<'a> TranslateCtx<'a> {
@@ -1169,7 +1177,9 @@ impl<'a> TranslateCtx<'a> {
         unsafe_testing: bool,
     ) -> Self {
         TranslateCtx {
-            labels_main_loop: (0..table_count).map(|_| LoopLabels::new(program)).collect(),
+            main_loops: (0..table_count)
+                .map(|_| Scope::new(program).run(DeclareLoop))
+                .collect(),
             label_main_loop_end: None,
             reg_agg_start: None,
             reg_nonagg_emit_once_flag: None,
@@ -1368,7 +1378,7 @@ pub fn emit_cdc_patch_record(
     Some(record_reg)
 }
 
-pub(super) fn emit_make_record<'a>(
+pub(crate) fn emit_make_record<'a>(
     program: &mut ProgramBuilder,
     cols: impl IntoIterator<Item = &'a Column>,
     start_reg: usize,
@@ -1491,32 +1501,6 @@ fn emit_cdc_change_id(
     )
 }
 
-/// Writes the CDC row of a deleted row. The row must still be in the table at
-/// `table_cursor_id`, because the before image is read from it.
-pub fn emit_cdc_delete(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    cdc_cursor_id: usize,
-    columns: &[Column],
-    table_cursor_id: usize,
-    rowid_reg: usize,
-    table_name: &str,
-) -> Result<()> {
-    let before_record_reg =
-        emit_cdc_full_record(program, resolver, columns, table_cursor_id, rowid_reg)?;
-    emit_cdc_insns(
-        program,
-        resolver,
-        OperationMode::DELETE,
-        cdc_cursor_id,
-        rowid_reg,
-        before_record_reg,
-        None,
-        None,
-        table_name,
-    )
-}
-
 /// Writes one CDC row. Each CDC version has its own columns:
 /// - v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
 /// - v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
@@ -1562,17 +1546,13 @@ pub fn emit_cdc_insns(
     program.mark_last_insn_constant();
 
     // change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 1),
-        func: unixepoch_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
+        crate::ops::function_call::Computed::None(
+            crate::ops::function_call::NoArguments::RegisterZero,
+        ),
+        crate::ops::Val::seam_from_register(turso_cdc_registers + 1),
+    ));
 
     // change_txn_id = conn_txn_id(change_id)
     // First allocate the change id (the CDC rowid), then pass it to conn_txn_id
@@ -1582,17 +1562,14 @@ pub fn emit_cdc_insns(
     if has_txn_id {
         let candidate_reg = program.alloc_register();
         emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
-        let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        };
-        program.emit_insn(Insn::Function {
-            constant_mask: 0,
-            start_reg: crate::vdbe::insn::to_u32(candidate_reg),
-            dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 2),
-            func: conn_txn_id_fn_ctx,
-        });
+        Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+            Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+            crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+                candidate_reg,
+                1,
+            )),
+            crate::ops::Val::seam_from_register(turso_cdc_registers + 2),
+        ));
         change_id_reg = Some(candidate_reg);
     }
     let change_type_reg = turso_cdc_registers + if has_txn_id { 3 } else { 2 };
@@ -1686,33 +1663,26 @@ pub fn emit_cdc_commit_insns(
     program.mark_last_insn_constant();
 
     // reg+1: change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: crate::vdbe::insn::to_u32(regs + 1),
-        func: unixepoch_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
+        crate::ops::function_call::Computed::None(
+            crate::ops::function_call::NoArguments::RegisterZero,
+        ),
+        crate::ops::Val::seam_from_register(regs + 1),
+    ));
 
     // reg+2: change_txn_id = conn_txn_id(-1)
     // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
-        dest: crate::vdbe::insn::to_u32(regs + 2),
-        func: conn_txn_id_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+        crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+            minus_one_reg,
+            1,
+        )),
+        crate::ops::Val::seam_from_register(regs + 2),
+    ));
 
     // reg+3: change_type = 2 (COMMIT)
     program.emit_int(2, regs + 3);
@@ -1771,18 +1741,14 @@ pub fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
     let autocommit_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: crate::vdbe::insn::to_u32(autocommit_reg),
-        func: is_autocommit_fn_ctx,
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
+        crate::ops::function_call::Computed::None(
+            crate::ops::function_call::NoArguments::RegisterZero,
+        ),
+        crate::ops::Val::seam_from_register(autocommit_reg),
+    ));
 
     // IfNot jumps when reg == 0 (not autocommit). Skip the COMMIT in that case.
     let skip_label = program.allocate_label();
@@ -1800,16 +1766,14 @@ pub fn emit_cdc_autocommit_commit(
             let minus_one_reg = program.alloc_register();
             program.emit_int(-1, minus_one_reg);
             let txn_id_reg = program.alloc_register();
-            program.emit_insn(Insn::Function {
-                constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
-                dest: crate::vdbe::insn::to_u32(txn_id_reg),
-                func: crate::function::FuncCtx {
-                    func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    arg_count: 1,
-                    collation: CollationSeq::BINARY,
-                },
-            });
+            Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+                Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+                crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+                    minus_one_reg,
+                    1,
+                )),
+                crate::ops::Val::seam_from_register(txn_id_reg),
+            ));
             program.emit_insn(Insn::Eq {
                 lhs: txn_id_reg,
                 rhs: minus_one_reg,
@@ -1855,16 +1819,14 @@ pub fn emit_cdc_explicit_commit_insns(
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
     let txn_id_reg = program.alloc_register();
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
-        dest: crate::vdbe::insn::to_u32(txn_id_reg),
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
-    });
+    Scope::new(program).run(crate::ops::function_call::CallFunctionOnValues::new(
+        Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+        crate::ops::function_call::Computed::Values(crate::ops::Vals::seam_from_registers(
+            minus_one_reg,
+            1,
+        )),
+        crate::ops::Val::seam_from_register(txn_id_reg),
+    ));
 
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
     // `emit_cdc_commit_insns` recomputes `conn_txn_id(-1)` for the record itself; because the
@@ -1942,107 +1904,47 @@ pub(crate) fn init_limit(
         return Ok(());
     };
 
+    let limit_counter = limit_ctx.counter();
+
     if limit_ctx.initialize_counter {
         if let Some(expr) = limit {
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: limit_ctx.reg_limit,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: limit_ctx.reg_limit,
-                        });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: limit_ctx.reg_limit,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    let r = limit_ctx.reg_limit;
-
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        r,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: r,
-                        target_pc: None,
-                    });
-                }
-            }
+            Scope::new(program).run(SetCounter {
+                counter: limit_counter,
+                to: expr,
+                counts: Counts::RowsToGive,
+                resolver: &t_ctx.resolver,
+            })?;
         }
     }
 
     if t_ctx.reg_offset.is_none() {
         if let Some(expr) = offset {
+            // Other files read these two registers as numbers, so they are
+            // allocated here and not by an operation.
             let offset_reg = program.alloc_register();
-            t_ctx.reg_offset = Some(offset_reg);
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: offset_reg,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: offset_reg,
-                        });
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: offset_reg,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        offset_reg,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg: offset_reg,
-                target_pc: None,
-            });
-
             let combined_reg = program.alloc_register();
+            t_ctx.reg_offset = Some(offset_reg);
             t_ctx.reg_limit_offset_sum = Some(combined_reg);
-            program.add_comment(program.offset(), "OFFSET + LIMIT");
-            program.emit_insn(Insn::OffsetLimit {
-                limit_reg: limit_ctx.reg_limit,
-                offset_reg,
-                combined_reg,
+            let offset_counter = Counter::seam_from_register(offset_reg);
+            let mut cx = Scope::new(program);
+            cx.run(SetCounter {
+                counter: offset_counter,
+                to: expr,
+                counts: Counts::RowsToSkip,
+                resolver: &t_ctx.resolver,
+            })?;
+            cx.run(SetLimitPlusOffset {
+                limit: limit_counter,
+                offset: offset_counter,
+                into: Counter::seam_from_register(combined_reg),
             });
         }
     }
 
-    // exit early if LIMIT 0
-    program.emit_insn(Insn::IfNot {
-        reg: limit_ctx.reg_limit,
-        target_pc: end_label,
-        jump_if_null: false,
+    // A LIMIT of 0 gives no row.
+    Scope::new(program).run(JumpIfZero {
+        counter: limit_counter,
+        to: Target::seam_from_label(end_label),
     });
 
     Ok(())
@@ -2304,63 +2206,6 @@ fn generated_column(
         .next()
 }
 
-/// Emit code to load the value of an IndexColumn from the NEW image of the row being updated.
-/// Handling expression indexes and regular columns. A virtual column is copied from its
-/// register, because UPDATE computes the virtual columns of the NEW image before the index keys.
-#[allow(clippy::too_many_arguments)]
-fn emit_index_column_value_new_image(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    columns: &[Column],
-    columns_start_reg: usize,
-    rowid_reg: usize,
-    idx_col: &IndexColumn,
-    dest_reg: usize,
-    layout: &ColumnLayout,
-    table: &Arc<BTreeTable>,
-) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
-        let column_regs: Vec<usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if col.is_rowid_alias() {
-                    rowid_reg
-                } else {
-                    layout.to_register(columns_start_reg, i)
-                }
-            })
-            .collect();
-        crate::translate::expr::emit_dml_expr_index_value(
-            program,
-            resolver,
-            expr,
-            crate::translate::expr::SelfReference::IndexExpression,
-            columns,
-            &column_regs,
-            rowid_reg,
-            table,
-            dest_reg,
-        )?;
-    } else {
-        let col_in_table = columns
-            .get(idx_col.pos_in_table)
-            .expect("column index out of bounds");
-        let src_reg = if col_in_table.is_rowid_alias() {
-            rowid_reg
-        } else {
-            layout.to_register(columns_start_reg, idx_col.pos_in_table)
-        };
-        program.emit_insn(Insn::Copy {
-            src_reg,
-            dst_reg: dest_reg,
-            extra_amount: 0,
-        });
-    }
-    Ok(())
-}
-
 /// Emit bytecode for evaluating CHECK constraints, each with its expression
 /// bound to the first table of `referenced_tables`.
 /// Assumes the resolver cache is already populated with column-to-register mappings.
@@ -2560,35 +2405,32 @@ pub(crate) fn with_columns_in_registers<'a>(
         };
         column_mappings.push((idx, column.is_rowid_alias(), register));
     }
-    let initial_cache_size = resolver.expr_to_reg_cache.len();
-    resolver.cache_expr_reg(
-        Cow::Owned(ast::Expr::RowId {
-            database: None,
-            table: target.internal_id,
-        }),
-        rowid_reg,
-        false,
-    );
-    for (column, is_rowid_alias, register) in column_mappings {
-        resolver.cache_expr_reg(
-            Cow::Owned(ast::Expr::Column {
-                database: None,
-                table: target.internal_id,
-                column,
-                is_rowid_alias,
-            }),
-            register,
-            false,
-        );
+    // The bindings end with the body, also on an error.
+    WithBindings {
+        after: After::Off,
+        body: |resolver: &mut Resolver| {
+            resolver.cache_expr_reg(
+                Cow::Owned(ast::Expr::RowId {
+                    database: None,
+                    table: target.internal_id,
+                }),
+                rowid_reg,
+                false,
+            );
+            for (column, is_rowid_alias, register) in column_mappings {
+                resolver.cache_expr_reg(
+                    Cow::Owned(ast::Expr::Column {
+                        database: None,
+                        table: target.internal_id,
+                        column,
+                        is_rowid_alias,
+                    }),
+                    register,
+                    false,
+                );
+            }
+            emit(program, resolver, &stored_column_mappings)
+        },
     }
-
-    resolver.enable_expr_to_reg_cache();
-
-    let result = emit(program, resolver, &stored_column_mappings);
-
-    // Always restore resolver state, even on error.
-    resolver.expr_to_reg_cache.truncate(initial_cache_size);
-    resolver.expr_to_reg_cache_enabled = false;
-
-    result
+    .run(resolver)
 }

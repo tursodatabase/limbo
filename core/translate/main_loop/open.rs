@@ -1,4 +1,8 @@
 use super::*;
+use crate::ops::{
+    coroutine::Producer,
+    eval::{Eval, Hoist},
+};
 use crate::translate::main_loop::{conditions::LoopConditionEmitter, hash::HashProbeSetupEmitter};
 use crate::translate::{
     main_loop::close::AutoIndexBuild,
@@ -66,14 +70,11 @@ impl OpenLoop {
         for (join_index, join) in join_order.iter().enumerate() {
             let joined_table_index = join.original_idx;
             let table = &table_references.joined_tables()[joined_table_index];
-            let LoopLabels {
-                loop_start,
-                loop_end,
-                next,
-            } = *t_ctx
-                .labels_main_loop
+            let row_loop = *t_ctx
+                .main_loops
                 .get(joined_table_index)
-                .expect("table has no loop labels");
+                .expect("table has no loop");
+            let next = row_loop.next();
 
             // For chained anti-joins (e.g. NOT EXISTS t2 AND NOT EXISTS t3),
             // when anti-join N exhausts without a match, execution should continue
@@ -88,7 +89,7 @@ impl OpenLoop {
                 if prev_is_anti {
                     if let Some(prev_sa_meta) = t_ctx.meta_semi_anti_joins[prev_table_idx].as_ref()
                     {
-                        program.preassign_label_to_next_insn(prev_sa_meta.label_body);
+                        Scope::new(program).run(PlaceTarget(prev_sa_meta.label_body));
                     }
                 }
             }
@@ -99,9 +100,9 @@ impl OpenLoop {
             if let Some(join_info) = table.join_info.as_ref() {
                 if join_info.keeps_left_rows() {
                     let lj_meta = t_ctx.meta_left_joins[joined_table_index].as_ref().unwrap();
-                    program.emit_insn(Insn::Integer {
-                        value: 0,
-                        dest: lj_meta.reg_match_flag,
+                    Scope::new(program).run(SetFlag {
+                        flag: lj_meta.matched,
+                        to: false,
                     });
                 }
             }
@@ -109,24 +110,21 @@ impl OpenLoop {
             let (table_cursor_id, index_cursor_id) =
                 table.resolve_cursors(program, mode.clone())?;
 
-            match &table.op {
-                Operation::HashJoin(hash_join_op) => {
-                    HashProbeSetupEmitter::new(
-                        program,
-                        t_ctx,
-                        table_references,
-                        subqueries,
-                        predicates,
-                        hash_join_op,
-                        &mode,
-                        table_cursor_id.expect("Probe table must have a cursor"),
-                        loop_start,
-                        loop_end,
-                        next,
-                        &live_table_ids,
-                    )
-                    .emit()?;
-                }
+            // The code that ends the loop reads the started loop here.
+            t_ctx.main_loops[joined_table_index] = match &table.op {
+                Operation::HashJoin(hash_join_op) => HashProbeSetupEmitter::new(
+                    program,
+                    t_ctx,
+                    table_references,
+                    subqueries,
+                    predicates,
+                    hash_join_op,
+                    &mode,
+                    table_cursor_id.expect("Probe table must have a cursor"),
+                    row_loop,
+                    &live_table_ids,
+                )
+                .emit()?,
                 operation => emit_table_read_start(
                     program,
                     t_ctx,
@@ -139,17 +137,13 @@ impl OpenLoop {
                         index_cursor_id,
                         temp_cursor_id,
                     },
-                    LoopLabels {
-                        loop_start,
-                        loop_end,
-                        next,
-                    },
+                    row_loop,
                 )?,
-            }
+            };
 
             let condition_fail_target =
                 if let Some(right_join) = t_ctx.meta_right_joins[joined_table_index].as_ref() {
-                    right_join.return_label
+                    right_join.row_done
                 } else if let Operation::HashJoin(ref hj) = table.op {
                     t_ctx
                         .hash_table_contexts
@@ -200,10 +194,10 @@ impl OpenLoop {
             if let Some(join_info) = table.join_info.as_ref() {
                 if join_info.keeps_left_rows() && !scans_unmatched_hash_rows {
                     let lj_meta = t_ctx.meta_left_joins[joined_table_index].as_ref().unwrap();
-                    program.preassign_label_to_next_insn(lj_meta.label_match_flag_set_true);
-                    program.emit_insn(Insn::Integer {
-                        value: 1,
-                        dest: lj_meta.reg_match_flag,
+                    Scope::new(program).run(PlaceTarget(lj_meta.row_matched));
+                    Scope::new(program).run(SetFlag {
+                        flag: lj_meta.matched,
+                        to: true,
                     });
                 }
             }
@@ -222,10 +216,10 @@ impl OpenLoop {
                     if matches!(hj.join_type, HashJoinType::FullOuter) {
                         let probe_idx = hj.probe_table_idx;
                         if let Some(lj_meta) = t_ctx.meta_left_joins[probe_idx].as_ref() {
-                            program.preassign_label_to_next_insn(lj_meta.label_match_flag_set_true);
-                            program.emit_insn(Insn::Integer {
-                                value: 1,
-                                dest: lj_meta.reg_match_flag,
+                            Scope::new(program).run(PlaceTarget(lj_meta.row_matched));
+                            Scope::new(program).run(SetFlag {
+                                flag: lj_meta.matched,
+                                to: true,
                             });
                         }
                     }
@@ -235,11 +229,10 @@ impl OpenLoop {
             // Normal loop execution enters the row body inline. The unmatched
             // right-row scan enters the same body with Gosub.
             if let Some(right_join) = t_ctx.meta_right_joins[joined_table_index].as_ref() {
-                program.emit_insn(Insn::BeginSubrtn {
-                    dest: right_join.return_reg,
-                    dest_end: None,
+                Scope::new(program).run(BeginSub {
+                    sub: right_join.body,
+                    entry: Entry::RunsInPlaceFirst,
                 });
-                program.preassign_label_to_next_insn(right_join.body_label);
             }
 
             // Emit non-OUTER JOIN conditions.
@@ -269,16 +262,12 @@ impl OpenLoop {
                         let build_table = &table_references.joined_tables()[hj.build_table_idx];
                         let hash_table_id: usize = build_table.internal_id.into();
                         program.emit_insn(Insn::HashMarkMatched { hash_table_id });
-                        program.emit_insn(Insn::Goto {
-                            target_pc: condition_fail_target,
-                        });
+                        Scope::new(program).run(Jump(condition_fail_target));
                     } else {
                         let sa_meta = t_ctx.meta_semi_anti_joins[joined_table_index]
                             .as_ref()
                             .expect("anti-join must have SemiAntiJoinMetadata");
-                        program.emit_insn(Insn::Goto {
-                            target_pc: sa_meta.label_next_outer,
-                        });
+                        Scope::new(program).run(Jump(sa_meta.label_next_outer));
                     }
                 }
             }
@@ -286,24 +275,20 @@ impl OpenLoop {
             // Unmatched build rows use this subroutine to enter later loops.
             if let Operation::HashJoin(ref hj) = table.op {
                 if hj.join_type.keeps_unmatched_build_rows() {
-                    let return_reg = program.alloc_register();
-                    let gosub_label = program.allocate_label();
-                    let return_label = program.allocate_label();
-                    let skip_label = program.allocate_label();
+                    let inner_loops = Scope::new(program).run(DeclareSub);
+                    let return_label = Scope::new(program).run(NewTarget);
+                    let skip_label = Scope::new(program).run(NewTarget);
 
-                    program.emit_insn(Insn::Gosub {
-                        target_pc: gosub_label,
-                        return_reg,
-                    });
-                    program.emit_insn(Insn::Goto {
-                        target_pc: skip_label,
-                    });
+                    Scope::new(program).run(Call(inner_loops));
+                    Scope::new(program).run(Jump(skip_label));
                     // Subroutine body starts here (inner loops follow)
-                    program.preassign_label_to_next_insn(gosub_label);
+                    Scope::new(program).run(BeginSub {
+                        sub: inner_loops,
+                        entry: Entry::CalledOnly,
+                    });
 
                     if let Some(hash_ctx) = t_ctx.hash_table_contexts.get_mut(&hj.build_table_idx) {
-                        hash_ctx.inner_loop_gosub_reg = Some(return_reg);
-                        hash_ctx.labels.inner_loop_gosub = Some(gosub_label);
+                        hash_ctx.inner_loops = Some(inner_loops);
                         hash_ctx.labels.inner_loop_return = Some(return_label);
                         hash_ctx.labels.inner_loop_skip = Some(skip_label);
                     }
@@ -339,7 +324,7 @@ pub(super) fn emit_row_filter(
     table_references: &TableReferences,
     table: &JoinedTable,
     row_filter: &Expr,
-    condition_fail_target: BranchOffset,
+    condition_fail_target: Target,
 ) -> Result<()> {
     // Hash joins and multi-index scans read rows outside this loop, and the
     // optimizer does not choose them for a table with a filter.
@@ -350,21 +335,12 @@ pub(super) fn emit_row_filter(
         ),
         "a table with a row-level security filter is read by a loop that checks it"
     );
-    let passed = program.allocate_label();
-    translate_condition_expr(
-        program,
-        table_references,
-        row_filter,
-        ConditionMetadata {
-            jump_if_condition_is_true: false,
-            jump_target_when_true: passed,
-            jump_target_when_false: condition_fail_target,
-            jump_target_when_null: condition_fail_target,
-        },
-        &t_ctx.resolver,
-    )?;
-    program.preassign_label_to_next_insn(passed);
-    Ok(())
+    Scope::new(program).run(JumpUnless {
+        condition: row_filter,
+        tables: table_references,
+        resolver: &t_ctx.resolver,
+        to: condition_fail_target,
+    })
 }
 
 /// The cursors one table read uses.
@@ -377,8 +353,20 @@ pub(super) struct TableReadCursors {
     pub temp_cursor_id: Option<CursorID>,
 }
 
+impl TableReadCursors {
+    /// The cursor that the loop over the table steps: the replacement when
+    /// there is one, else the index, else the table.
+    pub(super) fn stepped_cursor_id(&self) -> CursorID {
+        self.temp_cursor_id
+            .or(self.index_cursor_id)
+            .or(self.table_cursor_id)
+            .expect("Either ephemeral or index or table cursor must be opened")
+    }
+}
+
 /// Start reading one table with `operation`: move to the first row, or jump
-/// to `loop_end` when there is none.
+/// to the end of `row_loop` when there is none. Gives the started loop, for
+/// [super::close::emit_table_read_advance].
 ///
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this, so the two reads of a table emit the same code. A hash join starts
@@ -392,40 +380,30 @@ pub(super) fn emit_table_read_start(
     operation: &Operation,
     joined_table_index: usize,
     cursors: TableReadCursors,
-    labels: LoopLabels,
-) -> Result<()> {
+    row_loop: RowLoop,
+) -> Result<RowLoop> {
     let TableReadCursors {
         table_cursor_id,
         index_cursor_id,
-        temp_cursor_id,
+        ..
     } = cursors;
-    let LoopLabels {
-        loop_start,
-        loop_end,
-        next,
-    } = labels;
-    match operation {
+    let row_loop = match operation {
         Operation::Scan(scan) => {
-            match (scan, &table.table) {
+            let row_loop = match (scan, &table.table) {
                 (Scan::BTreeTable { iter_dir, .. }, Table::BTree(_)) => {
-                    let iteration_cursor_id = temp_cursor_id.unwrap_or_else(|| {
-                        index_cursor_id.unwrap_or_else(|| {
-                            table_cursor_id
-                                .expect("Either ephemeral or index or table cursor must be opened")
-                        })
-                    });
-                    if *iter_dir == IterationDirection::Backwards {
-                        program.emit_insn(Insn::Last {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_empty: loop_end,
-                        });
-                    } else {
-                        program.emit_insn(Insn::Rewind {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_empty: loop_end,
-                        });
-                    }
-                    program.preassign_label_to_next_insn(loop_start);
+                    Scope::new(program).run(BeginLoop {
+                        of: row_loop,
+                        rows: Rows::Scan {
+                            cursor: OpenCursor::seam_from_cursor_id(cursors.stepped_cursor_id()),
+                            direction: *iter_dir,
+                            // An unconstrained scan is a full scan no matter
+                            // what it steps: the table, a covering index, or
+                            // the prebuilt ephemeral copy an UPDATE scans.
+                            // SQLite tags any WHERE loop without a constraint;
+                            // constrained loops go through Operation::Search.
+                            counted_as: Steps::FullScan,
+                        },
+                    })?
                 }
                 (
                     Scan::VirtualTable {
@@ -434,63 +412,33 @@ pub(super) fn emit_table_read_start(
                         constraints,
                     },
                     Table::Virtual(_),
-                ) => {
-                    emit_virtual_table_scan_start(
-                        program,
-                        table_references,
-                        &t_ctx.resolver,
-                        table_cursor_id.expect("Virtual tables do not support covering indexes"),
-                        *idx_num,
-                        idx_str.as_deref(),
-                        constraints,
-                        loop_start,
-                        loop_end,
-                    )?;
-                }
+                ) => Scope::new(program).run(BeginLoop {
+                    of: row_loop,
+                    rows: Rows::VirtualTable {
+                        cursor: OpenCursor::seam_from_cursor_id(
+                            table_cursor_id
+                                .expect("Virtual tables do not support covering indexes"),
+                        ),
+                        idx_num: *idx_num,
+                        idx_str: idx_str.as_deref(),
+                        arguments: constraints,
+                        tables: table_references,
+                        resolver: &t_ctx.resolver,
+                    },
+                })?,
                 (Scan::Subquery { iter_dir }, Table::FromClauseSubquery(from_clause_subquery)) => {
-                    match from_clause_subquery.plan.select_query_destination() {
-                        Some(QueryDestination::CoroutineYield {
-                            yield_reg,
-                            coroutine_implementation_start,
-                        }) => {
-                            turso_assert_eq!(
-                                *iter_dir,
-                                IterationDirection::Forwards,
-                                "coroutine-backed subqueries cannot scan backwards"
-                            );
-                            // Coroutine-based subquery execution
-                            // In case the subquery is an inner loop, it needs to be reinitialized on each iteration of the outer loop.
-                            program.emit_insn(Insn::InitCoroutine {
-                                yield_reg: *yield_reg,
-                                jump_on_definition: BranchOffset::Offset(0),
-                                start_offset: *coroutine_implementation_start,
-                            });
-                            program.preassign_label_to_next_insn(loop_start);
-                            // A subquery within the main loop of a parent query has no cursor, so instead of advancing the cursor,
-                            // it emits a Yield which jumps back to the main loop of the subquery itself to retrieve the next row.
-                            // When the subquery coroutine completes, this instruction jumps to the label at the top of the termination_label_stack,
-                            // which in this case is the end of the Yield-Goto loop in the parent query.
-                            program.emit_insn(Insn::Yield {
-                                yield_reg: *yield_reg,
-                                end_offset: loop_end,
-                                subtype_clear_start_reg: 0,
-                                subtype_clear_count: 0,
-                            });
-                        }
+                    let destination = from_clause_subquery.plan.select_query_destination();
+                    match destination {
                         Some(QueryDestination::EphemeralTable { cursor_id, .. }) => {
                             // Materialized CTE - scan the ephemeral table with Rewind/Next
-                            if *iter_dir == IterationDirection::Backwards {
-                                program.emit_insn(Insn::Last {
-                                    cursor_id: *cursor_id,
-                                    pc_if_empty: loop_end,
-                                });
-                            } else {
-                                program.emit_insn(Insn::Rewind {
-                                    cursor_id: *cursor_id,
-                                    pc_if_empty: loop_end,
-                                });
-                            }
-                            program.preassign_label_to_next_insn(loop_start);
+                            let row_loop = Scope::new(program).run(BeginLoop {
+                                of: row_loop,
+                                rows: Rows::Scan {
+                                    cursor: OpenCursor::seam_from_cursor_id(*cursor_id),
+                                    direction: *iter_dir,
+                                    counted_as: Steps::Search,
+                                },
+                            })?;
                             emit_materialized_subquery_result_columns(
                                 program,
                                 from_clause_subquery,
@@ -498,25 +446,49 @@ pub(super) fn emit_table_read_start(
                                 *cursor_id,
                                 None,
                             );
+                            row_loop
                         }
-                        _ => {
+                        Some(destination) => {
+                            let Some(coroutine) = Producer::seam_from_destination(destination)
+                            else {
+                                unreachable!("Subquery table with unexpected query destination")
+                            };
+                            turso_assert_eq!(
+                                *iter_dir,
+                                IterationDirection::Forwards,
+                                "coroutine-backed subqueries cannot scan backwards"
+                            );
+                            // A subquery within the main loop of a parent query has no cursor.
+                            // The loop asks the coroutine of the subquery for each row. In
+                            // case the subquery is an inner loop, the loop starts the
+                            // coroutine again on each iteration of the outer loop.
+                            Scope::new(program).run(BeginLoop {
+                                of: row_loop,
+                                rows: Rows::Coroutine(coroutine),
+                            })?
+                        }
+                        None => {
                             unreachable!("Subquery table with unexpected query destination")
                         }
                     }
                 }
                 (Scan::RecursiveCteInput, Table::RecursiveCteInput(_)) => {
-                    program.preassign_label_to_next_insn(loop_start);
+                    Scope::new(program).run(BeginLoop {
+                        of: row_loop,
+                        rows: Rows::Current,
+                    })?
                 }
                 _ => unreachable!(
                     "{:?} scan cannot be used with {:?} table",
                     scan, table.table
                 ),
-            }
+            };
             if let Some(table_cursor_id) = table_cursor_id {
                 if let Some(index_cursor_id) = index_cursor_id {
                     program.emit_deferred_seek(index_cursor_id, table_cursor_id);
                 }
             }
+            row_loop
         }
         Operation::Search(search) => {
             let materialized_subquery_storage = match (&table.table, search) {
@@ -539,20 +511,21 @@ pub(super) fn emit_table_read_start(
                         !matches!(table.table, Table::FromClauseSubquery(_)),
                         "Subqueries do not support rowid seeks"
                     );
-                    let src_reg = program.alloc_register();
-                    translate_expr(
-                        program,
-                        Some(table_references),
-                        cmp_expr,
-                        src_reg,
-                        &t_ctx.resolver,
-                    )?;
-                    program.emit_insn(Insn::SeekRowid {
-                        cursor_id: table_cursor_id
-                            .expect("Search::RowidEq requires a table cursor"),
-                        src_reg,
-                        target_pc: next,
-                    });
+                    let rowid = Scope::new(program).run(Eval {
+                        expr: cmp_expr,
+                        tables: Some(table_references),
+                        resolver: &t_ctx.resolver,
+                        hoist: Hoist::Allowed,
+                    })?;
+                    Scope::new(program).run(BeginLoop {
+                        of: row_loop,
+                        rows: Rows::RowWithRowid {
+                            cursor: OpenCursor::seam_from_cursor_id(
+                                table_cursor_id.expect("Search::RowidEq requires a table cursor"),
+                            ),
+                            rowid,
+                        },
+                    })?
                 }
                 Search::Seek {
                     index, seek_def, ..
@@ -607,33 +580,26 @@ pub(super) fn emit_table_read_start(
                         }
                     }
 
+                    // A table-backed materialized subquery steps its
+                    // auxiliary ephemeral index.
                     let seek_cursor_id = if materialized_subquery_storage.is_some() {
                         index_cursor_id.expect("materialized subquery must have index cursor")
                     } else {
-                        temp_cursor_id.unwrap_or_else(|| {
-                            index_cursor_id.unwrap_or_else(|| {
-                                table_cursor_id.expect(
-                                    "Either ephemeral or index or table cursor must be opened",
-                                )
-                            })
-                        })
+                        cursors.stepped_cursor_id()
                     };
 
-                    let max_registers = seek_def
-                        .size(&seek_def.start)
-                        .max(seek_def.size(&seek_def.end));
-                    let start_reg = program.alloc_registers(max_registers);
-                    SeekEmitter::new(
-                        program,
-                        table_references,
-                        seek_def,
-                        t_ctx,
-                        seek_cursor_id,
-                        start_reg,
-                        loop_end,
-                        index.as_ref(),
-                    )
-                    .emit(loop_start, bloom_filter)?;
+                    let row_loop = Scope::new(program).run(BeginLoop {
+                        of: row_loop,
+                        rows: Rows::Seek(SeekRows {
+                            cursor: OpenCursor::seam_from_cursor_id(seek_cursor_id),
+                            index: index.as_ref(),
+                            seek: seek_def,
+                            tables: table_references,
+                            resolver: &t_ctx.resolver,
+                            probe_bloom_filter: bloom_filter,
+                            key_registers: KeyRegisters::OnePerKeyPart,
+                        }),
+                    })?;
 
                     if let Some(materialized_subquery_storage) = materialized_subquery_storage {
                         let index_cursor_id = index_cursor_id
@@ -667,9 +633,10 @@ pub(super) fn emit_table_read_start(
                             }
                         }
                     }
+                    row_loop
                 }
                 Search::InSeek { index, source } => {
-                    let meta = emit_in_seek_start(
+                    let (row_loop, meta) = emit_in_seek_start(
                         program,
                         table_references,
                         &t_ctx.resolver,
@@ -677,55 +644,48 @@ pub(super) fn emit_table_read_start(
                         source,
                         table_cursor_id,
                         index_cursor_id,
-                        loop_start,
-                        loop_end,
+                        row_loop,
                     )?;
                     t_ctx.meta_in_seeks[joined_table_index] = Some(meta);
+                    row_loop
                 }
             }
         }
         Operation::IndexMethodQuery(query) => {
-            let start_reg = program.alloc_registers(query.arguments.len() + 1);
-            program.emit_int(query.pattern_idx as i64, start_reg);
-            for i in 0..query.arguments.len() {
-                translate_expr(
-                    program,
-                    Some(table_references),
-                    &query.arguments[i],
-                    start_reg + 1 + i,
-                    &t_ctx.resolver,
-                )?;
-            }
-            program.emit_insn(Insn::IndexMethodQuery {
-                db: crate::MAIN_DB_ID,
-                cursor_id: index_cursor_id.expect("IndexMethod requires a index cursor"),
-                start_reg,
-                count_reg: query.arguments.len() + 1,
-                pc_if_empty: loop_end,
-            });
-            program.preassign_label_to_next_insn(loop_start);
+            let index_cursor_id = index_cursor_id.expect("IndexMethod requires a index cursor");
+            let row_loop = Scope::new(program).run(BeginLoop {
+                of: row_loop,
+                rows: Rows::IndexMethod {
+                    cursor: OpenCursor::seam_from_cursor_id(index_cursor_id),
+                    pattern: query.pattern_idx as i64,
+                    arguments: &query.arguments,
+                    tables: table_references,
+                    resolver: &t_ctx.resolver,
+                },
+            })?;
             if let Some(table_cursor_id) = table_cursor_id {
-                if let Some(index_cursor_id) = index_cursor_id {
-                    program.emit_deferred_seek(index_cursor_id, table_cursor_id);
-                }
+                program.emit_deferred_seek(index_cursor_id, table_cursor_id);
             }
+            row_loop
         }
         Operation::MultiIndexScan(multi_idx_op) => {
+            // Hand-written code starts and ends this loop.
             emit_multi_index_scan_loop(
                 program,
                 t_ctx,
                 table,
                 table_references,
                 multi_idx_op,
-                loop_start,
-                loop_end,
+                row_loop.start(),
+                row_loop.end(),
             )?;
+            row_loop
         }
         Operation::HashJoin(_) => {
             unreachable!("a hash join starts its reads in HashProbeSetupEmitter")
         }
-    }
-    Ok(())
+    };
+    Ok(row_loop)
 }
 
 /// Record one matched right-side row in the exact set and its bloom filter.
@@ -739,10 +699,10 @@ fn emit_right_join_match(
 ) {
     emit_right_join_key(program, right_join, table_cursor_id, None);
     let key_len = right_join.key_len();
-    let already_recorded = program.allocate_label();
+    let already_recorded = Scope::new(program).run(NewTarget);
     program.emit_insn(Insn::Found {
         cursor_id: right_join.matched_rows_cursor_id,
-        target_pc: already_recorded,
+        target_pc: already_recorded.seam_to_label(),
         record_reg: right_join.key_start_reg,
         num_regs: key_len,
     });
@@ -766,7 +726,7 @@ fn emit_right_join_match(
         key_reg: right_join.key_start_reg,
         num_keys: key_len,
     });
-    program.preassign_label_to_next_insn(already_recorded);
+    Scope::new(program).run(PlaceTarget(already_recorded));
 }
 
 /// Read the current right-side row's key into the shared match-key registers.
@@ -805,51 +765,4 @@ pub(super) fn emit_right_join_key(
             dest: right_join.key_start_reg,
         });
     }
-}
-
-/// Emit the `VFilter` that starts a virtual-table loop.
-///
-/// The main loop and the unmatched-right read must use the argument order
-/// that `best_index` selected.
-#[allow(clippy::too_many_arguments)]
-fn emit_virtual_table_scan_start(
-    program: &mut ProgramBuilder,
-    table_references: &TableReferences,
-    resolver: &Resolver<'_>,
-    table_cursor_id: CursorID,
-    idx_num: i32,
-    idx_str: Option<&str>,
-    constraints: &[Expr],
-    loop_start: BranchOffset,
-    loop_end: BranchOffset,
-) -> Result<()> {
-    let start_reg = program.alloc_registers(constraints.len());
-    for (argument_index, expr) in constraints.iter().enumerate() {
-        translate_expr(
-            program,
-            Some(table_references),
-            expr,
-            start_reg + argument_index,
-            resolver,
-        )?;
-    }
-
-    let idx_str = idx_str.map(|value| {
-        let register = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            dest: register,
-            value: value.to_owned(),
-        });
-        register
-    });
-    program.emit_insn(Insn::VFilter {
-        cursor_id: table_cursor_id,
-        arg_count: constraints.len(),
-        args_reg: start_reg,
-        idx_str,
-        idx_num: idx_num as usize,
-        pc_if_empty: loop_end,
-    });
-    program.preassign_label_to_next_insn(loop_start);
-    Ok(())
 }

@@ -1,14 +1,16 @@
 //! Translation of VACUUM statements to VDBE bytecode.
 
 use crate::ast::{Expr, Name, SubqueryType};
+use crate::ops::eval::{Eval, Hoist};
+use crate::ops::statement::{Vacuum, VacuumInto};
+use crate::ops::Scope;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{expr_vector_size, translate_expr};
+use crate::translate::expr::expr_vector_size;
 use crate::translate::plan::EvalAt;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::Insn;
 use crate::{bail_parse_error, Connection, Result, TEMP_DB_ID};
 use crate::{sync::Arc, LimboError};
 
@@ -71,12 +73,14 @@ pub fn translate_vacuum(
                     false,
                 )?;
             }
-            let dest_reg = program.alloc_register();
-            translate_expr(program, None, &dest_expr, dest_reg, resolver)?;
-            program.emit_insn(Insn::VacuumInto {
-                schema_name,
-                dest_reg,
-            });
+            let cx = &mut Scope::new(program);
+            let path = cx.run(Eval {
+                expr: &dest_expr,
+                tables: None,
+                resolver,
+                hoist: Hoist::Allowed,
+            })?;
+            cx.run(VacuumInto { schema_name, path });
             Ok(())
         }
         None => {
@@ -99,7 +103,7 @@ pub fn translate_vacuum(
                     schema_name
                 );
             }
-            program.emit_insn(Insn::Vacuum {
+            Scope::new(program).run(Vacuum {
                 db: crate::MAIN_DB_ID,
             });
             Ok(())

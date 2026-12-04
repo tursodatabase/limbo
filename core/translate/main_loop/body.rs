@@ -33,7 +33,7 @@ struct LoopBody<'prog, 'ctx, 'plan> {
     program: &'prog mut ProgramBuilder,
     t_ctx: &'ctx mut TranslateCtx<'plan>,
     plan: &'plan SelectPlan,
-    row_continue_label: Option<BranchOffset>,
+    row_continue_label: Option<Target>,
 }
 
 impl LoopBodyEmitter {
@@ -49,7 +49,7 @@ impl LoopBodyEmitter {
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
         plan: &'a SelectPlan,
-        row_continue_label: BranchOffset,
+        row_continue_label: Target,
     ) -> Result<()> {
         LoopBody::new(program, t_ctx, plan, Some(row_continue_label)).emit()
     }
@@ -60,7 +60,7 @@ impl<'prog, 'ctx, 'plan> LoopBody<'prog, 'ctx, 'plan> {
         program: &'prog mut ProgramBuilder,
         t_ctx: &'ctx mut TranslateCtx<'plan>,
         plan: &'plan SelectPlan,
-        row_continue_label: Option<BranchOffset>,
+        row_continue_label: Option<Target>,
     ) -> Self {
         Self {
             program,
@@ -83,8 +83,7 @@ impl<'prog, 'ctx, 'plan> LoopBody<'prog, 'ctx, 'plan> {
                 .is_some_and(|ji| ji.is_anti());
             if is_anti {
                 if let Some(sa_meta) = self.t_ctx.meta_semi_anti_joins[last_idx].as_ref() {
-                    self.program
-                        .preassign_label_to_next_insn(sa_meta.label_body);
+                    Scope::new(self.program).run(PlaceTarget(sa_meta.label_body));
                 }
             }
         }
@@ -133,7 +132,7 @@ fn emit_loop_source<'a>(
     t_ctx: &mut TranslateCtx<'a>,
     plan: &'a SelectPlan,
     emit_target: LoopEmitTarget,
-    row_continue_label: Option<BranchOffset>,
+    row_continue_label: Option<Target>,
 ) -> Result<()> {
     match emit_target {
         LoopEmitTarget::GroupBy => {
@@ -246,10 +245,10 @@ fn emit_loop_source<'a>(
                 let label_on_null = if matches!(min_max.func, crate::function::AggFunc::Min) {
                     // Ascending index order places NULLs first. Keep scanning until
                     // the first non-NULL value, then jump straight to AggFinal.
-                    let label_on_null = program.allocate_label();
+                    let label_on_null = Scope::new(program).run(NewTarget);
                     program.emit_insn(Insn::IsNull {
                         reg: expr_reg,
-                        target_pc: label_on_null,
+                        target_pc: label_on_null.seam_to_label(),
                     });
                     Some(label_on_null)
                 } else {
@@ -271,7 +270,7 @@ fn emit_loop_source<'a>(
                 });
 
                 if let Some(label_on_null) = label_on_null {
-                    program.preassign_label_to_next_insn(label_on_null);
+                    Scope::new(program).run(PlaceTarget(label_on_null));
                 }
                 return Ok(());
             }
@@ -291,7 +290,7 @@ fn emit_loop_source<'a>(
 
                 // FILTER: skip AggStep if filter condition is false
                 let filter_skip_label = if let Some(filter_expr) = &agg.filter_expr {
-                    let label = program.allocate_label();
+                    let label = Scope::new(program).run(NewTarget);
                     let filter_reg = program.alloc_register();
                     translate_expr(
                         program,
@@ -302,7 +301,7 @@ fn emit_loop_source<'a>(
                     )?;
                     program.emit_insn(Insn::IfNot {
                         reg: filter_reg,
-                        target_pc: label,
+                        target_pc: label.seam_to_label(),
                         jump_if_null: true,
                     });
                     Some(label)
@@ -327,15 +326,15 @@ fn emit_loop_source<'a>(
                 }
 
                 if let Some(label) = filter_skip_label {
-                    program.preassign_label_to_next_insn(label);
+                    Scope::new(program).run(PlaceTarget(label));
                 }
             }
 
             let label_emit_nonagg_only_once = if let Some(check) = &bare_column_row_check {
-                let if_label = program.allocate_label();
+                let if_label = Scope::new(program).run(NewTarget);
                 program.emit_insn(Insn::If {
                     reg: check.skip_reg(),
-                    target_pc: if_label,
+                    target_pc: if_label.seam_to_label(),
                     jump_if_null: false,
                 });
                 Some(if_label)
@@ -384,7 +383,7 @@ fn emit_loop_source<'a>(
             }
 
             if let Some(label) = label_emit_nonagg_only_once {
-                program.preassign_label_to_next_insn(label);
+                Scope::new(program).run(PlaceTarget(label));
                 let flag = t_ctx.reg_nonagg_emit_once_flag.unwrap();
                 program.emit_int(1, flag);
             }
@@ -398,6 +397,7 @@ fn emit_loop_source<'a>(
             );
             let offset_jump_to = row_continue_label
                 .or_else(|| offset_continue_label(t_ctx, plan))
+                .map(Target::seam_to_label)
                 .or(t_ctx.label_main_loop_end);
 
             emit_select_result(
@@ -427,7 +427,7 @@ fn emit_loop_source<'a>(
     }
 }
 
-fn offset_continue_label(t_ctx: &TranslateCtx<'_>, plan: &SelectPlan) -> Option<BranchOffset> {
+fn offset_continue_label(t_ctx: &TranslateCtx<'_>, plan: &SelectPlan) -> Option<Target> {
     let join = plan.join_order.last()?;
     let table = &plan.table_references.joined_tables()[join.original_idx];
     if let HashJoin(hash_join) = &table.op {
@@ -451,9 +451,9 @@ fn offset_continue_label(t_ctx: &TranslateCtx<'_>, plan: &SelectPlan) -> Option<
             .map(|meta| meta.label_next_outer);
     }
     t_ctx
-        .labels_main_loop
+        .main_loops
         .get(join.original_idx)
-        .map(|labels| labels.next)
+        .map(|row_loop| row_loop.next())
 }
 
 /// Whether every column a condition reads holds the right value at the
@@ -527,11 +527,11 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
     build_table_idx: usize,
     probe_table_idx: usize,
     join_type: HashJoinType,
-    skip_label: BranchOffset,
-    gosub: Option<(usize, BranchOffset)>,
+    skip_label: Target,
+    inner_loops: Option<Sub>,
     payload_regs: Range<usize>,
 ) -> Result<()> {
-    let has_gosub = gosub.is_some();
+    let has_gosub = inner_loops.is_some();
     let allowed_tables = {
         let mut m = TableMask::default();
         m.set(build_table_idx)?;
@@ -639,11 +639,8 @@ pub(super) fn emit_unmatched_row_conditions_and_loop<'a>(
         )?;
     }
 
-    if let Some((reg, label)) = gosub {
-        program.emit_insn(Insn::Gosub {
-            target_pc: label,
-            return_reg: reg,
-        });
+    if let Some(inner_loops) = inner_loops {
+        Scope::new(program).run(Call(inner_loops));
     } else {
         LoopBodyEmitter::emit_with_row_continue_label(program, t_ctx, plan, skip_label)?;
     }

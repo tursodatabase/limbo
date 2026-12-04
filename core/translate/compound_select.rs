@@ -1,24 +1,29 @@
-use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::ast::{CompoundOperator, Expr, Literal, SortOrder};
+use crate::alloc::{TursoTryWithCapacityExt, TursoVecExt};
+use crate::ast::{CompoundOperator, Expr};
+use crate::ops::{
+    state::{
+        Counter, DeclareCounter, EndSkip, InitLimit, InitOffset, LimitOfOffset, NullLimit, Skip,
+        SkipWhenLimitIsZero,
+    },
+    temp_store::{
+        ForwardRows, ForwardSortedRows, OnEmpty, OpenTempIndex, Rows, SortRows, TempIndex,
+    },
+    Opens, Scope, Vals,
+};
 use crate::schema::ident::Ident;
-use crate::schema::{Index, IndexColumn, PseudoCursorType};
+use crate::schema::{Index, IndexColumn};
 use crate::sync::Arc;
 use crate::translate::collate::{compound_column_collation, CollationSeq};
 use crate::translate::emitter::{
     select::{emit_materialized_build_inputs, emit_query},
     LimitCtx, Resolver, TranslateCtx,
 };
-use crate::translate::eqp::{EqpCompoundOp, EqpDetail, EqpSortMethod};
-use crate::translate::expr::translate_expr;
-use crate::translate::order_by::sorter_insert;
+use crate::translate::eqp::{EqpCompoundOp, EqpDetail};
 use crate::translate::plan::{
     CompoundOrderByKey, EvalAt, Plan, QueryDestination, ResultSetColumn, SelectPlan, SubqueryOrigin,
 };
-use crate::translate::result_row::emit_columns_to_destination;
 use crate::translate::subquery::emit_non_from_clause_subqueries_for_eval_at;
-use crate::vdbe::builder::{CursorType, ProgramBuilder};
-use crate::vdbe::insn::{Insn, SorterOpenData};
-use crate::vdbe::{BranchOffset, CursorID};
+use crate::vdbe::builder::ProgramBuilder;
 use crate::{emit_explain, LimboError};
 use tracing::instrument;
 
@@ -78,8 +83,8 @@ struct CompoundSelectEmission<'a> {
     real_query_destination: QueryDestination,
     num_result_cols: usize,
     collations: Vec<CollationSeq>,
-    collection_cursor: Option<CursorID>,
-    collection_index: Option<Arc<Index>>,
+    /// The index that collects the rows of a compound query with ORDER BY.
+    collection: Option<TempIndex>,
     reg_result_cols_start: Option<usize>,
     leftmost_result_columns: Vec<ResultSetColumn>,
 }
@@ -133,32 +138,11 @@ fn prepare_compound_select<'a>(
             .as_ref()
             .map(|limit| {
                 let reg = program.alloc_register();
-                match limit.as_ref() {
-                    Expr::Literal(Literal::Numeric(n)) => {
-                        if let Ok(value) = n.parse::<i64>() {
-                            program.add_comment(program.offset(), "LIMIT counter");
-                            program.emit_insn(Insn::Integer { value, dest: reg });
-                        } else {
-                            let value = n
-                                .parse::<f64>()
-                                .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
-                            program.emit_insn(Insn::Real { value, dest: reg });
-                            program.add_comment(program.offset(), "LIMIT counter");
-                            program.emit_insn(Insn::MustBeInt {
-                                reg,
-                                target_pc: None,
-                            });
-                        }
-                    }
-                    _ => {
-                        _ = translate_expr(program, None, limit, reg, &right_most_ctx.resolver)?;
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg,
-                            target_pc: None,
-                        });
-                    }
-                }
+                Scope::new(program).run(InitLimit {
+                    counter: Counter::seam_from_register(reg),
+                    expr: limit,
+                    resolver: &right_most_ctx.resolver,
+                })?;
                 Ok::<_, LimboError>(LimitCtx::new_shared(reg))
             })
             .transpose()?
@@ -170,40 +154,12 @@ fn prepare_compound_select<'a>(
             .as_ref()
             .map(|offset_expr| {
                 let reg = program.alloc_register();
-                match offset_expr.as_ref() {
-                    Expr::Literal(Literal::Numeric(n)) => {
-                        // Compile-time constant offset
-                        if let Ok(value) = n.parse::<i64>() {
-                            program.emit_insn(Insn::Integer { value, dest: reg });
-                        } else {
-                            let value = n.parse::<f64>().map_err(|_| {
-                                LimboError::ParseError("invalid offset".to_string())
-                            })?;
-                            program.emit_insn(Insn::Real { value, dest: reg });
-                        }
-                    }
-                    _ => {
-                        _ = translate_expr(
-                            program,
-                            None,
-                            offset_expr,
-                            reg,
-                            &right_most_ctx.resolver,
-                        )?;
-                    }
-                }
-                program.add_comment(program.offset(), "OFFSET counter");
-                program.emit_insn(Insn::MustBeInt {
-                    reg,
-                    target_pc: None,
-                });
-                let combined_reg = program.alloc_register();
-                program.add_comment(program.offset(), "OFFSET + LIMIT");
-                program.emit_insn(Insn::OffsetLimit {
-                    offset_reg: reg,
-                    combined_reg,
-                    limit_reg: limit_ctx.as_ref().unwrap().reg_limit,
-                });
+                Scope::new(program).run(InitOffset {
+                    counter: Counter::seam_from_register(reg),
+                    expr: offset_expr,
+                    resolver: &right_most_ctx.resolver,
+                    limit: LimitOfOffset::Required(limit_counter(limit_ctx)),
+                })?;
 
                 Ok::<_, LimboError>(reg)
             })
@@ -216,17 +172,12 @@ fn prepare_compound_select<'a>(
 
     // When ORDER BY is present, redirect compound output to a collection index,
     // then sort and emit to the real destination afterwards.
-    let (query_destination, collection_cursor, collection_index) = if has_order_by {
-        let (cursor_id, index) = create_collection_index(program, right_most, &collations)?;
-        let dest = QueryDestination::EphemeralIndex {
-            cursor_id,
-            index: index.clone(),
-            affinity_str: None,
-            is_delete: false,
-        };
-        (dest, Some(cursor_id), Some(index))
+    let (query_destination, collection) = if has_order_by {
+        let collection = create_collection_index(program, right_most, &collations)?;
+        let dest = collection.destination(None, Rows::Inserted);
+        (dest, Some(collection))
     } else {
-        (real_query_destination.clone(), None, None)
+        (real_query_destination.clone(), None)
     };
 
     // Allocate registers for result columns when we need to hold values before emitting.
@@ -281,8 +232,7 @@ fn prepare_compound_select<'a>(
         real_query_destination,
         num_result_cols,
         collations,
-        collection_cursor,
-        collection_index,
+        collection,
         reg_result_cols_start,
         leftmost_result_columns,
     }))
@@ -303,8 +253,7 @@ fn finish_compound_select(
         right_most_ctx,
         real_query_destination,
         num_result_cols,
-        collection_cursor,
-        collection_index,
+        collection,
         reg_result_cols_start,
         leftmost_result_columns,
         ..
@@ -319,14 +268,11 @@ fn finish_compound_select(
     program.result_columns = leftmost_result_columns;
 
     // When ORDER BY is present, sort the collected results and emit to the real destination.
-    if let (Some(order_by), Some(collection_cursor_id), Some(collection_idx)) =
-        (order_by_owned, collection_cursor, collection_index)
-    {
+    if let (Some(order_by), Some(collection)) = (order_by_owned, collection) {
         let result_reg = emit_compound_order_by(
             program,
             &order_by,
-            collection_cursor_id,
-            &collection_idx,
+            &collection,
             num_result_cols,
             limit_owned.as_deref(),
             offset_owned.as_deref(),
@@ -354,20 +300,18 @@ fn finish_compound_select(
 enum CompoundArmRows {
     /// UNION ALL: the right term writes its rows to the destination of the operator.
     UnionAll,
-    /// UNION or EXCEPT: both terms write to the index of `cursor_id`. `destination` is
+    /// UNION or EXCEPT: both terms write to `index`. `destination` is
     /// where the rows of the index go afterwards, or None when the index is the
     /// destination of the operator itself.
     Dedupe {
-        cursor_id: usize,
-        index: Arc<Index>,
+        index: TempIndex,
         destination: Option<QueryDestination>,
     },
-    /// INTERSECT: the left terms write to the index of `left_cursor_id`, the right term
-    /// to the index of `right_cursor_id`, and the rows found in both go to `destination`.
+    /// INTERSECT: the left terms write to the index `left`, the right term
+    /// to the index `right`, and the rows found in both go to `destination`.
     Intersect {
-        left_cursor_id: usize,
-        left_index: Arc<Index>,
-        right_cursor_id: usize,
+        left: TempIndex,
+        right: TempIndex,
         destination: QueryDestination,
     },
 }
@@ -375,8 +319,8 @@ enum CompoundArmRows {
 /// A compound operator whose right term is emitted after all the terms on its left.
 struct CompoundArm {
     op: EqpCompoundOp,
-    /// The label after the bytecode of the operator.
-    end_label: BranchOffset,
+    /// The bytecode of the operator, which does not run when the LIMIT is 0.
+    end: Skip,
     /// The LIMIT and OFFSET that apply to the rows of the operator.
     limit_ctx: Option<LimitCtx>,
     offset_reg: Option<usize>,
@@ -411,30 +355,27 @@ fn emit_compound_select(
         &mut offset_reg,
     )?;
 
-    let first_term_end = program.allocate_label();
-    if let Some(limit_ctx) = &limit_ctx {
-        program.emit_insn(Insn::IfNot {
-            reg: limit_ctx.reg_limit,
-            target_pc: first_term_end,
-            jump_if_null: false,
-        });
-    }
     let first_term = match left.first_mut() {
         Some((first_term, _)) => first_term,
         None => &mut *right_most,
     };
-    emit_compound_term(
-        program,
-        first_term,
-        EqpCompoundOp::LeftMost,
-        limit,
-        offset,
-        resolver,
-        limit_ctx,
-        offset_reg,
-        reg_result_cols_start,
-    )?;
-    program.preassign_label_to_next_insn(first_term_end);
+    let first_term_end = SkipWhenLimitIsZero {
+        limit: limit_counter(limit_ctx),
+        null: NullLimit::Runs,
+    };
+    Scope::new(program).run(first_term_end.over(|cx| {
+        emit_compound_term(
+            cx.seam_program(),
+            first_term,
+            EqpCompoundOp::LeftMost,
+            limit,
+            offset,
+            resolver,
+            limit_ctx,
+            offset_reg,
+            reg_result_cols_start,
+        )
+    }))?;
 
     emit_compound_right_terms(
         program,
@@ -467,14 +408,10 @@ fn prepare_compound_arms(
 ) -> crate::Result<crate::alloc::Vec<CompoundArm>> {
     let mut arms = crate::alloc::Vec::try_with_capacity_ext(left.len())?;
     for term_idx in (1..=left.len()).rev() {
-        let end_label = program.allocate_label();
-        if let Some(limit) = limit_ctx {
-            program.emit_insn(Insn::IfNot {
-                reg: limit.reg_limit,
-                target_pc: end_label,
-                jump_if_null: false,
-            });
-        }
+        let end = Scope::new(program).run(SkipWhenLimitIsZero {
+            limit: limit_counter(*limit_ctx),
+            null: NullLimit::Runs,
+        });
         let (terms_before, terms_after) = left.split_at_mut(term_idx);
         let (plan, operator) = &mut terms_before[term_idx - 1];
         let right = match terms_after.first_mut() {
@@ -506,20 +443,15 @@ fn prepare_compound_arms(
                     limit_ctx.is_some() || offset_reg.is_some(),
                 );
                 let new_dedupe_index = reused_index.is_none();
-                let (cursor_id, index) = match reused_index {
+                let index = match reused_index {
                     Some(index) => index,
                     None => create_dedupe_index(program, right, collations)?,
                 };
                 for term in [&mut *plan, &mut *right] {
-                    term.query_destination = QueryDestination::EphemeralIndex {
-                        cursor_id,
-                        index: index.clone(),
-                        affinity_str: affinity_str.clone(),
-                        is_delete: false,
-                    };
+                    term.query_destination =
+                        index.destination(affinity_str.clone(), Rows::Inserted);
                 }
                 let rows = CompoundArmRows::Dedupe {
-                    cursor_id,
                     index,
                     destination: new_dedupe_index.then_some(union_destination),
                 };
@@ -531,26 +463,14 @@ fn prepare_compound_arms(
                 // this BEFORE we overwrite it with our own indexes for the intersection.
                 let intersect_destination = right.query_destination.clone();
 
-                let (left_cursor_id, left_index) = create_dedupe_index(program, right, collations)?;
-                plan.query_destination = QueryDestination::EphemeralIndex {
-                    cursor_id: left_cursor_id,
-                    index: left_index.clone(),
-                    affinity_str: None,
-                    is_delete: false,
-                };
+                let left_index = create_dedupe_index(program, right, collations)?;
+                plan.query_destination = left_index.destination(None, Rows::Inserted);
 
-                let (right_cursor_id, right_index) =
-                    create_dedupe_index(program, right, collations)?;
-                right.query_destination = QueryDestination::EphemeralIndex {
-                    cursor_id: right_cursor_id,
-                    index: right_index,
-                    affinity_str: None,
-                    is_delete: false,
-                };
+                let right_index = create_dedupe_index(program, right, collations)?;
+                right.query_destination = right_index.destination(None, Rows::Inserted);
                 let rows = CompoundArmRows::Intersect {
-                    left_cursor_id,
-                    left_index,
-                    right_cursor_id,
+                    left: left_index,
+                    right: right_index,
                     destination: intersect_destination,
                 };
                 (EqpCompoundOp::Intersect, rows)
@@ -563,24 +483,13 @@ fn prepare_compound_arms(
                     limit_ctx.is_some() || offset_reg.is_some(),
                 );
                 let new_index = reused_index.is_none();
-                let (cursor_id, index) = match reused_index {
+                let index = match reused_index {
                     Some(index) => index,
                     None => create_dedupe_index(program, right, collations)?,
                 };
-                plan.query_destination = QueryDestination::EphemeralIndex {
-                    cursor_id,
-                    index: index.clone(),
-                    affinity_str: None,
-                    is_delete: false,
-                };
-                right.query_destination = QueryDestination::EphemeralIndex {
-                    cursor_id,
-                    index: index.clone(),
-                    affinity_str: None,
-                    is_delete: true,
-                };
+                plan.query_destination = index.destination(None, Rows::Inserted);
+                right.query_destination = index.destination(None, Rows::Deleted);
                 let rows = CompoundArmRows::Dedupe {
-                    cursor_id,
                     index,
                     destination: new_index.then_some(except_destination),
                 };
@@ -589,7 +498,7 @@ fn prepare_compound_arms(
         };
         arms.try_push(CompoundArm {
             op,
-            end_label,
+            end,
             limit_ctx: *limit_ctx,
             offset_reg: *offset_reg,
             rows,
@@ -627,32 +536,25 @@ fn emit_compound_right_terms(
         };
         match arm.rows {
             CompoundArmRows::UnionAll => {
-                let label_next_select = program.allocate_label();
-                if let Some(limit_ctx) = arm.limit_ctx {
-                    program.emit_insn(Insn::IfNot {
-                        reg: limit_ctx.reg_limit,
-                        target_pc: label_next_select,
-                        jump_if_null: true,
-                    });
-                }
-                emit_compound_term(
-                    program,
-                    right,
-                    arm.op,
-                    limit,
-                    offset,
-                    resolver,
-                    arm.limit_ctx,
-                    arm.offset_reg,
-                    reg_result_cols_start,
-                )?;
-                program.preassign_label_to_next_insn(label_next_select);
+                let next_select = SkipWhenLimitIsZero {
+                    limit: limit_counter(arm.limit_ctx),
+                    null: NullLimit::Skips,
+                };
+                Scope::new(program).run(next_select.over(|cx| {
+                    emit_compound_term(
+                        cx.seam_program(),
+                        right,
+                        arm.op,
+                        limit,
+                        offset,
+                        resolver,
+                        arm.limit_ctx,
+                        arm.offset_reg,
+                        reg_result_cols_start,
+                    )
+                }))?;
             }
-            CompoundArmRows::Dedupe {
-                cursor_id,
-                index,
-                destination,
-            } => {
+            CompoundArmRows::Dedupe { index, destination } => {
                 emit_compound_term(
                     program,
                     right,
@@ -665,21 +567,20 @@ fn emit_compound_right_terms(
                     reg_result_cols_start,
                 )?;
                 if let Some(destination) = destination {
-                    read_deduplicated_union_or_except_rows(
-                        program,
-                        cursor_id,
-                        &index,
-                        arm.limit_ctx,
-                        arm.offset_reg,
-                        reg_result_cols_start,
-                        &destination,
-                    )?;
+                    Scope::new(program).run(ForwardRows {
+                        from: &index,
+                        only_in: None,
+                        offset: arm.offset_reg.map(Counter::seam_from_register),
+                        limit: limit_counter(arm.limit_ctx),
+                        row: shared_row(reg_result_cols_start, &index),
+                        to: &destination,
+                        on_empty: OnEmpty::ToAdvance,
+                    })?;
                 }
             }
             CompoundArmRows::Intersect {
-                left_cursor_id,
-                left_index,
-                right_cursor_id,
+                left,
+                right: right_index,
                 destination,
             } => {
                 emit_compound_term(
@@ -693,22 +594,33 @@ fn emit_compound_right_terms(
                     None,
                     reg_result_cols_start,
                 )?;
-                read_intersect_rows(
-                    program,
-                    left_cursor_id,
-                    &left_index,
-                    right_cursor_id,
-                    arm.limit_ctx,
-                    arm.offset_reg,
-                    reg_result_cols_start,
-                    &destination,
-                )?;
+                Scope::new(program).run(ForwardRows {
+                    from: &left,
+                    only_in: Some(&right_index),
+                    offset: arm.offset_reg.map(Counter::seam_from_register),
+                    limit: limit_counter(arm.limit_ctx),
+                    row: shared_row(reg_result_cols_start, &left),
+                    to: &destination,
+                    on_empty: OnEmpty::ToEnd,
+                })?;
             }
         }
-        program.preassign_label_to_next_insn(arm.end_label);
+        Scope::new(program).run(EndSkip(arm.end));
     }
 
     Ok(())
+}
+
+/// The registers that each term of the compound puts its rows in, when a
+/// parent query reads them in place, as the row of a loop over `index`.
+fn shared_row(reg_result_cols_start: Option<usize>, index: &TempIndex) -> Option<Vals> {
+    reg_result_cols_start.map(|start| Vals::seam_from_registers(start, index.index().columns.len()))
+}
+
+/// The LIMIT counter of `limit_ctx`, for the operations. `LimitCtx` holds
+/// the register because the code that emits a term reads it.
+fn limit_counter(limit_ctx: Option<LimitCtx>) -> Option<Counter> {
+    limit_ctx.map(|limit_ctx| Counter::seam_from_register(limit_ctx.reg_limit))
 }
 
 /// Emits the query of one term of a compound SELECT. `limit_ctx` and `offset_reg` are the
@@ -799,24 +711,19 @@ fn destination_index_for_dedupe(
     destination: &QueryDestination,
     collations: &[CollationSeq],
     has_limit_or_offset: bool,
-) -> Option<(usize, Arc<Index>)> {
+) -> Option<TempIndex> {
     if has_limit_or_offset {
         return None;
     }
-    match destination {
-        QueryDestination::EphemeralIndex {
-            cursor_id, index, ..
-        } if !index.has_rowid
+    TempIndex::seam_from_destination(destination).filter(|index| {
+        let index = index.index();
+        !index.has_rowid
             && index
                 .columns
                 .iter()
                 .map(|c| &c.collation)
-                .eq(collations.iter()) =>
-        {
-            Some((*cursor_id, index.clone()))
-        }
-        _ => None,
-    }
+                .eq(collations.iter())
+    })
 }
 
 // Creates an ephemeral index that will be used to deduplicate the results of any sub-selects
@@ -824,7 +731,7 @@ fn create_dedupe_index(
     program: &mut ProgramBuilder,
     right_select: &SelectPlan,
     collations: &[CollationSeq],
-) -> crate::Result<(usize, Arc<Index>)> {
+) -> crate::Result<TempIndex> {
     let mut dedupe_columns =
         crate::alloc::Vec::try_with_capacity_ext(right_select.result_columns.len())?;
     for (i, c) in right_select.result_columns.iter().enumerate() {
@@ -849,157 +756,7 @@ fn create_dedupe_index(
         on_conflict: None,
         constraint_name: None,
     });
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(dedupe_index.clone()));
-    program.emit_insn(Insn::OpenEphemeral {
-        cursor_id,
-        is_table: false,
-    });
-    Ok((cursor_id, dedupe_index))
-}
-
-/// Emits the bytecode for reading deduplicated rows from the ephemeral index created for
-/// UNION or EXCEPT operators.
-#[allow(clippy::too_many_arguments)]
-fn read_deduplicated_union_or_except_rows(
-    program: &mut ProgramBuilder,
-    dedupe_cursor_id: usize,
-    dedupe_index: &Index,
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
-    reg_result_cols_start: Option<usize>,
-    query_destination: &QueryDestination,
-) -> crate::Result<()> {
-    let label_close = program.allocate_label();
-    let label_dedupe_next = program.allocate_label();
-    let label_dedupe_loop_start = program.allocate_label();
-    // When in coroutine mode or emitting to index/table, use the pre-allocated result column registers.
-    // Otherwise, allocate new registers for reading from the dedupe index.
-    let dedupe_cols_start_reg = reg_result_cols_start
-        .unwrap_or_else(|| program.alloc_registers(dedupe_index.columns.len()));
-    program.emit_insn(Insn::Rewind {
-        cursor_id: dedupe_cursor_id,
-        pc_if_empty: label_dedupe_next,
-    });
-    program.preassign_label_to_next_insn(label_dedupe_loop_start);
-    if let Some(reg) = offset_reg {
-        program.emit_insn(Insn::IfPos {
-            reg,
-            target_pc: label_dedupe_next,
-            decrement_by: 1,
-        });
-    }
-    for col_idx in 0..dedupe_index.columns.len() {
-        program.emit_insn(Insn::Column {
-            cursor_id: dedupe_cursor_id,
-            column: col_idx,
-            dest: dedupe_cols_start_reg + col_idx,
-            default: None,
-        });
-    }
-    emit_columns_to_destination(
-        program,
-        query_destination,
-        dedupe_cols_start_reg,
-        dedupe_index.columns.len(),
-    )?;
-
-    if let Some(limit_ctx) = limit_ctx {
-        program.emit_insn(Insn::DecrJumpZero {
-            reg: limit_ctx.reg_limit,
-            target_pc: label_close,
-        })
-    }
-    program.preassign_label_to_next_insn(label_dedupe_next);
-    program.emit_insn(Insn::Next {
-        cursor_id: dedupe_cursor_id,
-        pc_if_next: label_dedupe_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(label_close);
-    program.emit_insn(Insn::Close {
-        cursor_id: dedupe_cursor_id,
-    });
-    Ok(())
-}
-
-/// Emits the bytecode for reading rows from the intersection of two cursors.
-#[allow(clippy::too_many_arguments)]
-fn read_intersect_rows(
-    program: &mut ProgramBuilder,
-    left_cursor_id: usize,
-    index: &Index,
-    right_cursor_id: usize,
-    limit_ctx: Option<LimitCtx>,
-    offset_reg: Option<usize>,
-    reg_result_cols_start: Option<usize>,
-    query_destination: &QueryDestination,
-) -> crate::Result<()> {
-    let label_close = program.allocate_label();
-    let label_loop_start = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id: left_cursor_id,
-        pc_if_empty: label_close,
-    });
-
-    program.preassign_label_to_next_insn(label_loop_start);
-    let row_content_reg = program.alloc_register();
-    program.emit_insn(Insn::RowData {
-        cursor_id: left_cursor_id,
-        dest: row_content_reg,
-    });
-    let label_next = program.allocate_label();
-    program.emit_insn(Insn::NotFound {
-        cursor_id: right_cursor_id,
-        target_pc: label_next,
-        record_reg: row_content_reg,
-        num_regs: 0,
-    });
-    if let Some(reg) = offset_reg {
-        program.emit_insn(Insn::IfPos {
-            reg,
-            target_pc: label_next,
-            decrement_by: 1,
-        });
-    }
-    let column_count = index.columns.len();
-    // When in coroutine mode, use the pre-allocated result column registers.
-    // Otherwise, allocate new registers for reading from the index.
-    let cols_start_reg =
-        reg_result_cols_start.unwrap_or_else(|| program.alloc_registers(column_count));
-    for i in 0..column_count {
-        program.emit_insn(Insn::Column {
-            cursor_id: left_cursor_id,
-            column: i,
-            dest: cols_start_reg + i,
-            default: None,
-        });
-    }
-
-    emit_columns_to_destination(program, query_destination, cols_start_reg, column_count)?;
-
-    if let Some(limit_ctx) = limit_ctx {
-        program.emit_insn(Insn::DecrJumpZero {
-            reg: limit_ctx.reg_limit,
-            target_pc: label_close,
-        });
-    }
-    program.preassign_label_to_next_insn(label_next);
-    program.emit_insn(Insn::Next {
-        cursor_id: left_cursor_id,
-        pc_if_next: label_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
-
-    program.preassign_label_to_next_insn(label_close);
-    program.emit_insn(Insn::Close {
-        cursor_id: right_cursor_id,
-    });
-    program.emit_insn(Insn::Close {
-        cursor_id: left_cursor_id,
-    });
-    Ok(())
+    Ok(Scope::new(program).run(OpenTempIndex(dedupe_index)))
 }
 
 /// Sets where a SELECT plan writes its rows, including each query in a compound SELECT.
@@ -1029,7 +786,7 @@ fn create_collection_index(
     program: &mut ProgramBuilder,
     right_select: &SelectPlan,
     collations: &[CollationSeq],
-) -> crate::Result<(usize, Arc<Index>)> {
+) -> crate::Result<TempIndex> {
     let mut columns = crate::alloc::Vec::try_with_capacity_ext(right_select.result_columns.len())?;
     for (i, c) in right_select.result_columns.iter().enumerate() {
         let name = c
@@ -1053,12 +810,7 @@ fn create_collection_index(
         on_conflict: None,
         constraint_name: None,
     });
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
-    program.emit_insn(Insn::OpenEphemeral {
-        cursor_id,
-        is_table: false,
-    });
-    Ok((cursor_id, index))
+    Ok(Scope::new(program).run(OpenTempIndex(index)))
 }
 
 /// The collation of each compound result column. Every ephemeral index of the
@@ -1086,303 +838,54 @@ fn compound_collations(
 fn emit_compound_order_by(
     program: &mut ProgramBuilder,
     order_by: &[CompoundOrderByKey],
-    collection_cursor_id: usize,
-    collection_index: &Index,
+    collection: &TempIndex,
     num_result_cols: usize,
     limit: Option<&Expr>,
     offset: Option<&Expr>,
     real_destination: &QueryDestination,
     right_most_ctx: &TranslateCtx,
 ) -> crate::Result<Option<usize>> {
-    // Open a Sorter with ORDER BY specifications.
-    // Sorter layout: [sort_key_0, sort_key_1, ..., result_col_0, result_col_1, ...]
-    // Sort keys that match result columns are deduplicated.
+    let mut cx = Scope::new(program);
+    let sorted_rows = cx.run(SortRows {
+        from: collection,
+        order_by,
+        result_columns: num_result_cols,
+    })?;
 
-    // Build sort key collations and orders.
-    // We append a sequence number as an extra sort key after the ORDER BY columns
-    // to break ties by insertion order, matching SQLite's merge-based compound SELECT
-    // which naturally outputs left-arm rows before right-arm rows for equal keys.
-    let order_collations_nulls: crate::alloc::Vec<(
-        SortOrder,
-        CollationSeq,
-        Option<crate::ast::NullsOrder>,
-    )> = order_by
-        .iter()
-        .map(|(col_idx, order, nulls, explicit_collation)| {
-            let collation = explicit_collation
-                .clone()
-                .unwrap_or_else(|| collection_index.columns[*col_idx].collation.clone());
-            (*order, collation, *nulls)
-        })
-        // Sequence tie-breaker: preserves insertion order for rows with equal ORDER BY keys
-        .chain(std::iter::once((
-            SortOrder::Asc,
-            CollationSeq::BINARY,
-            None,
-        )))
-        .try_collect()?;
-
-    // Compute deduplication remappings: which result columns share a sort key slot.
-    // The sorter layout is: [order_by_keys..., sequence, non-dedup data cols...]
-    let seq_slot = order_by.len();
-    let data_start = order_by.len() + 1; // data columns start after ORDER BY keys + sequence
-    let mut non_dedup_count = 0;
-    let remappings: crate::alloc::Vec<(usize, bool)> = (0..num_result_cols)
-        .map(|col_idx| {
-            if let Some((sort_key_idx, _)) = order_by
-                .iter()
-                .enumerate()
-                .find(|(_, (ob_col, _, _, _))| *ob_col == col_idx)
-            {
-                // This result column is also a sort key - deduplicate.
-                (sort_key_idx, true)
-            } else {
-                let mapping = (data_start + non_dedup_count, false);
-                non_dedup_count += 1;
-                mapping
-            }
-        })
-        .try_collect()?;
-    let sorter_column_count = order_by.len() + 1 + non_dedup_count;
-
-    let sort_cursor = program.alloc_cursor_id(CursorType::Sorter);
-    program.emit_insn(Insn::SorterOpen {
-        data: Box::new(SorterOpenData {
-            cursor_id: sort_cursor,
-            columns: order_collations_nulls.len(),
-            order_collations_nulls,
-        }),
-    });
-
-    // Read from collection index and insert into Sorter
-    let label_sorter_done = program.allocate_label();
-    let label_sorter_loop = program.allocate_label();
-    // Allocate registers for result columns + the sequence column from the collection
-    let read_regs = program.alloc_registers(num_result_cols + 1);
-    let seq_reg = read_regs + num_result_cols;
-
-    program.emit_insn(Insn::Rewind {
-        cursor_id: collection_cursor_id,
-        pc_if_empty: label_sorter_done,
-    });
-    program.preassign_label_to_next_insn(label_sorter_loop);
-
-    // Read all result columns from collection index
-    for col_idx in 0..num_result_cols {
-        program.emit_insn(Insn::Column {
-            cursor_id: collection_cursor_id,
-            column: col_idx,
-            dest: read_regs + col_idx,
-            default: None,
-        });
-    }
-    // Read the sequence column (appended after result columns in the collection index)
-    program.emit_insn(Insn::Column {
-        cursor_id: collection_cursor_id,
-        column: num_result_cols,
-        dest: seq_reg,
-        default: None,
-    });
-
-    // Build sorter record: [sort_keys..., sequence, non-dedup result cols...]
-    let sorter_regs = program.alloc_registers(sorter_column_count);
-    // First emit sort keys
-    for (sort_key_idx, (col_idx, _, _, _)) in order_by.iter().enumerate() {
-        program.emit_insn(Insn::Copy {
-            src_reg: read_regs + col_idx,
-            dst_reg: sorter_regs + sort_key_idx,
-            extra_amount: 0,
-        });
-    }
-    // Then emit sequence number for tie-breaking
-    program.emit_insn(Insn::Copy {
-        src_reg: seq_reg,
-        dst_reg: sorter_regs + seq_slot,
-        extra_amount: 0,
-    });
-    // Then emit non-deduplicated result columns
-    let mut sorter_data_idx = data_start;
-    for (col_idx, &(_sorter_idx, deduplicated)) in
-        remappings.iter().enumerate().take(num_result_cols)
-    {
-        if !deduplicated {
-            program.emit_insn(Insn::Copy {
-                src_reg: read_regs + col_idx,
-                dst_reg: sorter_regs + sorter_data_idx,
-                extra_amount: 0,
-            });
-            sorter_data_idx += 1;
-        }
-    }
-
-    let reg_sorter_data = program.alloc_register();
-    sorter_insert(
-        program,
-        sorter_regs,
-        sorter_column_count,
-        sort_cursor,
-        reg_sorter_data,
-    );
-
-    program.emit_insn(Insn::Next {
-        cursor_id: collection_cursor_id,
-        pc_if_next: label_sorter_loop,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(label_sorter_done);
-    program.emit_insn(Insn::Close {
-        cursor_id: collection_cursor_id,
-    });
-
-    // Now emit LIMIT/OFFSET for the sorted output
-    let limit_ctx = limit
+    // The LIMIT and OFFSET count the sorted rows.
+    let limit = limit
         .map(|limit_expr| {
-            let reg = program.alloc_register();
-            match limit_expr {
-                Expr::Literal(Literal::Numeric(n)) => {
-                    if let Ok(value) = n.parse::<i64>() {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer { value, dest: reg });
-                    } else {
-                        let value = n
-                            .parse::<f64>()
-                            .map_err(|_| LimboError::ParseError("invalid limit".to_string()))?;
-                        program.emit_insn(Insn::Real { value, dest: reg });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg,
-                            target_pc: None,
-                        });
-                    }
-                }
-                _ => {
-                    _ = translate_expr(program, None, limit_expr, reg, &right_most_ctx.resolver)?;
-                    program.add_comment(program.offset(), "LIMIT counter");
-                    program.emit_insn(Insn::MustBeInt {
-                        reg,
-                        target_pc: None,
-                    });
-                }
-            }
-            Ok::<_, LimboError>(reg)
+            let counter = cx.run(DeclareCounter);
+            cx.run(InitLimit {
+                counter,
+                expr: limit_expr,
+                resolver: &right_most_ctx.resolver,
+            })?;
+            Ok::<_, LimboError>(counter)
         })
         .transpose()?;
-
-    let offset_reg = offset
+    let offset = offset
         .map(|offset_expr| {
-            let reg = program.alloc_register();
-            match offset_expr {
-                Expr::Literal(Literal::Numeric(n)) => {
-                    if let Ok(value) = n.parse::<i64>() {
-                        program.emit_insn(Insn::Integer { value, dest: reg });
-                    } else {
-                        let value = n
-                            .parse::<f64>()
-                            .map_err(|_| LimboError::ParseError("invalid offset".to_string()))?;
-                        program.emit_insn(Insn::Real { value, dest: reg });
-                    }
-                }
-                _ => {
-                    _ = translate_expr(program, None, offset_expr, reg, &right_most_ctx.resolver)?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg,
-                target_pc: None,
-            });
-            if let Some(limit_reg) = limit_ctx {
-                let combined_reg = program.alloc_register();
-                program.add_comment(program.offset(), "OFFSET + LIMIT");
-                program.emit_insn(Insn::OffsetLimit {
-                    offset_reg: reg,
-                    combined_reg,
-                    limit_reg,
-                });
-            }
-            Ok::<_, LimboError>(reg)
+            let counter = cx.run(DeclareCounter);
+            cx.run(InitOffset {
+                counter,
+                expr: offset_expr,
+                resolver: &right_most_ctx.resolver,
+                limit: LimitOfOffset::IfAny(limit),
+            })?;
+            Ok::<_, LimboError>(counter)
         })
         .transpose()?;
 
-    // Sort and emit results
-    emit_explain!(
-        program,
-        false,
-        EqpDetail::OrderBy {
-            method: EqpSortMethod::Sorter,
-        }
-    );
-
-    let pseudo_cursor = program.alloc_cursor_id(CursorType::Pseudo(PseudoCursorType {
-        column_count: sorter_column_count,
-    }));
-    program.emit_insn(Insn::OpenPseudo {
-        cursor_id: pseudo_cursor,
-        content_reg: reg_sorter_data,
-        num_fields: sorter_column_count,
-    });
-
-    let sort_loop_start = program.allocate_label();
-    let sort_loop_next = program.allocate_label();
-    let sort_loop_end = program.allocate_label();
-
-    // Skip output entirely if LIMIT is 0
-    if let Some(limit_reg) = limit_ctx {
-        program.emit_insn(Insn::IfNot {
-            reg: limit_reg,
-            target_pc: sort_loop_end,
-            jump_if_null: false,
-        });
-    }
-
-    program.emit_insn(Insn::SorterSort {
-        cursor_id: sort_cursor,
-        pc_if_empty: sort_loop_end,
-    });
-
-    program.preassign_label_to_next_insn(sort_loop_start);
-
-    // Apply OFFSET
-    if let Some(offset_r) = offset_reg {
-        program.emit_insn(Insn::IfPos {
-            reg: offset_r,
-            target_pc: sort_loop_next,
-            decrement_by: 1,
-        });
-    }
-
-    program.emit_insn(Insn::SorterData {
-        cursor_id: sort_cursor,
-        dest_reg: reg_sorter_data,
-        pseudo_cursor,
-    });
-
-    // Read result columns from the pseudo cursor, remapping from sorter order to SELECT order
+    // The caller reads the result of the compound query in these registers.
     let result_start_reg = program.alloc_registers(num_result_cols);
-    for (col_idx, &(sorter_idx, _deduplicated)) in
-        remappings.iter().enumerate().take(num_result_cols)
-    {
-        program.emit_column_or_rowid(pseudo_cursor, sorter_idx, result_start_reg + col_idx);
-    }
-
-    // Emit to real destination
-    emit_columns_to_destination(program, real_destination, result_start_reg, num_result_cols)?;
-
-    // Apply LIMIT
-    if let Some(limit_reg) = limit_ctx {
-        program.emit_insn(Insn::DecrJumpZero {
-            reg: limit_reg,
-            target_pc: sort_loop_end,
-        });
-    }
-
-    program.preassign_label_to_next_insn(sort_loop_next);
-    program.emit_insn(Insn::SorterNext {
-        cursor_id: sort_cursor,
-        pc_if_next: sort_loop_start,
-    });
-    program.preassign_label_to_next_insn(sort_loop_end);
+    Scope::new(program).run(ForwardSortedRows {
+        rows: sorted_rows,
+        offset,
+        limit,
+        row: Vals::seam_from_registers(result_start_reg, num_result_cols),
+        to: real_destination,
+    })?;
 
     Ok(Some(result_start_reg))
 }

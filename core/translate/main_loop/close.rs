@@ -30,10 +30,10 @@ impl CloseLoop {
         for join in join_order.iter().rev() {
             let table_index = join.original_idx;
             let table = &tables.joined_tables()[table_index];
-            let loop_labels = *t_ctx
-                .labels_main_loop
+            let row_loop = *t_ctx
+                .main_loops
                 .get(table_index)
-                .expect("source has no loop labels");
+                .expect("source has no loop");
 
             // SEMI/ANTI-JOIN: emit Goto -> outer_next right after the body.
             // For semi-join: after body runs (one match found), skip inner's Next.
@@ -55,32 +55,23 @@ impl CloseLoop {
                     "anti-join: exit body, next outer row"
                 };
                 program.add_comment(program.offset(), comment);
-                program.emit_insn(Insn::Goto {
-                    target_pc: sa_meta.label_next_outer,
-                });
+                Scope::new(program).run(Jump(sa_meta.label_next_outer));
             }
 
             if let Some(right_join) = t_ctx.meta_right_joins[table_index].as_ref() {
                 // The unmatched-row scan enters the normal body with Gosub.
                 // Return sends that path back, but normal loop execution falls through.
-                program.preassign_label_to_next_insn(right_join.return_label);
-                program.emit_insn(Insn::Return {
-                    return_reg: right_join.return_reg,
-                    can_fallthrough: true,
-                });
+                Scope::new(program).run(PlaceTarget(right_join.row_done));
+                Scope::new(program).run(ReturnOrContinue(right_join.body));
             }
 
             let (table_cursor_id, index_cursor_id) =
                 table.resolve_cursors(program, mode.clone())?;
-            // Track the "next iteration" anchor label for semi/anti-join label resolution.
-            // For most operations this is loop_labels.next itself;
-            // HashJoin overrides it to anchor at the Gosub Return or HashNext instead.
-            let mut semi_anti_next_anchor: Option<BranchOffset> = None;
-            // Helper: preassign loop_labels.next and record it as the semi/anti anchor.
-            let mut resolve_next = |program: &mut ProgramBuilder| {
-                program.preassign_label_to_next_insn(loop_labels.next);
-                semi_anti_next_anchor = Some(loop_labels.next);
-            };
+            // The place of the "next iteration" of this loop, which the exit
+            // "next row of the outer loop" of a semi-join or an anti-join is
+            // placed with. For most operations this is the `next` of the loop
+            // itself; HashJoin overrides it with the Gosub Return or HashNext.
+            let mut semi_anti_next_anchor: Option<Target> = None;
             match &table.op {
                 Operation::HashJoin(ref hash_join_op) => {
                     if let Some(hash_ctx) = t_ctx
@@ -102,15 +93,8 @@ impl CloseLoop {
                     }
 
                     // Advance probe cursor.
-                    program.preassign_label_to_next_insn(loop_labels.next);
+                    Scope::new(program).run(EndLoop(row_loop));
                     let probe_cursor_id = table_cursor_id.expect("Probe table must have a cursor");
-                    program.emit_insn(Insn::Next {
-                        cursor_id: probe_cursor_id,
-                        pc_if_next: loop_labels.loop_start,
-                        fullscan: false,
-                        is_index: false,
-                    });
-                    program.preassign_label_to_next_insn(loop_labels.loop_end);
 
                     // Scan in-memory unmatched rows before grace processing starts.
                     if hash_join_op.join_type.keeps_unmatched_build_rows() {
@@ -150,45 +134,32 @@ impl CloseLoop {
                     }
                 }
                 operation => {
-                    resolve_next(program);
-                    let temp_cursor_id = match &mode {
-                        OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {
-                            ephemeral_table_cursor_id,
-                            ..
-                        }) => Some(*ephemeral_table_cursor_id),
-                        _ => None,
-                    };
+                    semi_anti_next_anchor = Some(row_loop.next());
                     emit_table_read_advance(
                         program,
                         t_ctx,
                         table,
                         operation,
                         table_index,
-                        TableReadCursors {
-                            table_cursor_id,
-                            index_cursor_id,
-                            temp_cursor_id,
-                        },
-                        loop_labels.loop_start,
+                        row_loop,
                     );
-                    program.preassign_label_to_next_insn(loop_labels.loop_end);
                 }
             }
 
             if let Some(right_join) = t_ctx.meta_right_joins[table_index].as_ref() {
                 // Join-condition failure can reach the loop end from the same subroutine.
                 // Keep a Return on that path before outer-loop cleanup starts.
-                program.emit_insn(Insn::Return {
-                    return_reg: right_join.return_reg,
-                    can_fallthrough: true,
-                });
+                Scope::new(program).run(ReturnOrContinue(right_join.body));
             }
 
             // Resolve any semi/anti-join "outer next" labels targeting this table.
             if let Some(anchor) = semi_anti_next_anchor {
                 for meta in t_ctx.meta_semi_anti_joins.iter().flatten() {
                     if meta.outer_table_idx == table_index {
-                        program.link_label_to_other_label(meta.label_next_outer, anchor);
+                        Scope::new(program).run(PlaceWith {
+                            target: meta.label_next_outer,
+                            placed: anchor,
+                        });
                     }
                 }
             }
@@ -203,15 +174,11 @@ impl CloseLoop {
                 let join_info = table.join_info.as_ref().unwrap();
                 if join_info.is_semi() {
                     program.add_comment(program.offset(), "semi-join: no match, skip outer row");
-                    program.emit_insn(Insn::Goto {
-                        target_pc: sa_meta.label_next_outer,
-                    });
+                    Scope::new(program).run(Jump(sa_meta.label_next_outer));
                 } else {
                     // Anti-join: inner exhausted without match -> run body
                     program.add_comment(program.offset(), "anti-join: no match, emit outer row");
-                    program.emit_insn(Insn::Goto {
-                        target_pc: sa_meta.label_body,
-                    });
+                    Scope::new(program).run(Jump(sa_meta.label_body));
                 }
             }
 
@@ -226,21 +193,18 @@ impl CloseLoop {
                     // (e.g. SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a).
                     // If the left join match flag has been set to 1, we jump to the next row on the outer table,
                     // i.e. continue to the next row of t1 in our example.
-                    program.preassign_label_to_next_insn(lj_meta.label_match_flag_check_value);
-                    let label_when_right_table_notnull = program.allocate_label();
-                    program.emit_insn(Insn::IfPos {
-                        reg: lj_meta.reg_match_flag,
-                        target_pc: label_when_right_table_notnull,
-                        decrement_by: 0,
-                    });
-                    // The normal body must see a NULL right source for this unmatched left row.
-                    emit_null_row_for_source(program, table, table_cursor_id, index_cursor_id);
-                    // Re-enter the loop body at match-flag set so
-                    // post-join predicates are re-evaluated with right-table NULLs.
-                    program.emit_insn(Insn::Goto {
-                        target_pc: lj_meta.label_match_flag_set_true,
-                    });
-                    program.preassign_label_to_next_insn(label_when_right_table_notnull);
+                    Scope::new(program).run(SkipWhenSet(lj_meta.matched).over(|cx| {
+                        // The normal body must see a NULL right source for this unmatched left row.
+                        emit_null_row_for_source(
+                            cx.seam_program(),
+                            table,
+                            table_cursor_id,
+                            index_cursor_id,
+                        );
+                        // Re-enter the loop body at match-flag set so
+                        // post-join predicates are re-evaluated with right-table NULLs.
+                        cx.run(Jump(lj_meta.row_matched));
+                    }));
                 }
             }
         }
@@ -303,21 +267,18 @@ fn emit_unmatched_right_rows(
         table_cursor_id.expect("a RIGHT or FULL JOIN must keep its right table cursor open");
 
     if matches!(main_table.table, Table::RecursiveCteInput(_)) {
-        let scan_end = program.allocate_label();
+        let scan_end = Scope::new(program).run(NewTarget);
         emit_right_join_key(program, right_join, table_cursor_id, None);
         // A pseudo-row has a NULL rowid. Turso's bloom filter rejects NULL keys,
         // but the exact ephemeral-index lookup supports them and decides the result.
         program.emit_insn(Insn::Found {
             cursor_id: right_join.matched_rows_cursor_id,
-            target_pc: scan_end,
+            target_pc: scan_end.seam_to_label(),
             record_reg: right_join.key_start_reg,
             num_regs: right_join.key_len(),
         });
-        program.emit_insn(Insn::Gosub {
-            target_pc: right_join.body_label,
-            return_reg: right_join.return_reg,
-        });
-        program.preassign_label_to_next_insn(scan_end);
+        Scope::new(program).run(Call(right_join.body));
+        Scope::new(program).run(PlaceTarget(scan_end));
         return Ok(());
     }
 
@@ -427,10 +388,9 @@ fn emit_unmatched_right_rows(
             ));
         }
     }
-    let scan_start = program.allocate_label();
-    let scan_end = program.allocate_label();
-    let next_row = program.allocate_label();
-    let emit_row = program.allocate_label();
+    let scan = Scope::new(program).run(DeclareLoop);
+    let next_row = scan.next();
+    let emit_row = Scope::new(program).run(NewTarget);
 
     let mut copied_subqueries = Vec::with_capacity(unmatched_rows_subqueries.len());
     for mut subquery in unmatched_rows_subqueries {
@@ -465,7 +425,7 @@ fn emit_unmatched_right_rows(
         index_cursor_id,
         temp_cursor_id: None,
     };
-    program.with_cursor_overrides(&cursor_overrides, |program| {
+    let scan = program.with_cursor_overrides(&cursor_overrides, |program| {
         emit_table_read_start(
             program,
             t_ctx,
@@ -474,11 +434,7 @@ fn emit_unmatched_right_rows(
             &unmatched_rows_operation,
             table_index,
             cursors,
-            LoopLabels {
-                loop_start: scan_start,
-                loop_end: scan_end,
-                next: next_row,
-            },
+            scan,
         )
     })?;
 
@@ -508,20 +464,12 @@ fn emit_unmatched_right_rows(
     // matched-row set. The shared body checks these conditions again.
     program.with_cursor_overrides(&cursor_overrides, |program| {
         for condition in &unmatched_rows_conditions {
-            let condition_is_true = program.allocate_label();
-            translate_condition_expr(
-                program,
-                tables,
+            Scope::new(program).run(JumpUnless {
                 condition,
-                ConditionMetadata {
-                    jump_if_condition_is_true: false,
-                    jump_target_when_true: condition_is_true,
-                    jump_target_when_false: next_row,
-                    jump_target_when_null: next_row,
-                },
-                &t_ctx.resolver,
-            )?;
-            program.preassign_label_to_next_insn(condition_is_true);
+                tables,
+                resolver: &t_ctx.resolver,
+                to: next_row,
+            })?;
         }
         Ok(())
     })?;
@@ -530,38 +478,32 @@ fn emit_unmatched_right_rows(
     // The bloom filter can skip most exact lookups. It never decides that a row matched.
     program.emit_insn(Insn::Filter {
         cursor_id: right_join.matched_rows_cursor_id,
-        target_pc: emit_row,
+        target_pc: emit_row.seam_to_label(),
         key_reg: right_join.key_start_reg,
         num_keys: right_join.key_len(),
     });
     program.emit_insn(Insn::Found {
         cursor_id: right_join.matched_rows_cursor_id,
-        target_pc: next_row,
+        target_pc: next_row.seam_to_label(),
         record_reg: right_join.key_start_reg,
         num_regs: right_join.key_len(),
     });
-    program.preassign_label_to_next_insn(emit_row);
-    program.emit_insn(Insn::Gosub {
-        target_pc: right_join.body_label,
-        return_reg: right_join.return_reg,
-    });
-    program.preassign_label_to_next_insn(next_row);
+    Scope::new(program).run(PlaceTarget(emit_row));
+    Scope::new(program).run(Call(right_join.body));
     emit_table_read_advance(
         program,
         t_ctx,
         table,
         &unmatched_rows_operation,
         table_index,
-        cursors,
-        scan_start,
+        scan,
     );
-    program.preassign_label_to_next_insn(scan_end);
     Ok(())
 }
 
 /// Advance one table read that [emit_table_read_start] started: move to the
-/// next row and jump back to `loop_start`, or fall through when there are no
-/// more rows.
+/// next row and run the body again, or continue after the loop when there
+/// are no more rows.
 ///
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this. A hash join advances its reads in [HashProbeCloseEmitter] instead.
@@ -571,99 +513,9 @@ pub(super) fn emit_table_read_advance(
     table: &JoinedTable,
     operation: &Operation,
     table_index: usize,
-    cursors: TableReadCursors,
-    loop_start: BranchOffset,
+    row_loop: RowLoop,
 ) {
-    let TableReadCursors {
-        table_cursor_id,
-        index_cursor_id,
-        temp_cursor_id,
-    } = cursors;
     match operation {
-        Operation::Scan(scan) => {
-            match scan {
-                Scan::BTreeTable { iter_dir, .. } => {
-                    let iteration_cursor_id = if let Some(temp_cursor_id) = temp_cursor_id {
-                        temp_cursor_id
-                    } else {
-                        index_cursor_id.unwrap_or_else(|| {
-                            table_cursor_id
-                                .expect("Either ephemeral or index or table cursor must be opened")
-                        })
-                    };
-                    // An unconstrained scan is a full scan no matter
-                    // what it steps: the table, a covering index, or
-                    // the prebuilt ephemeral copy an UPDATE scans.
-                    // SQLite tags any WHERE loop without a constraint;
-                    // constrained loops go through Operation::Search.
-                    let fullscan = true;
-                    if *iter_dir == IterationDirection::Backwards {
-                        program.emit_insn(Insn::Prev {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_prev: loop_start,
-                            fullscan,
-                            is_index: false,
-                        });
-                    } else {
-                        program.emit_insn(Insn::Next {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_next: loop_start,
-                            fullscan,
-                            is_index: false,
-                        });
-                    }
-                }
-                Scan::VirtualTable { .. } => {
-                    program.emit_insn(Insn::VNext {
-                        cursor_id: table_cursor_id
-                            .expect("Virtual tables do not support covering indexes"),
-                        pc_if_next: loop_start,
-                    });
-                }
-                Scan::Subquery { iter_dir } => {
-                    // Check if this is a materialized CTE (EphemeralTable) or coroutine
-                    if let Table::FromClauseSubquery(subquery) = &table.table {
-                        if let Some(QueryDestination::EphemeralTable { cursor_id, .. }) =
-                            subquery.plan.select_query_destination()
-                        {
-                            if *iter_dir == IterationDirection::Backwards {
-                                program.emit_insn(Insn::Prev {
-                                    cursor_id: *cursor_id,
-                                    pc_if_prev: loop_start,
-                                    fullscan: false,
-                                    is_index: false,
-                                });
-                            } else {
-                                program.emit_insn(Insn::Next {
-                                    cursor_id: *cursor_id,
-                                    pc_if_next: loop_start,
-                                    fullscan: false,
-                                    is_index: false,
-                                });
-                            }
-                        } else {
-                            turso_assert_eq!(
-                                *iter_dir,
-                                IterationDirection::Forwards,
-                                "coroutine-backed subqueries cannot scan backwards"
-                            );
-                            // Coroutine-based subquery - use Goto to Yield
-                            program.emit_insn(Insn::Goto {
-                                target_pc: loop_start,
-                            });
-                        }
-                    } else {
-                        // A subquery has no cursor to call Next on, so it just emits a Goto
-                        // to the Yield instruction, which in turn jumps back to the main loop of the subquery,
-                        // so that the next row from the subquery can be read.
-                        program.emit_insn(Insn::Goto {
-                            target_pc: loop_start,
-                        });
-                    }
-                }
-                Scan::RecursiveCteInput => {}
-            }
-        }
         Operation::Search(search) => {
             // Materialized subqueries with ephemeral indexes are allowed
             let is_materialized_subquery = matches!(&table.table, Table::FromClauseSubquery(_))
@@ -675,61 +527,27 @@ pub(super) fn emit_table_read_advance(
                 },
                 "Subqueries do not support index seeks unless materialized"
             );
-            let iteration_cursor_id = if let Some(temp_cursor_id) = temp_cursor_id {
-                temp_cursor_id
-            } else if is_materialized_subquery {
-                // Table-backed materialized subquery seeks iterate the
-                // auxiliary ephemeral index cursor.
-                index_cursor_id.expect("materialized subquery must have index cursor")
-            } else {
-                index_cursor_id.unwrap_or_else(|| {
-                    table_cursor_id
-                        .expect("Either ephemeral or index or table cursor must be opened")
-                })
-            };
-            // Rowid equality point lookups are handled with a SeekRowid instruction which does not loop, so there is no need to emit a Next instruction.
             match search {
-                Search::RowidEq { .. } => {}
-                Search::Seek { seek_def, .. } => {
-                    if seek_def.iter_dir == IterationDirection::Backwards {
-                        program.emit_insn(Insn::Prev {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_prev: loop_start,
-                            fullscan: false,
-                            is_index: false,
-                        });
-                    } else {
-                        program.emit_insn(Insn::Next {
-                            cursor_id: iteration_cursor_id,
-                            pc_if_next: loop_start,
-                            fullscan: false,
-                            is_index: false,
-                        });
-                    }
-                }
-                Search::InSeek { index, .. } => {
+                Search::InSeek { .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
                         .as_ref()
                         .expect("InSeek must have metadata");
-                    let matching_rows_cursor_id = index.as_ref().map(|_| iteration_cursor_id);
-                    emit_in_seek_end(program, matching_rows_cursor_id, loop_start, meta);
+                    emit_in_seek_end(program, row_loop, meta);
+                }
+                Search::RowidEq { .. } | Search::Seek { .. } => {
+                    Scope::new(program).run(EndLoop(row_loop));
                 }
             }
         }
-        Operation::IndexMethodQuery(_) => {
-            program.emit_insn(Insn::Next {
-                cursor_id: index_cursor_id.unwrap(),
-                pc_if_next: loop_start,
-                fullscan: false,
-                is_index: false,
-            });
-        }
         Operation::MultiIndexScan(_) => {
-            // MultiIndexScan uses RowSetRead for iteration - the next is handled
-            // at the end of the RowSet read loop in emit_multi_index_scan_loop
-            program.emit_insn(Insn::Goto {
-                target_pc: loop_start,
-            });
+            // Hand-written code starts this loop. The read of the row set
+            // at the start of the loop gives the next row.
+            Scope::new(program).run(PlaceTarget(row_loop.next()));
+            Scope::new(program).run(Jump(row_loop.start()));
+            Scope::new(program).run(PlaceTarget(row_loop.end()));
+        }
+        Operation::Scan(_) | Operation::IndexMethodQuery(_) => {
+            Scope::new(program).run(EndLoop(row_loop));
         }
         Operation::HashJoin(_) => {
             unreachable!("a hash join advances its reads in HashProbeCloseEmitter")
@@ -1074,120 +892,105 @@ pub(super) fn emit_autoindex(
         resolver,
     } = build;
     turso_assert!(index.ephemeral, "index must be ephemeral", { "index_name": &index.name });
-    let label_ephemeral_build_end = program.allocate_label();
     // Since this typically happens in an inner loop, we only build it once.
-    program.emit_insn(Insn::Once {
-        target_pc_when_reentered: label_ephemeral_build_end,
-    });
-    program.emit_insn(Insn::OpenAutoindex {
-        cursor_id: index_cursor_id,
-    });
-    // Rewind source table
-    let label_ephemeral_build_loop_start = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id: table_cursor_id,
-        pc_if_empty: label_ephemeral_build_end,
-    });
-    program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
-    let label_ephemeral_build_loop_next = program.allocate_label();
-    if let Some(filter) = &index.prefilter {
-        let filter_passed = program.allocate_label();
-        // The table's planned operation reads from the new index. While that
-        // index is being built, expressions must read the source cursor.
-        program.set_table_cursor_override(table_ref_id, table_cursor_id);
-        let result = translate_condition_expr(
-            program,
-            table_references,
-            filter,
-            ConditionMetadata {
-                jump_if_condition_is_true: false,
-                jump_target_when_true: filter_passed,
-                jump_target_when_false: label_ephemeral_build_loop_next,
-                jump_target_when_null: label_ephemeral_build_loop_next,
-            },
-            resolver,
-        );
-        program.clear_table_cursor_override(table_ref_id);
-        result?;
-        program.preassign_label_to_next_insn(filter_passed);
-    }
-    // Emit all columns from source table that are needed in the ephemeral index.
-    // Also reserve a register for the rowid if the source table has rowids.
-    let num_regs_to_reserve = index.columns.len() + table_has_rowid as usize;
-    let ephemeral_cols_start_reg = program.alloc_registers(num_regs_to_reserve);
-    for (i, col) in index.columns.iter().enumerate() {
-        let reg = ephemeral_cols_start_reg + i;
-        if let Some(columns) = table_columns {
-            if let Some(column_def) = columns.get(col.pos_in_table) {
-                if column_def.is_virtual_generated() {
-                    // Override the table cursor to the base table, because generated
-                    // columns may need to read from it to compute their expression.
-                    program.set_table_cursor_override(table_ref_id, table_cursor_id);
-                    let result = crate::translate::expr::emit_table_column(
-                        program,
-                        table_cursor_id,
-                        table_ref_id,
-                        table_references,
-                        column_def,
-                        col.pos_in_table,
-                        reg,
-                        resolver,
-                    );
-                    program.clear_table_cursor_override(table_ref_id);
-                    result?;
-                    continue;
-                }
-            }
-        }
-        emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
-    }
-    if table_has_rowid {
-        program.emit_insn(Insn::RowId {
-            cursor_id: table_cursor_id,
-            dest: ephemeral_cols_start_reg + index.columns.len(),
-        });
-    }
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(ephemeral_cols_start_reg),
-        count: to_u32(num_regs_to_reserve),
-        dest_reg: to_u32(record_reg),
-        index_name: Some(index.name.as_str().to_string()),
-        affinity_str: affinity_str.map(|s| (**s).clone()),
-    });
-    // Skip bloom filter for non-binary collations since it uses binary hashing.
-    // Also skip it when any seek key component comes from a NULL-matching `IS`:
-    // the probe treats a NULL key as "definitely absent", which would skip rows
-    // whose key IS NULL, so such a seek never probes — and then building the
-    // filter would be wasted work on every row.
-    let use_bloom_filter = index
-        .columns
-        .iter()
-        .take(num_seek_keys)
-        .all(|col| col.collation == CollationSeq::BINARY)
-        && seek_def.start.op.eq_only()
-        && (0..num_seek_keys).all(|i| !seek_def.is_null_matching_key_component(i));
-    if use_bloom_filter {
-        program.emit_insn(Insn::FilterAdd {
+    let build = |cx: &mut Scope<'_>| -> Result<bool> {
+        cx.seam_program().emit_insn(Insn::OpenAutoindex {
             cursor_id: index_cursor_id,
-            key_reg: ephemeral_cols_start_reg,
-            num_keys: num_seek_keys,
         });
-    }
-    program.emit_insn(Insn::IdxInsert {
-        cursor_id: index_cursor_id,
-        record_reg,
-        unpacked_start: Some(ephemeral_cols_start_reg),
-        unpacked_count: Some(num_regs_to_reserve as u32),
-        flags: IdxInsertFlags::new().use_seek(false),
-    });
-    program.preassign_label_to_next_insn(label_ephemeral_build_loop_next);
-    program.emit_insn(Insn::Next {
-        cursor_id: table_cursor_id,
-        pc_if_next: label_ephemeral_build_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
-    program.preassign_label_to_next_insn(label_ephemeral_build_end);
+        // Rewind source table
+        let rows = Rows::Scan {
+            cursor: OpenCursor::seam_from_cursor_id(table_cursor_id),
+            direction: IterationDirection::Forwards,
+            counted_as: Steps::Search,
+        };
+        cx.run(Loop::new(rows, |cx, build_loop| -> Result<bool> {
+            let program = cx.seam_program();
+            if let Some(filter) = &index.prefilter {
+                // The table's planned operation reads from the new index. While that
+                // index is being built, expressions must read the source cursor.
+                program.set_table_cursor_override(table_ref_id, table_cursor_id);
+                let result = Scope::new(program).run(JumpUnless {
+                    condition: filter,
+                    tables: table_references,
+                    resolver,
+                    to: build_loop.next(),
+                });
+                program.clear_table_cursor_override(table_ref_id);
+                result?;
+            }
+            // Emit all columns from source table that are needed in the ephemeral index.
+            // Also reserve a register for the rowid if the source table has rowids.
+            let num_regs_to_reserve = index.columns.len() + table_has_rowid as usize;
+            let ephemeral_cols_start_reg = program.alloc_registers(num_regs_to_reserve);
+            for (i, col) in index.columns.iter().enumerate() {
+                let reg = ephemeral_cols_start_reg + i;
+                if let Some(columns) = table_columns {
+                    if let Some(column_def) = columns.get(col.pos_in_table) {
+                        if column_def.is_virtual_generated() {
+                            // Override the table cursor to the base table, because generated
+                            // columns may need to read from it to compute their expression.
+                            program.set_table_cursor_override(table_ref_id, table_cursor_id);
+                            let result = crate::translate::expr::emit_table_column(
+                                program,
+                                table_cursor_id,
+                                table_ref_id,
+                                table_references,
+                                column_def,
+                                col.pos_in_table,
+                                reg,
+                                resolver,
+                            );
+                            program.clear_table_cursor_override(table_ref_id);
+                            result?;
+                            continue;
+                        }
+                    }
+                }
+                emit_stored_column(program, table_cursor_id, col.pos_in_table, reg, resolver)?;
+            }
+            if table_has_rowid {
+                program.emit_insn(Insn::RowId {
+                    cursor_id: table_cursor_id,
+                    dest: ephemeral_cols_start_reg + index.columns.len(),
+                });
+            }
+            let record_reg = program.alloc_register();
+            program.emit_insn(Insn::MakeRecord {
+                start_reg: to_u32(ephemeral_cols_start_reg),
+                count: to_u32(num_regs_to_reserve),
+                dest_reg: to_u32(record_reg),
+                index_name: Some(index.name.as_str().to_string()),
+                affinity_str: affinity_str.map(|s| (**s).clone()),
+            });
+            // Skip bloom filter for non-binary collations since it uses binary hashing.
+            // Also skip it when any seek key component comes from a NULL-matching `IS`:
+            // the probe treats a NULL key as "definitely absent", which would skip rows
+            // whose key IS NULL, so such a seek never probes — and then building the
+            // filter would be wasted work on every row.
+            let use_bloom_filter = index
+                .columns
+                .iter()
+                .take(num_seek_keys)
+                .all(|col| col.collation == CollationSeq::BINARY)
+                && seek_def.start.op.eq_only()
+                && (0..num_seek_keys).all(|i| !seek_def.is_null_matching_key_component(i));
+            if use_bloom_filter {
+                program.emit_insn(Insn::FilterAdd {
+                    cursor_id: index_cursor_id,
+                    key_reg: ephemeral_cols_start_reg,
+                    num_keys: num_seek_keys,
+                });
+            }
+            program.emit_insn(Insn::IdxInsert {
+                cursor_id: index_cursor_id,
+                record_reg,
+                unpacked_start: Some(ephemeral_cols_start_reg),
+                unpacked_count: Some(num_regs_to_reserve as u32),
+                flags: IdxInsertFlags::new().use_seek(false),
+            });
+            Ok(use_bloom_filter)
+        }))
+    };
+    let use_bloom_filter = Scope::new(program).run(SkipAfterFirstRun.over(build))?;
     Ok(AutoIndexResult { use_bloom_filter })
 }

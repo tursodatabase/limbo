@@ -5,6 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
+    ops::{DeclareVal, Scope, Val},
     schema::{load::LoadStep, BTreeTable, Index, Schema},
     translate::{
         emitter::Resolver,
@@ -91,7 +92,7 @@ pub struct CmdContext<'a> {
     pub origin: CmdOrigin,
     pub(crate) resolver: &'a Resolver<'a>,
     sqlite_schema_cursor: Cell<SqliteSchemaCursor>,
-    sqlite_schema_rowid_reg: Cell<Option<usize>>,
+    sqlite_schema_rowid: Cell<Option<Val>>,
 }
 
 impl<'a> CmdContext<'a> {
@@ -112,7 +113,7 @@ impl<'a> CmdContext<'a> {
             origin,
             resolver,
             sqlite_schema_cursor: Cell::new(SqliteSchemaCursor::Unallocated),
-            sqlite_schema_rowid_reg: Cell::new(None),
+            sqlite_schema_rowid: Cell::new(None),
         }
     }
 
@@ -158,15 +159,15 @@ impl<'a> CmdContext<'a> {
         }
     }
 
-    /// The statement's register for the rowid of a `sqlite_schema` row it
-    /// deletes. The first call allocates it.
-    pub(crate) fn sqlite_schema_rowid_reg(&self, program: &mut ProgramBuilder) -> usize {
-        if let Some(reg) = self.sqlite_schema_rowid_reg.get() {
-            return reg;
+    /// The statement's place for the rowid of a `sqlite_schema` row it
+    /// deletes. The first call declares it.
+    pub(crate) fn sqlite_schema_rowid(&self, program: &mut ProgramBuilder) -> Val {
+        if let Some(rowid) = self.sqlite_schema_rowid.get() {
+            return rowid;
         }
-        let reg = program.alloc_register();
-        self.sqlite_schema_rowid_reg.set(Some(reg));
-        reg
+        let rowid = Scope::new(program).run(DeclareVal);
+        self.sqlite_schema_rowid.set(Some(rowid));
+        rowid
     }
 }
 
@@ -232,7 +233,7 @@ pub struct CreateTable<'a> {
     pub body: &'a ast::CreateTableBody,
     pub table: &'a BTreeTable,
     pub text: TableText<'a>,
-    pub root_reg: usize,
+    pub root: Val,
     pub automatic_indexes: &'a [AutomaticIndex],
 }
 
@@ -262,16 +263,15 @@ pub enum DependentObject {
     },
 }
 
-/// An index of a PRIMARY KEY or UNIQUE constraint, with the register that
-/// holds its root page.
+/// An index of a PRIMARY KEY or UNIQUE constraint, with its root page.
 #[derive(Debug, Clone)]
 pub struct AutomaticIndex {
     pub name: String,
-    pub root_reg: usize,
+    pub root: Val,
 }
 
 /// A new index. The statement has already emitted the creation of its
-/// storage. `root_reg` has the root page of its B-tree, or 0 for an index
+/// storage. `root` is the root page of its B-tree, or 0 for an index
 /// method that stores the index elsewhere.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateIndex<'a> {
@@ -284,7 +284,7 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
-    pub root_reg: usize,
+    pub root: Val,
 }
 
 /// An index that the statement drops.
@@ -295,13 +295,13 @@ pub struct DropIndex<'a> {
 }
 
 /// A new sequence. The statement has already emitted the creation of the
-/// B-tree of its backing table, whose root page is in `root_reg`, and
+/// B-tree of its backing table, whose root page is `root`, and
 /// inserts the table's initial row itself.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateSequence<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
-    pub root_reg: usize,
+    pub root: Val,
 }
 
 /// A sequence that is dropped, by `DROP SEQUENCE` or with the column that
@@ -345,7 +345,7 @@ pub struct CreateMaterializedView<'a> {
     pub written_name: &'a ast::Name,
     pub columns: &'a [ast::IndexedColumn],
     pub select: &'a ast::Select,
-    pub root_reg: usize,
+    pub root: Val,
 }
 
 /// A view or materialized view that the statement drops.

@@ -1,5 +1,10 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
+use crate::ops::{
+    env::{After, WithBindings},
+    function_call::{CallFunctionOnValues, Computed, NoArguments},
+    Scope, Val,
+};
 use crate::schema::BTreeCharacteristics;
 use crate::vdbe::builder::CursorType;
 
@@ -84,41 +89,12 @@ fn emit_current_time_function(
     func: ScalarFunc,
     target_register: usize,
 ) -> Result<usize> {
-    emit_function_call(
-        program,
-        FuncCtx {
-            func: Func::Scalar(func),
-            arg_count: 0,
-            collation: CollationSeq::BINARY,
-        },
-        &[],
-        target_register,
-    )?;
+    Scope::new(program).run(CallFunctionOnValues::new(
+        Func::Scalar(func),
+        Computed::None(NoArguments::ResultRegister),
+        Val::seam_from_register(target_register),
+    ));
     Ok(target_register)
-}
-
-/// Emit a function call instruction with pre-allocated argument registers
-/// This is shared between different function call contexts
-pub fn emit_function_call(
-    program: &mut ProgramBuilder,
-    func_ctx: FuncCtx,
-    arg_registers: &[usize],
-    target_register: usize,
-) -> Result<()> {
-    let start_reg = if arg_registers.is_empty() {
-        target_register // If no arguments, use target register as start
-    } else {
-        arg_registers[0] // Use first argument register as start
-    };
-
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(start_reg),
-        dest: crate::vdbe::insn::to_u32(target_register),
-        func: func_ctx,
-    });
-
-    Ok(())
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures
@@ -315,99 +291,94 @@ pub(crate) fn emit_returning_results<'a>(
         return Ok(());
     }
 
-    let cache_state = seed_returning_row_image_in_cache(
-        program,
-        table_references,
-        reg_columns_start,
-        rowid_reg,
-        resolver,
-        layout,
-    )?;
-
-    let result = (|| {
-        let result_start_reg = program.alloc_registers(result_columns.len());
-
-        for (i, result_column) in result_columns.iter().enumerate() {
-            let reg = result_start_reg + i;
-            translate_expr_no_constant_opt(
+    WithBindings {
+        after: After::Restore,
+        body: |resolver: &mut Resolver<'a>| -> Result<()> {
+            bind_returning_row_image(
                 program,
-                Some(table_references),
-                &result_column.expr,
-                reg,
+                table_references,
+                reg_columns_start,
+                rowid_reg,
                 resolver,
-                NoConstantOptReason::RegisterReuse,
+                layout,
             )?;
-        }
+            let result_start_reg = program.alloc_registers(result_columns.len());
 
-        // Decode array columns in RETURNING results (record blob -> JSON text).
-        crate::translate::result_row::emit_array_decode_for_results(
-            program,
-            result_columns,
-            table_references,
-            result_start_reg,
-            resolver,
-        )?;
+            for (i, result_column) in result_columns.iter().enumerate() {
+                let reg = result_start_reg + i;
+                translate_expr_no_constant_opt(
+                    program,
+                    Some(table_references),
+                    &result_column.expr,
+                    reg,
+                    resolver,
+                    NoConstantOptReason::RegisterReuse,
+                )?;
+            }
 
-        if let Some(buf) = returning_buffer {
-            // Buffer into ephemeral table instead of yielding directly.
-            // All DML completes before any RETURNING rows are yielded to the caller.
-            let record_reg = program.alloc_register();
-            let eph_rowid_reg = program.alloc_register();
-            program.emit_insn(Insn::MakeRecord {
-                start_reg: crate::vdbe::insn::to_u32(result_start_reg),
-                count: crate::vdbe::insn::to_u32(result_columns.len()),
-                dest_reg: crate::vdbe::insn::to_u32(record_reg),
-                index_name: None,
-                affinity_str: None,
-            });
-            program.emit_insn(Insn::NewRowid {
-                cursor: buf.cursor_id,
-                rowid_reg: eph_rowid_reg,
-                prev_largest_reg: 0,
-            });
-            program.emit_insn(Insn::Insert {
-                cursor: buf.cursor_id,
-                key_reg: eph_rowid_reg,
-                record_reg,
-                flag: InsertFlags::new().is_ephemeral_table_insert(),
-                table_name: String::new(),
-            });
-        } else {
-            program.emit_insn(Insn::ResultRow {
-                start_reg: result_start_reg,
-                count: result_columns.len(),
-            });
-        }
+            // Decode array columns in RETURNING results (record blob -> JSON text).
+            crate::translate::result_row::emit_array_decode_for_results(
+                program,
+                result_columns,
+                table_references,
+                result_start_reg,
+                resolver,
+            )?;
 
-        Ok(())
-    })();
+            if let Some(buf) = returning_buffer {
+                // Buffer into ephemeral table instead of yielding directly.
+                // All DML completes before any RETURNING rows are yielded to the caller.
+                let record_reg = program.alloc_register();
+                let eph_rowid_reg = program.alloc_register();
+                program.emit_insn(Insn::MakeRecord {
+                    start_reg: crate::vdbe::insn::to_u32(result_start_reg),
+                    count: crate::vdbe::insn::to_u32(result_columns.len()),
+                    dest_reg: crate::vdbe::insn::to_u32(record_reg),
+                    index_name: None,
+                    affinity_str: None,
+                });
+                program.emit_insn(Insn::NewRowid {
+                    cursor: buf.cursor_id,
+                    rowid_reg: eph_rowid_reg,
+                    prev_largest_reg: 0,
+                });
+                program.emit_insn(Insn::Insert {
+                    cursor: buf.cursor_id,
+                    key_reg: eph_rowid_reg,
+                    record_reg,
+                    flag: InsertFlags::new().is_ephemeral_table_insert(),
+                    table_name: String::new(),
+                });
+            } else {
+                program.emit_insn(Insn::ResultRow {
+                    start_reg: result_start_reg,
+                    count: result_columns.len(),
+                });
+            }
 
-    restore_returning_row_image_in_cache(resolver, cache_state);
-    result
+            Ok(())
+        },
+    }
+    .run(resolver)
 }
 
-pub(crate) struct ReturningRowImageCacheState {
-    cache_len: usize,
-    cache_enabled: bool,
-}
-
-pub(crate) fn seed_returning_row_image_in_cache<'a>(
+/// Binds the row image of a written row for the RETURNING expressions: the
+/// rowid and each column, decoded to the value that a SELECT reads. Run it
+/// in a [`WithBindings`], whose end removes the bindings.
+pub(crate) fn bind_returning_row_image<'a>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     reg_columns_start: usize,
     rowid_reg: usize,
     resolver: &mut Resolver<'a>,
     layout: &ColumnLayout,
-) -> Result<ReturningRowImageCacheState> {
+) -> Result<()> {
     turso_assert!(
         table_references.joined_tables().len() == 1,
         "RETURNING is only used with INSERT, UPDATE, or DELETE statements, which target a single table"
     );
     let table = table_references.joined_tables().first().unwrap();
 
-    let cache_len = resolver.expr_to_reg_cache.len();
-    let cache_enabled = resolver.expr_to_reg_cache_enabled;
-    resolver.enable_expr_to_reg_cache();
     resolver.cache_expr_reg(
         std::borrow::Cow::Owned(Expr::RowId {
             database: None,
@@ -443,16 +414,5 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
         resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), decoded_reg, false);
     }
 
-    Ok(ReturningRowImageCacheState {
-        cache_len,
-        cache_enabled,
-    })
-}
-
-pub(crate) fn restore_returning_row_image_in_cache(
-    resolver: &mut Resolver<'_>,
-    state: ReturningRowImageCacheState,
-) {
-    resolver.expr_to_reg_cache.truncate(state.cache_len);
-    resolver.expr_to_reg_cache_enabled = state.cache_enabled;
+    Ok(())
 }

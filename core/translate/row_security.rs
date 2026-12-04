@@ -20,6 +20,10 @@ use crate::{
     dialect::{AccessStatement, CmdContext},
     function::Func,
     namespace::{NamespaceId, NamespaceRef},
+    ops::{
+        eval::{Eval, Failure, Hoist, RequireTrue},
+        Scope,
+    },
     schema::{BTreeTable, Column, Schema, Table},
     security::permission::{Action, Object, PermissionDenied},
     security::policy::{Command, Policy, RowPolicy},
@@ -27,9 +31,8 @@ use crate::{
     translate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
-            bind_self_reference, translate_expr, translate_expr_no_constant_opt,
-            validate_function_tail, walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference,
-            WalkControl,
+            bind_self_reference, translate_expr, validate_function_tail, walk_expr, walk_expr_mut,
+            NoConstantOptReason, SelfReference, WalkControl,
         },
         expression_index::{expression_index_column_usage, single_table_column_usage},
         plan::{
@@ -41,7 +44,7 @@ use crate::{
         schema::emit_schema_cookie,
     },
     util::normalize_ident,
-    vdbe::{builder::ProgramBuilder, insn::Insn},
+    vdbe::builder::ProgramBuilder,
     vtab::{VirtualTable, VirtualTableType},
     Connection, Dialect, LimboError, Result, MAIN_DB_ID,
 };
@@ -247,29 +250,21 @@ pub(crate) fn emit_row_checks<'a>(
         |program, resolver, _| {
             for check in checks {
                 let expr = bind_policy_expr(&check.condition.expr, table, resolver, program)?;
-                let result = program.alloc_register();
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(table_references),
-                    &expr,
-                    result,
+                let cx = &mut Scope::new(program);
+                let result = cx.run(Eval {
+                    expr: &expr,
+                    tables: Some(table_references),
                     resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-                let passed = program.allocate_label();
-                program.emit_insn(Insn::If {
-                    reg: result,
-                    target_pc: passed,
-                    jump_if_null: false,
-                });
-                program.emit_insn(Insn::RowSecurityViolation {
-                    denial: Box::new(PermissionDenied::policy(
+                    hoist: Hoist::InPlace(NoConstantOptReason::RegisterReuse),
+                })?;
+                cx.run(RequireTrue {
+                    value: result,
+                    or: Failure::RowSecurity(Box::new(PermissionDenied::policy(
                         Object::Table(btree.name.as_str().to_string()),
                         check.condition.policy.clone(),
                         check.using_condition,
-                    )),
+                    ))),
                 });
-                program.preassign_label_to_next_insn(passed);
             }
             Ok(())
         },

@@ -22,9 +22,12 @@ use turso_core::ast;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
+use turso_core::table_rows::{
+    ApplyToCatalog, ChangeCounts, DeleteRow, IfMissing, IndexKeys, InsertOrder, InsertRow,
+    OnDuplicate, OpenTable, OpenTableForWrite, Rowid, Value as RowValue,
+};
 use turso_core::{
-    to_u32, CatalogApply, Connection, CursorType, InsertFlags, Insn, LimboError, Numeric,
-    ProgramBuilder, RegisterOrLiteral, Value, MAIN_DB_ID, SQLITE_ERROR,
+    CatalogApply, Connection, LimboError, Numeric, ProgramBuilder, Scope, Value, MAIN_DB_ID,
 };
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -37,8 +40,7 @@ use crate::error::sqlstate_error;
 use crate::functions::role_name_in;
 use crate::roles::{schema_roles, RoleCatalog};
 use crate::schema_init::TableInit;
-use crate::schema_state::{change_schema_state, emit_catalog_apply};
-use crate::unique_index::emit_unique_index_insert;
+use crate::schema_state::change_schema_state;
 
 /// The table that stores the memberships that `GRANT role TO role` makes.
 pub(crate) const AUTH_MEMBERS_TABLE_NAME: &str = "__turso_internal_auth_members";
@@ -68,6 +70,11 @@ const CREATE_AUTH_MEMBERS_ROLE_MEMBER_INDEX_SQL: &str =
 
 /// The number of columns of [`AUTH_MEMBERS_TABLE_NAME`].
 const AUTH_MEMBERS_COLUMN_COUNT: usize = 7;
+
+/// The positions of the indexed columns in [`AUTH_MEMBERS_TABLE_NAME`].
+const ROLEID_COLUMN: usize = 1;
+const MEMBER_COLUMN: usize = 2;
+const GRANTOR_COLUMN: usize = 3;
 
 pub(crate) const TABLE_INIT: TableInit = TableInit {
     table: AUTH_MEMBERS_TABLE_NAME,
@@ -249,7 +256,8 @@ pub(crate) fn translate_grant_role(
         .map(|grantee| resolve_grantee(roles, connection, grantee))
         .collect::<turso_core::Result<Vec<_>>>()?;
 
-    let cursors = open_cursors(program, schema)?;
+    let mut cx = Scope::new(program);
+    let table = open_table(&mut cx, schema)?;
     // The memberships as the statement leaves them so far, so that a later
     // pair of the same statement sees what an earlier pair granted.
     let mut memberships = roles.memberships().clone();
@@ -286,7 +294,7 @@ pub(crate) fn translate_grant_role(
                     continue;
                 };
                 let membership = membership.clone();
-                emit_membership_delete(program, &cursors, &membership);
+                delete_membership(&mut cx, &table, &membership);
                 memberships.by_id.remove(&membership.id);
                 continue;
             }
@@ -325,7 +333,7 @@ pub(crate) fn translate_grant_role(
                 inherit_option: roles.get(member_id).is_none_or(|role| role.inherit),
                 set_option: true,
             };
-            emit_membership_insert(program, &cursors, &membership);
+            insert_membership(&mut cx, &table, &membership);
             memberships.add(membership);
         }
     }
@@ -374,180 +382,93 @@ pub(crate) fn role_does_not_exist(name: &str) -> LimboError {
 /// Deletes `memberships` from the membership table and from the in-memory
 /// catalog, as DROP ROLE does for the memberships of the roles it drops.
 pub(crate) fn emit_memberships_delete(
-    program: &mut ProgramBuilder,
+    cx: &mut Scope<'_>,
     schema: &Schema,
     memberships: &[Membership],
 ) -> turso_core::Result<()> {
     if memberships.is_empty() {
         return Ok(());
     }
-    let cursors = open_cursors(program, schema)?;
+    let table = open_table(cx, schema)?;
     for membership in memberships {
-        emit_membership_delete(program, &cursors, membership);
+        delete_membership(cx, &table, membership);
     }
     Ok(())
 }
 
-/// The cursors that GRANT, REVOKE and DROP ROLE write the membership table
-/// through.
-struct Cursors {
-    table: usize,
-    role_member_index: usize,
-}
-
-/// Opens [`Cursors`] for writing the membership table of `schema`.
-fn open_cursors(program: &mut ProgramBuilder, schema: &Schema) -> turso_core::Result<Cursors> {
-    let Some(table) = schema.get_btree_table(NamespaceId::ROOT, AUTH_MEMBERS_TABLE_NAME) else {
-        return Err(sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-            "the database has no role membership table",
-            None,
-        ));
-    };
-    let role_member_index = schema
-        .get_indices(NamespaceId::ROOT, AUTH_MEMBERS_TABLE_NAME)
-        .find(|index| index.name.as_str() == AUTH_MEMBERS_ROLE_MEMBER_INDEX_NAME)
-        .cloned()
+/// Opens the membership table of `schema` and its indexes for writing, as
+/// GRANT, REVOKE and DROP ROLE need.
+fn open_table(cx: &mut Scope<'_>, schema: &Schema) -> turso_core::Result<OpenTable> {
+    let table = cx
+        .run(OpenTableForWrite {
+            schema,
+            db: MAIN_DB_ID,
+            namespace: NamespaceId::ROOT,
+            table: AUTH_MEMBERS_TABLE_NAME,
+        })?
         .ok_or_else(|| {
-            LimboError::Corrupt(format!(
-                "{AUTH_MEMBERS_TABLE_NAME} has no role and member index"
-            ))
+            sqlstate_error(
+                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                "the database has no role membership table",
+                None,
+            )
         })?;
-    let table_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: table_cursor_id,
-        root_page: RegisterOrLiteral::Literal(table.root_page),
-        db: MAIN_DB_ID,
-    });
-    let index_cursor_id = program.alloc_cursor_index(None, &role_member_index)?;
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: index_cursor_id,
-        root_page: RegisterOrLiteral::Literal(role_member_index.root_page),
-        db: MAIN_DB_ID,
-    });
-    Ok(Cursors {
-        table: table_cursor_id,
-        role_member_index: index_cursor_id,
-    })
+    if !table.has_index(AUTH_MEMBERS_ROLE_MEMBER_INDEX_NAME) {
+        return Err(LimboError::Corrupt(format!(
+            "{AUTH_MEMBERS_TABLE_NAME} has no role and member index"
+        )));
+    }
+    Ok(table)
 }
 
 /// Inserts `membership` under a new rowid and tells the engine to add it to
-/// the in-memory catalog.
-fn emit_membership_insert(
-    program: &mut ProgramBuilder,
-    cursors: &Cursors,
-    membership: &Membership,
-) {
-    let id_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: cursors.table,
-        rowid_reg: id_reg,
-        prev_largest_reg: 0,
+/// the in-memory catalog. The in-memory catalog has already skipped a
+/// membership it knows, so the insert only fails if the stored table has
+/// one the catalog does not.
+fn insert_membership(cx: &mut Scope<'_>, table: &OpenTable, membership: &Membership) {
+    let row = cx.run(InsertRow {
+        table,
+        rowid: Rowid::New,
+        values: vec![
+            RowValue::Int(membership.role.get()),
+            RowValue::Int(membership.member.get()),
+            RowValue::Int(membership.grantor.get()),
+            RowValue::from(membership.admin_option),
+            RowValue::from(membership.inherit_option),
+            RowValue::from(membership.set_option),
+        ],
+        order: InsertOrder::RowThenIndexEntries,
+        on_duplicate: OnDuplicate::Halt(format!(
+            "{AUTH_MEMBERS_TABLE_NAME} already has the membership"
+        )),
+        change_counts: ChangeCounts::Counted,
     });
-    let first_column_reg = program.alloc_registers(AUTH_MEMBERS_COLUMN_COUNT);
-    // The id column is the rowid, which the record stores as NULL.
-    program.emit_insn(Insn::Null {
-        dest: first_column_reg,
-        dest_end: None,
-    });
-    let columns = [
-        membership.role.get(),
-        membership.member.get(),
-        membership.grantor.get(),
-        membership.admin_option as i64,
-        membership.inherit_option as i64,
-        membership.set_option as i64,
-    ];
-    for (offset, value) in columns.into_iter().enumerate() {
-        program.emit_insn(Insn::Integer {
-            value,
-            dest: first_column_reg + 1 + offset,
-        });
-    }
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(first_column_reg),
-        count: to_u32(AUTH_MEMBERS_COLUMN_COUNT),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: cursors.table,
-        key_reg: id_reg,
-        record_reg,
-        flag: InsertFlags::new(),
-        table_name: AUTH_MEMBERS_TABLE_NAME.to_string(),
-    });
-    emit_role_member_index_insert(program, cursors, membership, id_reg);
-    MembershipGranted.emit(program, id_reg, first_column_reg);
-}
-
-/// Adds `membership`, stored under the rowid in `id_reg`, to the role and
-/// member index, failing if the table already has the membership. The
-/// in-memory catalog has already skipped a membership it knows, so this
-/// only fails if the stored table has one the catalog does not.
-fn emit_role_member_index_insert(
-    program: &mut ProgramBuilder,
-    cursors: &Cursors,
-    membership: &Membership,
-    id_reg: usize,
-) {
-    let key_reg = emit_role_member_key(program, membership, id_reg);
-    emit_unique_index_insert(
-        program,
-        cursors.role_member_index,
-        AUTH_MEMBERS_ROLE_MEMBER_INDEX_NAME,
-        key_reg,
-        4,
-        format!("{AUTH_MEMBERS_TABLE_NAME} already has the membership"),
-    );
+    // The values are the columns of `schema_state_query`: the id the
+    // membership was stored under, then the other columns of its row.
+    let values = std::iter::once(row.rowid())
+        .chain((1..AUTH_MEMBERS_COLUMN_COUNT).map(|column| row.column(column)));
+    cx.run(ApplyToCatalog::of(table, MembershipGranted, values));
 }
 
 /// Deletes `membership` and tells the engine to remove it from the
 /// in-memory catalog. The catalog was loaded from the table, so the row must
 /// be there.
-fn emit_membership_delete(
-    program: &mut ProgramBuilder,
-    cursors: &Cursors,
-    membership: &Membership,
-) {
+fn delete_membership(cx: &mut Scope<'_>, table: &OpenTable, membership: &Membership) {
     let id = membership.id;
-    let id_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: id,
-        dest: id_reg,
+    let deleted_id = cx.run(DeleteRow {
+        table,
+        rowid: RowValue::Int(id),
+        if_missing: IfMissing::Halt(format!(
+            "{AUTH_MEMBERS_TABLE_NAME} has no membership with id {id}"
+        )),
+        index_keys: IndexKeys::Known(vec![
+            (ROLEID_COLUMN, RowValue::Int(membership.role.get())),
+            (MEMBER_COLUMN, RowValue::Int(membership.member.get())),
+            (GRANTOR_COLUMN, RowValue::Int(membership.grantor.get())),
+        ]),
     });
-    let found = program.allocate_label();
-    let missing = program.allocate_label();
-    program.emit_insn(Insn::NotExists {
-        cursor: cursors.table,
-        rowid_reg: id_reg,
-        target_pc: missing,
-    });
-    program.emit_insn(Insn::Goto { target_pc: found });
-    program.preassign_label_to_next_insn(missing);
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: SQLITE_ERROR,
-        description: format!("{AUTH_MEMBERS_TABLE_NAME} has no membership with id {id}"),
-        on_error: None,
-        description_reg: None,
-    });
-    program.preassign_label_to_next_insn(found);
-    let key_reg = emit_role_member_key(program, membership, id_reg);
-    program.emit_insn(Insn::IdxDelete {
-        start_reg: key_reg,
-        num_regs: 4,
-        cursor_id: cursors.role_member_index,
-        raise_error_if_no_matching_entry: true,
-    });
-    program.emit_insn(Insn::Delete {
-        cursor_id: cursors.table,
-        table_name: AUTH_MEMBERS_TABLE_NAME.to_string(),
-        is_part_of_update: true,
-    });
-    MembershipRevoked.emit(program, id_reg);
+    // The value is the id of the deleted membership.
+    cx.run(ApplyToCatalog::of(table, MembershipRevoked, [deleted_id]));
 }
 
 /// A membership that `GRANT` inserted.
@@ -555,16 +476,7 @@ fn emit_membership_delete(
 struct MembershipGranted;
 
 impl MembershipGranted {
-    /// `id_reg` holds the id the membership was stored under, and the
-    /// registers from `first_column_reg` hold the columns of its record.
-    /// The values are the columns of [`schema_state_query`].
-    fn emit(self, program: &mut ProgramBuilder, id_reg: usize, first_column_reg: usize) {
-        let value_regs = std::iter::once(id_reg)
-            .chain((1..AUTH_MEMBERS_COLUMN_COUNT).map(|offset| first_column_reg + offset))
-            .collect();
-        emit_catalog_apply(program, self, value_regs);
-    }
-
+    /// `values` are the columns of [`schema_state_query`].
     fn apply_to(&self, memberships: &mut Memberships, values: &[Value]) -> turso_core::Result<()> {
         let membership = membership_from_row(values).map_err(|_| {
             LimboError::InternalError(format!(
@@ -581,11 +493,7 @@ impl MembershipGranted {
 struct MembershipRevoked;
 
 impl MembershipRevoked {
-    /// `id_reg` holds the id of the deleted membership.
-    fn emit(self, program: &mut ProgramBuilder, id_reg: usize) {
-        emit_catalog_apply(program, self, vec![id_reg]);
-    }
-
+    /// `values` is the id of the deleted membership.
     fn apply_to(&self, memberships: &mut Memberships, values: &[Value]) -> turso_core::Result<()> {
         let [Value::Numeric(Numeric::Integer(id))] = values else {
             return Err(LimboError::InternalError(format!(
@@ -616,31 +524,6 @@ macro_rules! apply_to_memberships {
 }
 
 apply_to_memberships!(MembershipGranted, MembershipRevoked);
-
-/// Fills four new registers with the role and member index key of
-/// `membership`, stored under the rowid in `id_reg`, and returns the first.
-fn emit_role_member_key(
-    program: &mut ProgramBuilder,
-    membership: &Membership,
-    id_reg: usize,
-) -> usize {
-    let key_reg = program.alloc_registers(4);
-    for (offset, role) in [membership.role, membership.member, membership.grantor]
-        .into_iter()
-        .enumerate()
-    {
-        program.emit_insn(Insn::Integer {
-            value: role.get(),
-            dest: key_reg + offset,
-        });
-    }
-    program.emit_insn(Insn::Copy {
-        src_reg: id_reg,
-        dst_reg: key_reg + 3,
-        extra_amount: 0,
-    });
-    key_reg
-}
 
 #[cfg(test)]
 mod tests {

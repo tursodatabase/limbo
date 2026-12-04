@@ -3,19 +3,22 @@
 
 use crate::ast;
 use crate::dialect::{AddColumn, AlterColumn, CmdContext, DropColumn, RenameColumn, RenameTable};
-use crate::function::{AlterTableFunc, Func, FuncCtx};
+use crate::function::AlterTableFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::plain_rows::{
+    KeptColumns, NewColumn, OldRow, OpenPlainTable, ReportedAs, RewriteRowsWith, Root, Test,
+    UpdateCounts, UpdateRows,
+};
+use crate::ops::{NewConstant, Scope};
 use crate::schema::BTreeTable;
 use crate::sync::Arc;
 use crate::translate::alter::database_uses_mvcc;
-use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::Resolver;
-use crate::translate::schema::sqlite_schema_rows::open_sqlite_schema_for_write;
+use crate::translate::schema::sqlite_schema_rows::{open_schema_table, statement_schema_table};
 use crate::translate::schema::SQLITE_TABLEID;
 use crate::translate::update::translate_update_for_schema_change;
 use crate::util::escape_sql_string_literal;
-use crate::vdbe::builder::{CursorType, ProgramBuilder};
-use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
+use crate::vdbe::builder::ProgramBuilder;
 use crate::{LimboError, Result, TEMP_DB_ID};
 
 /// Renames a table in every row of `sqlite_schema` of its database, in its
@@ -247,59 +250,15 @@ fn emit_rewrite_of_every_row(
     arguments: &[String],
     written_table_name: &str,
 ) {
-    let cursor_id = ctx.sqlite_schema_cursor(program);
-    program.cursor_loop(cursor_id, |program, rowid| {
-        let first_column = program.alloc_registers(SQLITE_SCHEMA_COLUMN_COUNT);
-        for i in 0..SQLITE_SCHEMA_COLUMN_COUNT {
-            program.emit_column_or_rowid(cursor_id, i, first_column + i);
-        }
-        for argument in arguments {
-            program.emit_string8_new_reg(argument.clone());
-            program.mark_last_insn_constant();
-        }
-
-        let out = program.alloc_registers(SQLITE_SCHEMA_COLUMN_COUNT);
-        program.emit_insn(Insn::Function {
-            constant_mask: 0,
-            start_reg: crate::vdbe::insn::to_u32(first_column),
-            dest: crate::vdbe::insn::to_u32(out),
-            func: FuncCtx {
-                func: Func::AlterTable(func),
-                arg_count: SQLITE_SCHEMA_COLUMN_COUNT + arguments.len(),
-                collation: CollationSeq::BINARY,
-            },
-        });
-
-        let record = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(out),
-            count: to_u32(SQLITE_SCHEMA_COLUMN_COUNT),
-            dest_reg: to_u32(record),
-            index_name: None,
-            affinity_str: None,
-        });
-
-        // In MVCC mode, we need to delete before insert to properly
-        // end the old version (Hekaton-style UPDATE = DELETE + INSERT)
-        if database_uses_mvcc(ctx.connection, ctx.database_id) {
-            program.emit_insn(Insn::Delete {
-                cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
-                is_part_of_update: true,
-            });
-        }
-
-        program.emit_insn(Insn::Insert {
-            cursor: cursor_id,
-            key_reg: rowid,
-            record_reg: record,
-            flag: InsertFlags(0),
-            table_name: written_table_name.to_string(),
-        });
+    let schema_table = statement_schema_table(program, ctx);
+    Scope::new(program).run(RewriteRowsWith {
+        table: &schema_table,
+        func,
+        arguments: arguments.to_vec(),
+        old_row: old_row_of(ctx.connection, ctx.database_id),
+        reported_as: ReportedAs::Text(written_table_name.to_string()),
     });
 }
-
-const SQLITE_SCHEMA_COLUMN_COUNT: usize = 5;
 
 /// Rewrite the sqlite_schema row for the AUTOINCREMENT backing table when
 /// the parent table is renamed. The backing table is keyed by name
@@ -332,84 +291,36 @@ fn emit_rename_autoincrement_backing_table_entry(
     let new_backing_name = sequence_backing_table_name(&new_seq_name);
     let new_backing_sql = sequence_backing_table_sql(&new_seq_name);
 
-    let cursor_id = open_sqlite_schema_for_write(program, resolver, database_id);
-
-    let old_backing_reg = program.emit_string8_new_reg(old_backing_name);
-    program.mark_last_insn_constant();
-    let new_backing_reg = program.emit_string8_new_reg(new_backing_name);
-    program.mark_last_insn_constant();
-    let new_sql_reg = program.emit_string8_new_reg(new_backing_sql);
-    program.mark_last_insn_constant();
-
-    program.cursor_loop(cursor_id, |program, rowid| {
-        let name_reg = program.alloc_register();
-        program.emit_column_or_rowid(cursor_id, 1, name_reg);
-
-        let continue_label = program.allocate_label();
-        program.emit_insn(Insn::Ne {
-            lhs: name_reg,
-            rhs: old_backing_reg,
-            target_pc: continue_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-
-        // Preserve type (col 0) and rootpage (col 3); overwrite name/tbl_name
-        // (cols 1, 2) and sql (col 4). The backing table is INTERNAL — its
-        // sql is regenerated from `sequence_backing_table_sql(new_seq_name)`
-        // and never altered by user DDL, so we don't need to AST-rewrite it.
-        let rec_start = program.alloc_registers(5);
-        program.emit_column_or_rowid(cursor_id, 0, rec_start); // type
-        program.emit_insn(Insn::Copy {
-            src_reg: new_backing_reg,
-            dst_reg: rec_start + 1, // name
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::Copy {
-            src_reg: new_backing_reg,
-            dst_reg: rec_start + 2, // tbl_name
-            extra_amount: 0,
-        });
-        program.emit_column_or_rowid(cursor_id, 3, rec_start + 3); // rootpage
-        program.emit_insn(Insn::Copy {
-            src_reg: new_sql_reg,
-            dst_reg: rec_start + 4, // sql
-            extra_amount: 0,
-        });
-
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(rec_start),
-            count: to_u32(5),
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-
-        // MVCC: end the old version before writing the new one
-        // (Hekaton-style UPDATE = DELETE + INSERT), mirroring the
-        // pattern used by `emit_rename_sqlite_sequence_entry` and the
-        // main-table rewrite cursor_loop.
-        if database_uses_mvcc(connection, database_id) {
-            program.emit_insn(Insn::Delete {
-                cursor_id,
-                table_name: SQLITE_TABLEID.to_string(),
-                is_part_of_update: true,
-            });
-        }
-
-        program.emit_insn(Insn::Insert {
-            cursor: cursor_id,
-            key_reg: rowid,
-            record_reg,
-            flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: SQLITE_TABLEID.to_string(),
-        });
-
-        program.preassign_label_to_next_insn(continue_label);
+    let schema_table = open_schema_table(program, resolver, database_id);
+    let cx = &mut Scope::new(program);
+    let old_name = cx.run(NewConstant(old_backing_name.into()));
+    let new_name = cx.run(NewConstant(new_backing_name.into()));
+    let new_sql = cx.run(NewConstant(new_backing_sql.into()));
+    cx.run(UpdateRows {
+        table: &schema_table,
+        test: Test::equal(SQLITE_SCHEMA_NAME_COLUMN, old_name),
+        // The type and the root page stay. The backing table is internal:
+        // its SQL text comes from `sequence_backing_table_sql` and user DDL
+        // never alters it, so the text is replaced and not rewritten.
+        columns: vec![
+            NewColumn::Kept,
+            NewColumn::Is(new_name),
+            NewColumn::Is(new_name),
+            NewColumn::Kept,
+            NewColumn::Is(new_sql),
+        ],
+        kept: KeptColumns::ReadIntoTheNewRow,
+        affinities: None,
+        old_row: old_row_of(connection, database_id),
+        counts: UpdateCounts::Counted,
     });
 }
 
+/// The position of the column `name` of `sqlite_schema`.
+const SQLITE_SCHEMA_NAME_COLUMN: usize = 1;
+
+/// Stores the new name of a renamed table in its row of `sqlite_sequence`,
+/// if the database has that table.
 fn emit_rename_sqlite_sequence_entry(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -424,91 +335,51 @@ fn emit_rename_sqlite_sequence_entry(
     }) else {
         return;
     };
-
-    let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(sqlite_sequence.clone()));
-    let sequence_name_reg = program.alloc_register();
-    let sequence_value_reg = program.alloc_register();
-    let row_name_to_replace_reg = program.emit_string8_new_reg(old_table_name_norm.to_string());
-    program.mark_last_insn_constant();
-    let replacement_row_name_reg = program.emit_string8_new_reg(new_table_name.to_string());
-    program.mark_last_insn_constant();
-
-    let affinity_str = sqlite_sequence
+    let affinities = sqlite_sequence
         .columns()
         .iter()
         .map(|col| col.affinity().aff_mask())
         .collect::<String>();
+    let root = Root::Page(sqlite_sequence.root_page);
 
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: seq_cursor_id,
-        root_page: RegisterOrLiteral::Literal(sqlite_sequence.root_page),
+    let cx = &mut Scope::new(program);
+    let sequence_table = cx.run(OpenPlainTable {
+        table: sqlite_sequence,
         db: database_id,
+        root,
     });
-
-    program.cursor_loop(seq_cursor_id, |program, rowid| {
-        program.emit_column_or_rowid(seq_cursor_id, 0, sequence_name_reg);
-
-        let continue_loop_label = program.allocate_label();
-        let rename_label = program.allocate_label();
-        crate::translate::emitter::emit_jump_if_other_spelling(
-            program,
-            sequence_name_reg,
-            written_old_table_name,
-            old_table_name_norm,
-            rename_label,
-        );
-        program.emit_insn(Insn::Ne {
-            lhs: sequence_name_reg,
-            rhs: row_name_to_replace_reg,
-            target_pc: continue_loop_label,
-            flags: CmpInsFlags::default().jump_if_null(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        program.preassign_label_to_next_insn(rename_label);
-
-        program.emit_column_or_rowid(seq_cursor_id, 1, sequence_value_reg);
-
-        let record_start_reg = program.alloc_registers(2);
-        let record_reg = program.alloc_register();
-
-        program.emit_insn(Insn::Copy {
-            src_reg: replacement_row_name_reg,
-            dst_reg: record_start_reg,
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::Copy {
-            src_reg: sequence_value_reg,
-            dst_reg: record_start_reg + 1,
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(record_start_reg),
-            count: to_u32(2),
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: Some(affinity_str.clone()),
-        });
-
-        // In MVCC mode, we need to delete before insert to properly
-        // end the old version (Hekaton-style UPDATE = DELETE + INSERT)
-        if database_uses_mvcc(connection, database_id) {
-            program.emit_insn(Insn::Delete {
-                cursor_id: seq_cursor_id,
-                table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
-                is_part_of_update: true,
-            });
-        }
-
-        program.emit_insn(Insn::Insert {
-            cursor: seq_cursor_id,
-            key_reg: rowid,
-            record_reg,
-            flag: crate::translate::insert::autoincrement_bookkeeping_insert_flags(),
-            table_name: crate::schema::SQLITE_SEQUENCE_TABLE_NAME.to_string(),
-        });
-
-        program.preassign_label_to_next_insn(continue_loop_label);
+    let old_name = cx.run(NewConstant(old_table_name_norm.into()));
+    let new_name = cx.run(NewConstant(new_table_name.into()));
+    // A row with the old name as CREATE TABLE wrote it is the row of the
+    // table too.
+    let written_old_name = (written_old_table_name != old_table_name_norm)
+        .then(|| cx.run(NewConstant(written_old_table_name.into())));
+    cx.run(UpdateRows {
+        table: &sequence_table,
+        test: Test::equal(SQLITE_SEQUENCE_NAME_COLUMN, old_name)
+            .null_fails()
+            .or_spelling(written_old_name),
+        // The largest rowid that the table gave stays.
+        columns: vec![NewColumn::Is(new_name), NewColumn::Kept],
+        kept: KeptColumns::ReadThenCopied,
+        affinities: Some(affinities),
+        old_row: old_row_of(connection, database_id),
+        counts: UpdateCounts::Bookkeeping,
     });
+}
+
+/// The position of the column `name` of `sqlite_sequence`.
+const SQLITE_SEQUENCE_NAME_COLUMN: usize = 0;
+
+/// How a scan of a table of database `database_id` stores a new row over
+/// the old one. In MVCC mode the old version of the row must end first: an
+/// update is a delete and an insert.
+fn old_row_of(connection: &Arc<crate::Connection>, database_id: usize) -> OldRow {
+    if database_uses_mvcc(connection, database_id) {
+        OldRow::DeletedFirst
+    } else {
+        OldRow::Replaced
+    }
 }
 
 /// Stores the `CREATE TABLE` text of `table`, which `ALTER TABLE` has

@@ -5,21 +5,31 @@ use crate::dialect::{
 };
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::ops::plain_rows::{
+    DeleteRows, Filler, OpenPlainTable, Reads, Root, RowidRead, Stop, Test,
+};
+use crate::ops::schema_change::{
+    CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
+};
+use crate::ops::schema_memory::ChangeSchemaInMemory;
+use crate::ops::table_storage::FillMaterializedView;
+use crate::ops::{NewVal, Scope, Value};
 use crate::schema::alter_table::qualify_select_table_refs;
 use crate::schema::view::{extract_view_columns, referenced_tables};
 use crate::schema::{BTreeCharacteristics, BTreeTable, Schema, SchemaObjectType};
 use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
 use crate::translate::{
     emitter::Resolver,
-    schema::{self, emit_schema_entry, SchemaEntryType},
+    schema::{
+        self, add_schema_row, sqlite_schema_column, statement_schema_table, SchemaEntryType,
+        SchemaRow,
+    },
 };
 use crate::util::{
     escape_sql_string_literal, normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{CmpInsFlags, Cookie, Insn, RegisterOrLiteral};
 use crate::{bail_parse_error, Connection, Result};
 
 fn validate_materialized(
@@ -155,11 +165,8 @@ pub fn translate_create_materialized_view(
 
     // Create a btree for storing the materialized view state
     // This btree will hold the materialized rows (row_id -> values)
-    let view_root_reg = program.alloc_register();
-
-    program.emit_insn(Insn::CreateBtree {
+    let view_root = Scope::new(program).run(NewBtree {
         db: database_id,
-        root: view_root_reg,
         flags: CreateBTreeFlags::new_table(),
     });
 
@@ -176,45 +183,28 @@ pub fn translate_create_materialized_view(
         None,
     ));
 
-    // Allocate a cursor for writing to the view's btree during population
-    let view_cursor_id =
-        program.alloc_cursor_id(crate::vdbe::builder::CursorType::BTreeTable(view_table));
-
-    // Open the cursor to the view's btree
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: view_cursor_id,
-        root_page: RegisterOrLiteral::Register(view_root_reg),
+    // Open the view's btree, for the write of its rows during population
+    let cx = &mut Scope::new(program);
+    let view_storage = cx.run(OpenPlainTable {
+        table: view_table,
         db: database_id,
+        root: Root::Of(view_root),
     });
 
     // Clear any existing data in the btree
     // This is important because if we're reusing a page that previously held
     // a materialized view, there might be old data still there
     // We need to start with a clean slate
-    let clear_loop_label = program.allocate_label();
-    let clear_done_label = program.allocate_label();
-
-    // Rewind to the beginning of the btree
-    program.emit_insn(Insn::Rewind {
-        cursor_id: view_cursor_id,
-        pc_if_empty: clear_done_label,
-    });
-
-    // Loop to delete all rows
-    program.preassign_label_to_next_insn(clear_loop_label);
-    program.emit_insn(Insn::Delete {
-        cursor_id: view_cursor_id,
-        table_name: normalized_view_name.clone(),
-        is_part_of_update: false,
-    });
-    program.emit_insn(Insn::Next {
-        cursor_id: view_cursor_id,
-        pc_if_next: clear_loop_label,
-        fullscan: false,
-        is_index: false,
-    });
-
-    program.preassign_label_to_next_insn(clear_done_label);
+    cx.run(DeleteRows {
+        table: &view_storage,
+        tests: vec![],
+        or_tests: None,
+        reads: Reads::EachBeforeItsTest,
+        rowid: RowidRead::No,
+        filler: Filler::None,
+        stop: Stop::AtTheEnd,
+        capture: None,
+    })?;
 
     let cmd_context = CmdContext::new(&connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
@@ -226,7 +216,7 @@ pub fn translate_create_materialized_view(
             written_name: &view_name.name,
             columns,
             select: select_stmt,
-            root_reg: view_root_reg,
+            root: view_root,
         }),
     )?;
 
@@ -235,52 +225,51 @@ pub fn translate_create_materialized_view(
     // codegen; the marker only persists compatibility metadata. They are
     // engine tables, so their sqlite_schema rows are written here and not by
     // the catalog.
-    let sqlite_schema_cursor_id = cmd_context.sqlite_schema_cursor(program);
+    let schema_table = statement_schema_table(program, &cmd_context);
+    let cx = &mut Scope::new(program);
     // The row of the view has the name as the statement wrote it.
     let mut parse_schema_names = vec![escape_sql_string_literal(
         &resolver.mangle_name(namespace, view_name.name.as_str()),
     )];
     for hidden in &hidden_tables {
-        let table_root_reg = program.alloc_register();
-        program.emit_insn(Insn::CreateBtree {
+        let table_root = cx.run(NewBtree {
             db: database_id,
-            root: table_root_reg,
             flags: CreateBTreeFlags::new_table(),
         });
-        emit_schema_entry(
-            program,
-            resolver,
-            sqlite_schema_cursor_id,
+        add_schema_row(
+            cx,
+            &schema_table,
             None,
-            SchemaEntryType::Table,
-            &hidden.table_name,
-            &hidden.table_name,
-            table_root_reg,
-            Some(hidden.create_sql.clone()),
+            SchemaRow {
+                entry_type: SchemaEntryType::Table,
+                name: &hidden.table_name,
+                tbl_name: &hidden.table_name,
+                root_page: Value::Of(table_root),
+                sql: Some(hidden.create_sql.clone()),
+            },
         )?;
 
         parse_schema_names.push(escape_sql_string_literal(&hidden.table_name));
         if hidden.primary_key_index {
-            let index_root_reg = program.alloc_register();
-            program.emit_insn(Insn::CreateBtree {
+            let index_root = cx.run(NewBtree {
                 db: database_id,
-                root: index_root_reg,
                 flags: CreateBTreeFlags::new_index(),
             });
             let index_name = format!(
                 "{}{}_1",
                 PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX, &hidden.table_name
             );
-            emit_schema_entry(
-                program,
-                resolver,
-                sqlite_schema_cursor_id,
+            add_schema_row(
+                cx,
+                &schema_table,
                 None,
-                SchemaEntryType::Index,
-                &index_name,
-                &hidden.table_name,
-                index_root_reg,
-                None,
+                SchemaRow {
+                    entry_type: SchemaEntryType::Index,
+                    name: &index_name,
+                    tbl_name: &hidden.table_name,
+                    root_page: Value::Of(index_root),
+                    sql: None,
+                },
             )?;
             parse_schema_names.push(escape_sql_string_literal(&index_name));
         }
@@ -292,24 +281,23 @@ pub fn translate_create_materialized_view(
         .map(|name| format!("name = '{name}'"))
         .collect::<Vec<_>>()
         .join(" OR ");
-    program.emit_insn(Insn::ParseSchema {
+    Scope::new(program).run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(where_clause),
-        trigger_target_database_id: None,
+        filter: Some(where_clause),
+        trigger_target_db: None,
     });
 
     let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: (schema_version + 1) as i32,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     // Populate the materialized view
-    let cursor_info = vec![(view_key, view_cursor_id)];
-    program.emit_insn(Insn::PopulateMaterializedViews {
-        cursors: cursor_info,
+    Scope::new(program).run(FillMaterializedView {
+        view: view_key,
+        table: &view_storage,
     });
 
     program.epilogue(resolver.schema());
@@ -436,18 +424,17 @@ pub fn translate_create_view(
     // The row of the view has the name as the statement wrote it.
     let escaped_view_name =
         escape_sql_string_literal(&resolver.mangle_name(namespace, view_name.name.as_str()));
-    program.emit_insn(Insn::ParseSchema {
+    Scope::new(program).run(ReloadSchemaRows {
         db: database_id,
-        where_clause: Some(format!("name = '{escaped_view_name}'")),
-        trigger_target_database_id: None,
+        filter: Some(format!("name = '{escaped_view_name}'")),
+        trigger_target_db: None,
     });
 
     let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    program.emit_insn(Insn::SetCookie {
+    Scope::new(program).run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: (schema_version + 1) as i32,
-        p5: 0,
+        flag: CookieFlag::None,
     });
 
     Ok(())
@@ -550,21 +537,17 @@ pub fn translate_drop_view(
         }) {
             if let Some(btree_table) = table.btree() {
                 // Destroy the btree for the materialized view
-                program.emit_insn(Insn::Destroy {
+                Scope::new(program).run(DestroyBtree {
                     db: database_id,
                     root: btree_table.root_page,
-                    former_root_reg: 0, // No autovacuum
-                    is_temp: 0,
                 });
             }
         } else if let Some(root_page) = resolver.with_schema(database_id, |s| {
             s.incompatible_materialized_view_root(namespace.id, &normalized_view_name)
         }) {
-            program.emit_insn(Insn::Destroy {
+            Scope::new(program).run(DestroyBtree {
                 db: database_id,
                 root: root_page,
-                former_root_reg: 0,
-                is_temp: 0,
             });
         }
 
@@ -594,11 +577,9 @@ pub fn translate_drop_view(
                 .collect()
         });
         for index in &internal_indexes {
-            program.emit_insn(Insn::Destroy {
+            Scope::new(program).run(DestroyBtree {
                 db: database_id,
                 root: index.root_page,
-                former_root_reg: 0, // No autovacuum
-                is_temp: 0,
             });
         }
 
@@ -606,11 +587,9 @@ pub fn translate_drop_view(
             s.get_table(NamespaceId::ROOT, internal_table_name)
         }) {
             if let Some(internal_btree) = internal_table.btree() {
-                program.emit_insn(Insn::Destroy {
+                Scope::new(program).run(DestroyBtree {
                     db: database_id,
                     root: internal_btree.root_page,
-                    former_root_reg: 0, // No autovacuum
-                    is_temp: 0,
                 });
             }
         }
@@ -628,129 +607,40 @@ pub fn translate_drop_view(
 
     // The tables with the state of a materialized view are engine tables,
     // so their sqlite_schema rows are deleted here and not by the catalog.
-    let sqlite_schema_cursor_id = cmd_context.sqlite_schema_cursor(program);
-    let rowid_reg = cmd_context.sqlite_schema_rowid_reg(program);
+    let schema_table = statement_schema_table(program, &cmd_context);
+    // Each delete of the statement reads its rowid into this one register.
+    let rowid = cmd_context.sqlite_schema_rowid(program);
 
-    // Delete internal table and index entries, one loop per internal table.
-    // We do this in separate loops to ensure we catch all entries even if
-    // they come in different orders in sqlite_schema.
+    // One scan for each state table: it deletes the row of the table and
+    // the row of the index of the table.
+    let cx = &mut Scope::new(program);
     for dbsp_table_name in &internal_table_names {
-        // Set up registers for the table name and types (outside the loop for efficiency)
-        let dbsp_table_name_reg_2 = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            dest: dbsp_table_name_reg_2,
-            value: dbsp_table_name.clone(),
-        });
-        let table_type_reg_2 = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            dest: table_type_reg_2,
-            value: "table".to_string(),
-        });
-        let index_type_reg_2 = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            dest: index_type_reg_2,
-            value: "index".to_string(),
-        });
-        let dbsp_index_name_reg_2 = program.alloc_register();
-        let dbsp_index_name_2 =
-            format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{dbsp_table_name}_1");
-        program.emit_insn(Insn::String8 {
-            dest: dbsp_index_name_reg_2,
-            value: dbsp_index_name_2,
-        });
-
-        // Allocate column registers once (outside the loop)
-        let dbsp_col0_reg = program.alloc_register();
-        let dbsp_col1_reg = program.alloc_register();
-
-        // Second pass: delete DBSP table and index entries
-        let dbsp_end_loop_label = program.allocate_label();
-        let dbsp_loop_start_label = program.allocate_label();
-
-        program.emit_insn(Insn::Rewind {
-            cursor_id: sqlite_schema_cursor_id,
-            pc_if_empty: dbsp_end_loop_label,
-        });
-        program.preassign_label_to_next_insn(dbsp_loop_start_label);
-
-        // Read columns for this row (reusing the same registers)
-        program.emit_column_or_rowid(sqlite_schema_cursor_id, 0, dbsp_col0_reg);
-        program.emit_column_or_rowid(sqlite_schema_cursor_id, 1, dbsp_col1_reg);
-
-        let dbsp_skip_delete_label = program.allocate_label();
-
-        // Check if this is the DBSP table entry (type='table' and name=dbsp_table_name)
-        let check_dbsp_index_label = program.allocate_label();
-        program.emit_insn(Insn::Ne {
-            lhs: dbsp_col0_reg,
-            rhs: table_type_reg_2,
-            target_pc: check_dbsp_index_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        program.emit_insn(Insn::Ne {
-            lhs: dbsp_col1_reg,
-            rhs: dbsp_table_name_reg_2,
-            target_pc: check_dbsp_index_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        // Matches DBSP table - delete it
-        program.emit_insn(Insn::RowId {
-            cursor_id: sqlite_schema_cursor_id,
-            dest: rowid_reg,
-        });
-        program.emit_insn(Insn::Delete {
-            cursor_id: sqlite_schema_cursor_id,
-            table_name: "sqlite_schema".to_string(),
-            is_part_of_update: false,
-        });
-        program.emit_insn(Insn::Goto {
-            target_pc: dbsp_skip_delete_label,
-        });
-
-        // Check if this is the DBSP index entry (type='index' and name=dbsp_index_name)
-        program.preassign_label_to_next_insn(check_dbsp_index_label);
-        program.emit_insn(Insn::Ne {
-            lhs: dbsp_col0_reg,
-            rhs: index_type_reg_2,
-            target_pc: dbsp_skip_delete_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        program.emit_insn(Insn::Ne {
-            lhs: dbsp_col1_reg,
-            rhs: dbsp_index_name_reg_2,
-            target_pc: dbsp_skip_delete_label,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        // Matches DBSP index - delete it
-        program.emit_insn(Insn::RowId {
-            cursor_id: sqlite_schema_cursor_id,
-            dest: rowid_reg,
-        });
-        program.emit_insn(Insn::Delete {
-            cursor_id: sqlite_schema_cursor_id,
-            table_name: "sqlite_schema".to_string(),
-            is_part_of_update: false,
-        });
-
-        program.preassign_label_to_next_insn(dbsp_skip_delete_label);
-
-        // Move to next row
-        program.emit_insn(Insn::Next {
-            cursor_id: sqlite_schema_cursor_id,
-            pc_if_next: dbsp_loop_start_label,
-            fullscan: false,
-            is_index: false,
-        });
-
-        program.preassign_label_to_next_insn(dbsp_end_loop_label);
+        let table_name = cx.run(NewVal(Value::Text(dbsp_table_name.clone())));
+        let table_type = cx.run(NewVal("table".into()));
+        let index_type = cx.run(NewVal("index".into()));
+        let index_name = cx.run(NewVal(Value::Text(format!(
+            "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{dbsp_table_name}_1"
+        ))));
+        cx.run(DeleteRows {
+            table: &schema_table,
+            tests: vec![
+                Test::equal(sqlite_schema_column::TYPE, table_type).into(),
+                Test::equal(sqlite_schema_column::NAME, table_name).into(),
+            ],
+            or_tests: Some(vec![
+                Test::equal(sqlite_schema_column::TYPE, index_type),
+                Test::equal(sqlite_schema_column::NAME, index_name),
+            ]),
+            reads: Reads::AllBeforeTheTests,
+            rowid: RowidRead::Into(rowid),
+            filler: Filler::None,
+            stop: Stop::AtTheEnd,
+            capture: None,
+        })?;
     }
 
     // Remove the view from the in-memory schema
-    program.emit_insn(Insn::DropView {
+    Scope::new(program).run(ChangeSchemaInMemory::DropView {
         db: database_id,
         namespace: namespace.id,
         view_name: normalized_view_name,
@@ -758,16 +648,14 @@ pub fn translate_drop_view(
 
     // Update schema version (increment schema cookie)
     let schema_version = resolver.with_schema(database_id, |s| s.schema_version);
-    let schema_version_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        dest: schema_version_reg,
-        value: (schema_version + 1) as i64,
-    });
-    program.emit_insn(Insn::SetCookie {
+    let cx = &mut Scope::new(program);
+    // Nothing reads this value. It is here because the bytecode had it
+    // before this code moved onto operations.
+    cx.run(NewVal(Value::Int((schema_version + 1) as i64)));
+    cx.run(SetSchemaCookie {
         db: database_id,
-        cookie: Cookie::SchemaVersion,
         value: (schema_version + 1) as i32,
-        p5: 1, // update version
+        flag: CookieFlag::One,
     });
 
     program.epilogue(resolver.schema());

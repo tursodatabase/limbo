@@ -12,6 +12,12 @@ use super::{
     plan::{Operation, QueryDestination, Search, SelectPlan},
     planner::TableMask,
 };
+use crate::ops::{
+    coroutine::Coroutine,
+    state::SkipAfterFirstRun,
+    subroutine::{Call, DeclareSub, Entry, FillOnceBody, Sub},
+    Opens, Scope,
+};
 use crate::translate::expr::comparison_affinity;
 use crate::turso_assert;
 use crate::{
@@ -1541,10 +1547,7 @@ fn reuse_materialized_cte(
     let Some(cte_info) = program.get_materialized_cte(cte_id).cloned() else {
         return false;
     };
-    program.emit_insn(Insn::Gosub {
-        target_pc: cte_info.fill_subroutine.label,
-        return_reg: cte_info.fill_subroutine.return_reg,
-    });
+    Scope::new(program).run(Call(Sub::seam_from_stored(cte_info.fill_subroutine)));
     if from_clause_subquery.materialized_cursor_id.is_some() {
         tracing::trace!(
             cte_id,
@@ -1863,60 +1866,48 @@ pub fn emit_from_clause_subquery(
     plan: &mut Plan,
     t_ctx: &mut TranslateCtx,
 ) -> Result<usize> {
-    let yield_reg = program.alloc_register();
-    let coroutine_implementation_start_offset = program.allocate_label();
-
-    // Set up the coroutine yield destination for the plan
-    match plan.select_query_destination_mut() {
-        Some(QueryDestination::CoroutineYield {
-            yield_reg: y,
-            coroutine_implementation_start,
-        }) => {
-            // The parent query will use this register to jump to/from the subquery.
-            *y = yield_reg;
-            // The parent query will use this register to reinitialize the coroutine when it needs to run multiple times.
-            *coroutine_implementation_start = coroutine_implementation_start_offset;
-        }
-        _ => unreachable!("emit_from_clause_subquery called on non-subquery"),
-    }
-
-    let subquery_body_end_label = program.allocate_label();
-
-    program.emit_insn(Insn::InitCoroutine {
-        yield_reg,
-        jump_on_definition: subquery_body_end_label,
-        start_offset: coroutine_implementation_start_offset,
-    });
-    program.preassign_label_to_next_insn(coroutine_implementation_start_offset);
-
-    // Coroutine bodies may be re-invoked from an outer loop (e.g. as the inner
-    // side of a LEFT JOIN). Emit under `nested()` so that HashClose for any
-    // hash join inside the body is deferred to statement teardown; otherwise
-    // the second invocation would find the hash table already removed and
-    // produce no matches. The hash build itself is guarded by Once and
-    // therefore correctly persists across re-invocations.
-    let result_column_start_reg = program.nested(|program| -> Result<usize> {
-        Ok(match plan {
-            Plan::Select(select_plan) => {
-                let mut metadata = new_subquery_translate_ctx(program, select_plan, t_ctx)?;
-                emit_query(program, select_plan, &mut metadata)?
+    // The parent query finds the coroutine in the destination of the plan:
+    // the register that it jumps to and from the subquery with, and the
+    // start of the body, to run the subquery again.
+    let (result_column_start_reg, _) =
+        Scope::new(program).run(Coroutine::new(|cx, definition| -> Result<usize> {
+            match plan.select_query_destination_mut() {
+                Some(destination @ QueryDestination::CoroutineYield { .. }) => {
+                    *destination = definition.destination();
+                }
+                _ => unreachable!("emit_from_clause_subquery called on non-subquery"),
             }
-            // emit_program_for_compound_select returns the result column start
-            // register for coroutine mode, which is needed by the outer query.
-            Plan::CompoundSelect { .. } => emit_compound_subquery(program, plan, &t_ctx.resolver)?
-                .expect("compound CTE in coroutine mode must have result register"),
-            Plan::RecursiveCte(recursive_cte) => {
-                super::recursive_cte::emit_recursive_cte(program, &t_ctx.resolver, recursive_cte)?
-            }
-            Plan::Delete(_) | Plan::Update(_) => {
-                unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
-            }
-        })
-    })?;
 
-    program.emit_insn(Insn::EndCoroutine { yield_reg });
-    program.preassign_label_to_next_insn(subquery_body_end_label);
-    Ok(result_column_start_reg)
+            // Coroutine bodies may be re-invoked from an outer loop (e.g. as the inner
+            // side of a LEFT JOIN). Emit under `nested()` so that HashClose for any
+            // hash join inside the body is deferred to statement teardown; otherwise
+            // the second invocation would find the hash table already removed and
+            // produce no matches. The hash build itself is guarded by Once and
+            // therefore correctly persists across re-invocations.
+            cx.seam_program().nested(|program| -> Result<usize> {
+                Ok(match plan {
+                    Plan::Select(select_plan) => {
+                        let mut metadata = new_subquery_translate_ctx(program, select_plan, t_ctx)?;
+                        emit_query(program, select_plan, &mut metadata)?
+                    }
+                    // emit_program_for_compound_select returns the result column start
+                    // register for coroutine mode, which is needed by the outer query.
+                    Plan::CompoundSelect { .. } => {
+                        emit_compound_subquery(program, plan, &t_ctx.resolver)?
+                            .expect("compound CTE in coroutine mode must have result register")
+                    }
+                    Plan::RecursiveCte(recursive_cte) => super::recursive_cte::emit_recursive_cte(
+                        program,
+                        &t_ctx.resolver,
+                        recursive_cte,
+                    )?,
+                    Plan::Delete(_) | Plan::Update(_) => {
+                        unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
+                    }
+                })
+            })
+        }));
+    result_column_start_reg
 }
 
 /// Makes the context to emit a SELECT that is the body of a FROM clause
@@ -1972,41 +1963,33 @@ fn emit_indexed_materialized_subquery(
         };
     }
 
-    let build_end = if plan_is_correlated(plan) {
-        None
-    } else {
-        let label = program.allocate_label();
-        program.emit_insn(Insn::Once {
-            target_pc_when_reentered: label,
+    let build = (!plan_is_correlated(plan)).then_some(SkipAfterFirstRun);
+    Scope::new(program).run(build.over(|cx| -> Result<()> {
+        let program = cx.seam_program();
+        program.emit_insn(Insn::OpenEphemeral {
+            cursor_id,
+            is_table: false,
         });
-        Some(label)
-    };
-    program.emit_insn(Insn::OpenEphemeral {
-        cursor_id,
-        is_table: false,
-    });
 
-    match plan {
-        Plan::Select(select_plan) => {
-            let mut metadata = new_subquery_translate_ctx(program, select_plan, t_ctx)?;
-            emit_query(program, select_plan, &mut metadata)?;
+        match plan {
+            Plan::Select(select_plan) => {
+                let mut metadata = new_subquery_translate_ctx(program, select_plan, t_ctx)?;
+                emit_query(program, select_plan, &mut metadata)?;
+            }
+            Plan::CompoundSelect { .. } => {
+                emit_compound_subquery(program, plan, &t_ctx.resolver)?;
+            }
+            Plan::RecursiveCte(_) => {
+                unreachable!(
+                    "recursive CTEs require table-backed materialization for indexed access"
+                )
+            }
+            Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
+            }
         }
-        Plan::CompoundSelect { .. } => {
-            emit_compound_subquery(program, plan, &t_ctx.resolver)?;
-        }
-        Plan::RecursiveCte(_) => {
-            unreachable!("recursive CTEs require table-backed materialization for indexed access")
-        }
-        Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
-        }
-    }
-
-    if let Some(build_end) = build_end {
-        program.preassign_label_to_next_insn(build_end);
-    }
-
-    Ok(())
+        Ok(())
+    }))
 }
 
 #[inline(never)]
@@ -2042,75 +2025,57 @@ fn emit_materialized_subquery_table(
     // A correlated parent query can reach this code more than once.
     // SQLite keeps an uncorrelated FROM source for the full statement, and
     // fills it in a subroutine that later references of a CTE call too.
-    let fill_subroutine = if plan_is_correlated(plan) {
+    let correlated = plan_is_correlated(plan);
+    let mut fill = |cx: &mut Scope<'_>| -> Result<()> {
+        let program = cx.seam_program();
+        // Open the ephemeral table
+        program.emit_insn(Insn::OpenEphemeral {
+            cursor_id,
+            is_table: true,
+        });
+
+        // Set the query destination to write to the ephemeral table
+        if let Some(dest) = plan.select_query_destination_mut() {
+            *dest = QueryDestination::EphemeralTable {
+                cursor_id,
+                table: ephemeral_table.clone(),
+                rowid_mode: EphemeralRowidMode::Auto,
+            };
+        }
+
+        // Emit the subquery - it will insert rows into the ephemeral table
+        match plan {
+            Plan::Select(select_plan) => {
+                let mut metadata = new_subquery_translate_ctx(program, select_plan, t_ctx)?;
+                emit_query(program, select_plan, &mut metadata)?;
+            }
+            Plan::CompoundSelect { .. } => {
+                emit_compound_subquery(program, plan, &t_ctx.resolver)?;
+            }
+            Plan::RecursiveCte(recursive_cte) => {
+                super::recursive_cte::emit_recursive_cte(program, &t_ctx.resolver, recursive_cte)?;
+            }
+            Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
+            }
+        }
+        Ok(())
+    };
+    let mut cx = Scope::new(program);
+    let fill_subroutine = if correlated {
+        fill(&mut cx)?;
         None
     } else {
-        let fill_subroutine = Subroutine {
-            label: program.allocate_label(),
-            return_reg: program.alloc_register(),
-        };
-        let fill_end = program.allocate_label();
-        let after_subroutine = program.allocate_label();
-        program.emit_insn(Insn::Gosub {
-            target_pc: fill_subroutine.label,
-            return_reg: fill_subroutine.return_reg,
-        });
-        program.emit_insn(Insn::Goto {
-            target_pc: after_subroutine,
-        });
-        program.preassign_label_to_next_insn(fill_subroutine.label);
-        program.emit_insn(Insn::Once {
-            target_pc_when_reentered: fill_end,
-        });
-        Some((fill_subroutine, fill_end, after_subroutine))
+        let (filled, fill_subroutine) = cx.run(FillOnceBody::new(fill));
+        filled?;
+        Some(fill_subroutine)
     };
 
-    // Open the ephemeral table
-    program.emit_insn(Insn::OpenEphemeral {
-        cursor_id,
-        is_table: true,
-    });
-
-    // Set the query destination to write to the ephemeral table
-    if let Some(dest) = plan.select_query_destination_mut() {
-        *dest = QueryDestination::EphemeralTable {
-            cursor_id,
-            table: ephemeral_table.clone(),
-            rowid_mode: EphemeralRowidMode::Auto,
-        };
-    }
-
-    // Emit the subquery - it will insert rows into the ephemeral table
-    match plan {
-        Plan::Select(select_plan) => {
-            let mut metadata = new_subquery_translate_ctx(program, select_plan, t_ctx)?;
-            emit_query(program, select_plan, &mut metadata)?;
-        }
-        Plan::CompoundSelect { .. } => {
-            emit_compound_subquery(program, plan, &t_ctx.resolver)?;
-        }
-        Plan::RecursiveCte(recursive_cte) => {
-            super::recursive_cte::emit_recursive_cte(program, &t_ctx.resolver, recursive_cte)?;
-        }
-        Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("DELETE/UPDATE plans cannot be FROM clause subqueries")
-        }
-    }
-
-    if let Some((fill_subroutine, fill_end, after_subroutine)) = fill_subroutine {
-        program.preassign_label_to_next_insn(fill_end);
-        program.emit_insn(Insn::Return {
-            return_reg: fill_subroutine.return_reg,
-            can_fallthrough: false,
-        });
-        program.preassign_label_to_next_insn(after_subroutine);
-    }
-
-    let shared_table = fill_subroutine.map(|(fill_subroutine, _, _)| MaterializedCteInfo {
+    let shared_table = fill_subroutine.map(|fill_subroutine| MaterializedCteInfo {
         cursor_id,
         table: ephemeral_table,
         num_columns: columns.len(),
-        fill_subroutine,
+        fill_subroutine: fill_subroutine.stored(),
     });
     Ok((result_columns_start_reg, cursor_id, shared_table))
 }
@@ -2190,15 +2155,7 @@ pub fn emit_non_from_clause_subquery(
             }
         }
 
-        let label_skip_after_first_run = if !is_correlated {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::Once {
-                target_pc_when_reentered: label,
-            });
-            Some(label)
-        } else {
-            None
-        };
+        let first_run = (!is_correlated).then_some(SkipAfterFirstRun);
 
         // Helper closure to emit a select plan (simple or compound). The
         // closure captures `resolver` and `plan` from the enclosing scope; only `program` is passed explicitly so
@@ -2223,68 +2180,60 @@ pub fn emit_non_from_clause_subquery(
             }
         };
 
-        let subroutine = if is_correlated || !matches!(query_type, SubqueryType::In { .. }) {
-            let subroutine = Subroutine {
-                label: program.allocate_label(),
-                return_reg: program.alloc_register(),
-            };
-            program.emit_insn(Insn::BeginSubrtn {
-                dest: subroutine.return_reg,
-                dest_end: None,
-            });
-            program.preassign_label_to_next_insn(subroutine.label);
-            Some(subroutine)
-        } else {
-            None
-        };
-        match query_type {
-            SubqueryType::Exists { result_reg, .. } => {
-                program.emit_insn(Insn::Integer {
-                    value: 0,
-                    dest: *result_reg,
-                });
-            }
-            SubqueryType::In { cursor_id, .. } => {
-                program.emit_insn(Insn::OpenEphemeral {
-                    cursor_id: *cursor_id,
-                    is_table: false,
-                });
-            }
-            SubqueryType::RowValue {
-                result_reg_start,
-                num_regs,
-                row_count_reg,
-                ..
-            } => {
-                for result_reg in *result_reg_start..*result_reg_start + *num_regs {
-                    program.emit_insn(Insn::Null {
-                        dest: result_reg,
-                        dest_end: None,
-                    });
-                }
-                if let Some(row_count_reg) = *row_count_reg {
+        let in_subroutine = is_correlated || !matches!(query_type, SubqueryType::In { .. });
+        let pops_explain = !matches!(query_type, SubqueryType::Exists { .. });
+        let body = move |program: &mut ProgramBuilder| -> Result<()> {
+            match query_type {
+                SubqueryType::Exists { result_reg, .. } => {
                     program.emit_insn(Insn::Integer {
                         value: 0,
-                        dest: row_count_reg,
+                        dest: *result_reg,
                     });
                 }
+                SubqueryType::In { cursor_id, .. } => {
+                    program.emit_insn(Insn::OpenEphemeral {
+                        cursor_id: *cursor_id,
+                        is_table: false,
+                    });
+                }
+                SubqueryType::RowValue {
+                    result_reg_start,
+                    num_regs,
+                    row_count_reg,
+                    ..
+                } => {
+                    for result_reg in *result_reg_start..*result_reg_start + *num_regs {
+                        program.emit_insn(Insn::Null {
+                            dest: result_reg,
+                            dest_end: None,
+                        });
+                    }
+                    if let Some(row_count_reg) = *row_count_reg {
+                        program.emit_insn(Insn::Integer {
+                            value: 0,
+                            dest: row_count_reg,
+                        });
+                    }
+                }
             }
-        }
-        emit_plan(program)?;
-        if let Some(subroutine) = subroutine {
-            program.emit_insn(Insn::Return {
-                return_reg: subroutine.return_reg,
-                can_fallthrough: true,
-            });
-        }
-        // Pop the parent explain for LIST/SCALAR SUBQUERY annotations.
-        if !matches!(query_type, SubqueryType::Exists { .. }) {
-            program.pop_current_parent_explain();
-        }
-        if let Some(label) = label_skip_after_first_run {
-            program.preassign_label_to_next_insn(label);
-        }
-        Ok(subroutine)
+            emit_plan(program)
+        };
+        let subroutine = Scope::new(program).run(first_run.over(|cx| -> Result<Option<Sub>> {
+            let subroutine = if in_subroutine {
+                let subroutine = cx.run(DeclareSub);
+                cx.run(subroutine.body(Entry::RunsInPlaceFirst, |cx| body(cx.seam_program())))?;
+                Some(subroutine)
+            } else {
+                body(cx.seam_program())?;
+                None
+            };
+            // Pop the parent explain for LIST/SCALAR SUBQUERY annotations.
+            if pops_explain {
+                cx.seam_program().pop_current_parent_explain();
+            }
+            Ok(subroutine)
+        }))?;
+        Ok(subroutine.map(Sub::stored))
     })
 }
 

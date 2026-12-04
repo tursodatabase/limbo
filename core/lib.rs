@@ -72,6 +72,7 @@ mod info;
 mod json;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod numeric;
+mod ops;
 mod parameters;
 #[cfg(feature = "percentile")]
 mod percentile;
@@ -194,6 +195,7 @@ pub use numeric::{
     double::Double,
     Numeric,
 };
+pub use ops::{rowid_watermark, table_rows, NewVal, Scope};
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
 pub use security::roles::SessionRole;
 pub use statement::{
