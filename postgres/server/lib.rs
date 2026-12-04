@@ -1740,10 +1740,10 @@ mod tests {
                 b"\0\0\0\x011",
                 b"\0\0\0\x011",
             ),
-            // json_each() returns the text of a member, which is not a number.
+            // json_each() returns each member as a json value.
             (
                 "SELECT value FROM json_each('{\"a\":\"s\"}')",
-                Type::TEXT,
+                Type::JSON,
                 b"\0\0\0\x03\"s\"",
                 b"\0\0\0\x03\"s\"",
             ),

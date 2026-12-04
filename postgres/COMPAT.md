@@ -319,9 +319,7 @@ float4, any float8 makes a float8, and `avg` is a float8. `||` with a text, `con
 `concat_ws` and `format` write a float with the output of its type, and a `CASE`
 gives its results their common type. Still different from PostgreSQL: the
 result of other functions of a float has no registered type and is written as
-a plain REAL (`abs('-Infinity'::float8)` is `inf`), a column of a UNION has the
-type of its first SELECT (a UNION of a float4 and a float8 keeps the digits of
-the float4), and an overflow in a function gives an infinity where PostgreSQL
+a plain REAL (`abs('-Infinity'::float8)` is `inf`), and an overflow in a function gives an infinity where PostgreSQL
 fails with 22003. `sqrt` of a negative number is NaN where PostgreSQL fails with
 2201F, and `round` rounds half away from zero. A float in an array is written
 as the engine writes a REAL (`{inf,0.0}`, and a float4 with the digits of a
@@ -387,8 +385,8 @@ for another time zone, in the `TimeZone` startup parameter or in `options`
 such as `UTC`, `Etc/UTC`, `GMT` and `+00`. Like PostgreSQL, tursopg refuses the
 comparison in a generated column, an index expression and a partial index WHERE
 (42P17, because PostgreSQL's comparison functions of the two types are not
-IMMUTABLE); a CHECK constraint and a DEFAULT allow it. A CASE, coalesce, UNION,
-`JOIN ... USING` or NATURAL JOIN of the two is still refused.
+IMMUTABLE); a CHECK constraint and a DEFAULT allow it. A `JOIN ... USING` or NATURAL JOIN of the two is still refused. A CASE, coalesce, `greatest`, `least`, UNION,
+INTERSECT, EXCEPT or VALUES of the two gives a timestamptz, as in PostgreSQL.
 The error is `cannot compare type x with type y` with SQLSTATE 0A000. A pair
 that `pg_operator` has no comparison for, such as a `timestamptz` with a
 `varchar(n)`, fails with 42883 before this check, as in PostgreSQL. It covers `=`, `<`,
@@ -396,8 +394,8 @@ that `pg_operator` has no comparison for, such as a `timestamptz` with a
 `CASE x WHEN`, `NULLIF`, `min` and `max`, and joins, with or without an index.
 Not refused yet, and compared as stored: a join with a VALUES list in FROM or
 in a CTE, such as `WITH v(x) AS (VALUES (ts)) SELECT * FROM t, v WHERE d = x`.
-The same two types in
-one result column fail the same way: in UNION, UNION ALL, INTERSECT and EXCEPT,
+Other pairs that tursopg refuses to compare, such as a date and a
+timestamp, fail the same way in one result column: in UNION, UNION ALL, INTERSECT and EXCEPT,
 also with a VALUES part such as `SELECT d FROM t UNION ALL VALUES (CAST('2024-01-05' AS timestamp))`, a
 multi-row VALUES that is not the row source of an INSERT, a recursive CTE with
 UNION or UNION ALL, the results of CASE, `coalesce`, `ifnull` and `iif`, and `lag` and `lead`

@@ -939,7 +939,6 @@ expect {
     2026-02-01 00:00:00
 }
 
-@compat-gap "operator:timestamp UNION timestamptz"
 @setup datetime-compare-ts-tz
 test datetime-result-union {
     SELECT ts FROM a UNION SELECT tz FROM b ORDER BY 1;
@@ -948,10 +947,6 @@ expect {
     2024-01-05 09:00:00+00
     2024-01-05 10:00:00+00
     2024-01-05 11:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp with type timestamptz
 }
 
 @compat-gap "operator:timestamp JOIN USING timestamptz"

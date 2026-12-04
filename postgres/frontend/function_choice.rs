@@ -548,7 +548,12 @@ fn common_type_choice(name: &str, args: Vec<OperandType>) -> Result<FunctionChoi
     };
     let casts_to_common = |arg: &OperandType| match common {
         "float4" | "float8" => matches!(registered_number(arg), Some("numeric")),
-        _ => crate::operators::is_string_operand(arg),
+        _ => {
+            matches!(arg, OperandType::StringLiteral(_))
+                || crate::operators::is_string_operand(arg)
+                || matches!(arg, OperandType::Registered(ty)
+                    if ty.array_dimensions == 0 && !ty.name.eq_ignore_ascii_case(common))
+        }
     };
     Ok(FunctionChoice::Chosen(ChosenFunction {
         function: None,

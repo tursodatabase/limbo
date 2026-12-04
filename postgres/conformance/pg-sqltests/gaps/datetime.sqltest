@@ -337,7 +337,6 @@ expect {
 expect @tursopg error {}
 
 # The common type of timestamptz and timestamp is timestamptz.
-@compat-gap "cast:timestamp -> timestamptz"
 test coalesce-timestamptz-timestamp {
     CREATE TABLE t (id int, tstz timestamptz, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-01 10:00+02', '2026-01-01 08:00'), (2, '2026-01-01 10:00Z', '2026-01-01 09:00');
@@ -347,12 +346,7 @@ expect {
     2026-01-01 08:00:00+00
     2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type timestamp
-}
 
-@compat-gap "cast:timestamp -> timestamptz"
 test case-timestamptz-timestamp {
     CREATE TABLE t (id int, tstz timestamptz, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-01 10:00+02', '2026-01-01 08:00'), (2, '2026-01-01 10:00Z', '2026-01-01 09:00');
@@ -361,10 +355,6 @@ test case-timestamptz-timestamp {
 expect {
     2026-01-01 08:00:00+00
     2026-01-01 09:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type timestamp
 }
 
 test avg-timestamptz {

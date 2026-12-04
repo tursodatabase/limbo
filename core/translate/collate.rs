@@ -501,6 +501,7 @@ pub fn in_subquery_collation(
             .catalog
             .dialect
             .compares_timestamp_with_timestamptz(),
+        false,
     )?;
     check_in_subquery_operator(
         lhs,
@@ -605,6 +606,35 @@ pub fn compound_column_collation(
     first_collation(compound_result_column_exprs(arms, column, resolver))
 }
 
+/// The type that the dialect gives `inputs` together: the common type of the
+/// first and second input, of that type and the third, and so on, where
+/// `construct` names the construct that joins input `index` to the ones before
+/// it. An input with no type takes the type of the next one. None when the
+/// dialect gives no type.
+fn fold_common_type(
+    dialect: &dyn Dialect,
+    inputs: &[OperandType],
+    construct: impl Fn(usize) -> &'static str,
+) -> Result<Option<ast::Type>> {
+    let mut common: Option<ast::Type> = None;
+    let mut current = inputs[0].clone();
+    for (index, next) in inputs.iter().enumerate().skip(1) {
+        match dialect
+            .choose_common_type(construct(index), &|| vec![current.clone(), next.clone()])?
+        {
+            Some(ty) => {
+                current = OperandType::Registered(ty.clone());
+                common = Some(ty);
+            }
+            None if matches!(current, OperandType::Untyped | OperandType::Unnamed) => {
+                current = next.clone();
+            }
+            None => {}
+        }
+    }
+    Ok(common)
+}
+
 /// Casts each result column of the SELECTs of a compound query to the type that
 /// the dialect gives its values, as PostgreSQL does for the columns of a
 /// UNION, INTERSECT and EXCEPT: it asks for the common type of the first and
@@ -635,26 +665,12 @@ pub fn cast_compound_columns(
                 common_type_input(&select.result_columns[column].expr, &context.type_env())
             })
             .collect();
-        let mut common: Option<ast::Type> = None;
-        let mut current = inputs[0].clone();
-        for (index, next) in inputs.iter().enumerate().skip(1) {
-            let construct = match left[index - 1].1 {
-                ast::CompoundOperator::Union | ast::CompoundOperator::UnionAll => "UNION",
-                ast::CompoundOperator::Intersect => "INTERSECT",
-                ast::CompoundOperator::Except => "EXCEPT",
-            };
-            match dialect.choose_common_type(construct, &|| vec![current.clone(), next.clone()])? {
-                Some(ty) => {
-                    current = OperandType::Registered(ty.clone());
-                    common = Some(ty);
-                }
-                None if matches!(current, OperandType::Untyped | OperandType::Unnamed) => {
-                    current = next.clone();
-                }
-                None => {}
-            }
-        }
-        let Some(ty) = common else {
+        let construct = |index: usize| match left[index - 1].1 {
+            ast::CompoundOperator::Union | ast::CompoundOperator::UnionAll => "UNION",
+            ast::CompoundOperator::Intersect => "INTERSECT",
+            ast::CompoundOperator::Except => "EXCEPT",
+        };
+        let Some(ty) = fold_common_type(dialect, &inputs, construct)? else {
             continue;
         };
         for select in left
@@ -672,6 +688,43 @@ pub fn cast_compound_columns(
             let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
             *expr = Expr::Cast {
                 expr: Box::new(value),
+                type_name: Some(ty.clone()),
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Casts the values of each column of a VALUES list to the type that the
+/// dialect gives them together, as PostgreSQL gives a column of VALUES the
+/// common type of its rows: it asks for the common type of the first and second
+/// row, of that type and the third, and so on. A dialect that gives none
+/// leaves the values as they are.
+#[allow(clippy::vec_box)]
+pub fn cast_values_columns(
+    values: &mut [Vec<Box<Expr>>],
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<()> {
+    let dialect = resolver.catalog.dialect.as_ref();
+    let columns = values.first().map_or(0, Vec::len);
+    let context = ExprContext::new(Some(table_references), resolver);
+    for column in 0..columns {
+        let inputs: Vec<OperandType> = values
+            .iter()
+            .filter_map(|row| row.get(column))
+            .map(|value| common_type_input(value, &context.type_env()))
+            .collect();
+        let Some(ty) = fold_common_type(dialect, &inputs, |_| "VALUES")? else {
+            continue;
+        };
+        for row in values.iter_mut() {
+            let Some(value) = row.get_mut(column) else {
+                continue;
+            };
+            let inner = std::mem::replace(&mut **value, Expr::Literal(ast::Literal::Null));
+            **value = Expr::Cast {
+                expr: Box::new(inner),
                 type_name: Some(ty.clone()),
             };
         }
@@ -1028,18 +1081,23 @@ fn check_type_accepts_collate(ty: &ExprType, schema: &Schema) -> Result<()> {
 /// index seek, a hash join key or an ephemeral index key is refused like the
 /// one compiled as written. A custom type compared with a built-in type or an
 /// untyped literal is not checked here.
+/// `casts_are_applied` tells whether the place that compares applies the casts of
+/// the dialect's operator to its operands: a comparison and the results of a
+/// construct do, and the items of an IN list and the values of an IN subquery do not yet.
 fn check_comparable(
     a: &ExprType,
     b: &ExprType,
     schema: &Schema,
     dialect: &dyn Dialect,
     allow_timestamp_with_timestamptz: bool,
+    casts_are_applied: bool,
 ) -> Result<()> {
     // Two arrays compare element by element, so their elements must compare.
     // PostgreSQL has no array operator for timestamp[] with timestamptz[], so
     // that pair stays refused.
     if let (ExprType::Array { element: x, .. }, ExprType::Array { element: y, .. }) = (a, b) {
-        return check_comparable(x, y, schema, dialect, false).map_err(|_| cannot_compare(a, b));
+        return check_comparable(x, y, schema, dialect, false, false)
+            .map_err(|_| cannot_compare(a, b));
     }
     let (ExprType::Custom { type_def: x, .. }, ExprType::Custom { type_def: y, .. }) = (a, b)
     else {
@@ -1048,14 +1106,21 @@ fn check_comparable(
     let (Some(x), Some(y)) = (schema.without_domains(x)?, schema.without_domains(y)?) else {
         return Ok(());
     };
-    if allow_timestamp_with_timestamptz && timestamp_compared_with_timestamptz(&x, &y) {
+    if timestamp_compared_with_timestamptz(&x, &y) {
+        return if allow_timestamp_with_timestamptz {
+            Ok(())
+        } else {
+            Err(cannot_compare(a, b))
+        };
+    }
+    if same_type_def(&x, &y) {
         return Ok(());
     }
-    if same_type_def(&x, &y) || x.is_storage_class_type() || y.is_storage_class_type() {
-        return Ok(());
-    }
-    if dialect_casts_to_compare(dialect, &x, &y) {
-        return Err(cannot_compare(a, b));
+    match dialect_comparison(dialect, &x, &y)? {
+        DialectComparison::HasOperator => return Ok(()),
+        DialectComparison::CastsOperands if casts_are_applied => return Ok(()),
+        DialectComparison::CastsOperands => return Err(cannot_compare(a, b)),
+        DialectComparison::LeftToTheEngine => {}
     }
     if !(x.changes_stored_value() || y.changes_stored_value()) {
         return Ok(());
@@ -1068,19 +1133,44 @@ fn check_comparable(
     Err(cannot_compare(a, b))
 }
 
-/// Whether the dialect's operator for comparing values of `x` with values of
-/// `y` casts an operand first. The engine compares the stored forms as they
-/// are, so a comparison that does not apply the cast gives a wrong answer.
-fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> bool {
+/// What the dialect's `=` does for values of `x` and `y`. A dialect that has
+/// no operator for them gives its own error.
+enum DialectComparison {
+    /// An operator takes both types as they are.
+    HasOperator,
+    /// The operator casts an operand first. The engine compares the stored
+    /// forms as they are, so a comparison that does not apply the cast gives
+    /// a wrong answer.
+    CastsOperands,
+    LeftToTheEngine,
+}
+
+fn dialect_comparison(
+    dialect: &dyn Dialect,
+    x: &TypeDef,
+    y: &TypeDef,
+) -> Result<DialectComparison> {
     let operand = |ty: &TypeDef| {
-        OperandType::Registered(crate::ast::Type {
+        let named = crate::ast::Type {
             name: ty.name.clone(),
             size: None,
             array_dimensions: 0,
-        })
+        };
+        if ty.enum_values().is_some() {
+            OperandType::Enum(named)
+        } else {
+            OperandType::Registered(named)
+        }
     };
-    let choice = dialect.choose_operator("=", &|| vec![operand(x), operand(y)]);
-    matches!(choice, Ok(OperatorChoice::Chosen(chosen)) if chosen.cast_operands.contains(&true))
+    Ok(
+        match dialect.choose_operator("=", &|| vec![operand(x), operand(y)])? {
+            OperatorChoice::Chosen(chosen) if chosen.cast_operands.contains(&true) => {
+                DialectComparison::CastsOperands
+            }
+            OperatorChoice::Chosen(_) => DialectComparison::HasOperator,
+            OperatorChoice::LeftToTheEngine => DialectComparison::LeftToTheEngine,
+        },
+    )
 }
 
 /// FIXME(pg-catalog): HACK. This hand-written pair stands in for pg_operator's
@@ -1091,8 +1181,7 @@ fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> 
 /// soon as a session time zone other than UTC exists (a SET TIME ZONE, or a
 /// TimeZone setting): then a timestamp must be read in that zone before it is
 /// compared. It covers comparisons of the two scalar types only ([check_comparable] with
-/// `allow_timestamp_with_timestamptz`; arrays of them stay refused): a CASE, coalesce or UNION of the two stays refused, since
-/// PostgreSQL's result is a timestamptz, which we would print without `+00`.
+/// `allow_timestamp_with_timestamptz`; arrays of them stay refused).
 /// Delete it when pg_operator and pg_cast are vendored.
 fn timestamp_compared_with_timestamptz(x: &TypeDef, y: &TypeDef) -> bool {
     let is = |ty: &TypeDef, name: &str| ty.name.eq_ignore_ascii_case(name);
@@ -1188,6 +1277,7 @@ fn check_comparable_exprs(
         lhs_context.schema(),
         lhs_context.catalog().dialect.as_ref(),
         lhs_context.compares_timestamp_with_timestamptz(),
+        true,
     )
 }
 
@@ -1206,6 +1296,7 @@ fn check_in_list_comparable(
             context.schema(),
             context.catalog().dialect.as_ref(),
             context.compares_timestamp_with_timestamptz(),
+            false,
         )
     })
 }
@@ -1270,7 +1361,7 @@ fn check_comparable_types<'s>(
             continue;
         }
         for other in &seen {
-            check_comparable(other, &ty, schema, dialect, false)?;
+            check_comparable(other, &ty, schema, dialect, false, true)?;
         }
         seen.push(ty);
     }
