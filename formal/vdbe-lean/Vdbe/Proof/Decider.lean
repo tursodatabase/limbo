@@ -1,5 +1,6 @@
 import Vdbe.Spec.Model
 import Std.Data.HashMap
+import Std.Data.HashSet
 import Std.Data.TreeSet
 
 /-!
@@ -135,13 +136,41 @@ def guardLocs (b : Branch) : List Loc :=
   | .dyn r _ => .reg r :: c ++ w
   | _ => c ++ w
 
-def buildCtx (p : Program) : Ctx := Id.run do
+/-- The cursor flags that need a guard: the flags that a branch condition reads,
+and the flags that a condition of `.when cs l _` reads when `l` is not a cursor
+flag or is in the set. Other cursor flags change no branch and no register,
+because only conditions read a cursor flag. -/
+def liveCur (p : Program) : Std.HashSet Loc := Id.run do
+  let mut deps : Std.HashMap Loc (Array Loc) := {}
+  let mut work : Array Loc := #[]
+  for bs in p.code do
+    for b in bs do
+      if let some l := b.cond.loc then work := work.push l
+      for o in b.ops do
+        if let .when cs l _ := o then
+          let ls := cs.filterMap (·.loc)
+          if l matches .cur _ _ then deps := deps.insert l ((deps.getD l #[]) ++ ls)
+          else work := work ++ ls
+  let mut live : Std.HashSet Loc := {}
+  while h : work.size > 0 do
+    let l := work[work.size - 1]
+    work := work.pop
+    if !live.contains l then
+      live := live.insert l
+      work := work ++ deps.getD l #[]
+  return live
+
+/-- The context of `p`. With `cur := false` it has no cursor flags: a search
+with it is fast for a program with many cursors, and it is enough when no
+proof needs a cursor flag. -/
+def buildCtx (p : Program) (cur : Bool := true) : Ctx := Id.run do
+  let live := if cur then liveCur p else {}
   let mut guards : Array Loc := #[]
   let mut gidx : Std.HashMap Loc Nat := {}
   for bs in p.code do
     for b in bs do
       for l in guardLocs b do
-        if !gidx.contains l then
+        if (!(l matches .cur _ _) || live.contains l) && !gidx.contains l then
           gidx := gidx.insert l guards.size
           guards := guards.push l
   let mut vals : Array (Array AV) := Array.replicate guards.size #[.undef, .any]
@@ -1051,13 +1080,9 @@ def checkHaltAll (p : Program) : Bool := tiers.any (checkHaltWith Branch.fuel p)
 /-- The relaxed termination decider: `true` means `HaltsOut p`. -/
 def checkHaltOutAll (p : Program) : Bool := tiers.any (checkHaltWith Branch.fuelOut p)
 
-/-- The search with a fuel budget that all tiers share. It returns the first
-certificate that `checkCert` accepts, else the result of the first search. The
-flag is the result of `checkCert`, so the runner does not check again. The
-result does not depend on the speed of the machine. -/
-def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool × Bool) := tiers) :
+/-- The tiers of `searchAll` with the context `c`. -/
+def searchTiers (c : Ctx) (p : Program) (fuel : Nat) (ts : List (Nat × Bool × Bool)) :
     Except String (Ctx × Inv × Bool) := Id.run do
-  let c := buildCtx p
   let mut left := fuel
   let mut first : Option (Except String (Ctx × Inv × Bool)) := none
   for t in ts do
@@ -1070,6 +1095,25 @@ def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool 
       left := l
       if first.isNone then first := some (.error e)
   return first.getD (.error "no tiers")
+
+/-- The search with a fuel budget that all tiers share. It returns the first
+certificate that `checkCert` accepts, else the result of the first search. The
+flag is the result of `checkCert`, so the runner does not check again. The
+result does not depend on the speed of the machine. When no tier gives a
+certificate, it searches again without cursor flags, with a quarter of the
+fuel. Each guard makes each step more expensive, so a program with thousands of
+cursors can use all the fuel when a proof without the cursor flags is cheap. -/
+def searchAll (p : Program) (fuel : Nat := defaultFuel) (ts : List (Nat × Bool × Bool) := tiers) :
+    Except String (Ctx × Inv × Bool) :=
+  let c := buildCtx p
+  match searchTiers c p fuel ts with
+  | r@(.ok (_, _, true)) => r
+  | r =>
+    let c0 := buildCtx p false
+    if c0.guards.size == c.guards.size then r else
+    match searchTiers c0 p (fuel / 4) ts with
+    | r0@(.ok (_, _, true)) => r0
+    | _ => r
 
 /-- `searchAll` that also looks for a rank certificate with `haltCert`. It
 goes on with the next tiers while `checkRank` rejects. The flag is the result of
