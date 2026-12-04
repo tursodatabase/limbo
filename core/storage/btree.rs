@@ -163,12 +163,46 @@ pub const MAX_SIBLING_PAGES_TO_BALANCE: usize = 3;
 /// We only need maximum 5 pages to balance 3 pages, because we can guarantee that cells from 3 pages will fit in 5 pages.
 pub const MAX_NEW_SIBLING_PAGES_AFTER_BALANCE: usize = 5;
 
-/// Validate cells in a page are in a valid state. Only in debug mode.
-macro_rules! debug_validate_cells {
+/// In debug builds, check a page before Turso changes it. The bytes of the page can come from a
+/// corrupt file, so a problem returns `LimboError::Corrupt`.
+macro_rules! debug_check_page {
     ($page_contents:expr, $usable_space:expr) => {
         #[cfg(debug_assertions)]
         {
-            debug_validate_cells_core($page_contents, $usable_space);
+            validate_page($page_contents, $usable_space)?;
+        }
+    };
+}
+
+/// In debug builds, check the cells of a page after Turso changed it. `$valid_before` tells if
+/// `validate_page` accepted the page before the change. If the page was valid before the change, a
+/// problem is a bug in Turso and the check panics. If not, the problem can come from a corrupt
+/// file and the check returns `LimboError::Corrupt`.
+macro_rules! debug_validate_cells {
+    ($page_contents:expr, $usable_space:expr, $valid_before:expr) => {
+        #[cfg(debug_assertions)]
+        {
+            validate_cells($page_contents, $usable_space).or_else(|err| {
+                turso_assert!(
+                    !$valid_before,
+                    "a change made a valid page invalid",
+                    { "error": err }
+                );
+                Err(err)
+            })?;
+        }
+    };
+}
+
+/// In debug builds, check the cells of a page after Turso changed it, when the caller already
+/// checked each page that the change reads. A problem is a bug in Turso, so the check panics.
+macro_rules! debug_assert_cells {
+    ($page_contents:expr, $usable_space:expr) => {
+        #[cfg(debug_assertions)]
+        {
+            if let Err(err) = validate_cells($page_contents, $usable_space) {
+                turso_assert!(false, "a change made a valid page invalid", { "error": err });
+            }
         }
     };
 }
@@ -4158,24 +4192,15 @@ impl BTreeCursor {
                         let page = page.as_ref().unwrap();
                         self.pager.add_dirty(page)?;
 
-                        #[cfg(debug_assertions)]
-                        let page_type_of_siblings = balance_info.pages_to_balance[0]
-                            .as_ref()
-                            .unwrap()
-                            .get_contents()
-                            .page_type()
-                            .ok();
-
-                        #[cfg(debug_assertions)]
-                        {
-                            let contents = page.get_contents();
-                            debug_validate_cells!(&contents, usable_space);
-                            turso_assert_eq!(contents.page_type().ok(), page_type_of_siblings);
-                        }
+                        // The checks after the balance panic on a problem. Each page that the
+                        // balance reads must be valid before the balance starts, or a corrupt
+                        // file can make these checks panic.
+                        debug_check_page!(&page.get_contents(), usable_space);
                     }
                     // Start balancing.
                     let parent_page = PinGuard::new(self.stack.top_ref().clone());
                     let parent_contents = parent_page.get_contents();
+                    debug_check_page!(parent_contents, usable_space);
 
                     // Pre-compute parent page parameters for faster cell region lookups.
                     // Note: cell_count cannot be pre-computed as it changes during the loop via drop_cell.
@@ -4322,7 +4347,7 @@ impl BTreeCursor {
                         let cell_count = old_page_contents.cell_count();
                         let cell_pointer_array_offset =
                             old_page_contents.cell_pointer_array_offset();
-                        debug_validate_cells!(&old_page_contents, usable_space);
+                        debug_assert_cells!(&old_page_contents, usable_space);
                         for cell_idx in 0..cell_count {
                             let cell_pointer = old_page_contents.read_u16_no_offset(
                                 cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
@@ -5103,7 +5128,7 @@ impl BTreeCursor {
                                 cell_array,
                                 usable_space,
                             )?;
-                            debug_validate_cells!(page_contents, usable_space);
+                            debug_assert_cells!(page_contents, usable_space);
                             tracing::trace!(
                                 "edit_page page={} cells={}",
                                 page.get().id(),
@@ -5334,7 +5359,7 @@ impl BTreeCursor {
         {
             let page = page.as_ref().unwrap();
             let contents = page.get_contents();
-            debug_validate_cells!(contents, usable_space);
+            debug_assert_cells!(contents, usable_space);
             // Cells are distributed in order
             for cell_idx in 0..contents.cell_count() {
                 let (cell_start, cell_len) = contents
@@ -5407,7 +5432,7 @@ impl BTreeCursor {
             if sibling_count_new == 0 {
                 // Balance-shallower case
                 // We need to check data in parent page
-                debug_validate_cells!(parent_contents, usable_space);
+                debug_assert_cells!(parent_contents, usable_space);
 
                 if pages_to_balance_new[0].is_none() {
                     tracing::error!(
@@ -10026,6 +10051,8 @@ fn edit_page(
     cell_array: &CellArray,
     usable_space: usize,
 ) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = validate_page(page, usable_space).is_ok();
     tracing::debug!(
         "edit_page start_old_cells={} start_new_cells={} number_new_cells={} cell_array={}",
         start_old_cells,
@@ -10037,7 +10064,7 @@ fn edit_page(
     let end_new_cells = start_new_cells + number_new_cells;
     let mut count_cells = page.cell_count();
     if start_old_cells < start_new_cells {
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
         let number_to_shift = page_free_array(
             page,
             start_old_cells,
@@ -10048,10 +10075,10 @@ fn edit_page(
         // shift pointers left
         shift_cells_left(page, count_cells, number_to_shift);
         count_cells -= number_to_shift;
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
     }
     if end_new_cells < end_old_cells {
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
         let number_tail_removed = page_free_array(
             page,
             end_new_cells,
@@ -10061,7 +10088,7 @@ fn edit_page(
         )?;
         turso_assert_greater_than_or_equal!(count_cells, number_tail_removed);
         count_cells -= number_tail_removed;
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
     }
     // TODO: make page_free_array defragment, for now I'm lazy so this will work for now.
     let mut defragmented_page = defragment_page_for_insert(page, usable_space, 0)?;
@@ -10079,7 +10106,7 @@ fn edit_page(
         count_cells += count;
     }
     // TODO: overflow cells
-    debug_validate_cells!(defragmented_page.0, usable_space);
+    debug_validate_cells!(defragmented_page.0, usable_space, valid_before);
     for i in 0..defragmented_page.0.overflow_cells.len() {
         let overflow_cell = &defragmented_page.0.overflow_cells[i];
         // cell index in context of new list of cells that should be in the page
@@ -10098,7 +10125,7 @@ fn edit_page(
             }
         }
     }
-    debug_validate_cells!(defragmented_page.0, usable_space);
+    debug_validate_cells!(defragmented_page.0, usable_space, valid_before);
     // TODO: append cells to end
     page_insert_array(
         &mut defragmented_page,
@@ -10108,7 +10135,7 @@ fn edit_page(
         count_cells,
         usable_space,
     )?;
-    debug_validate_cells!(defragmented_page.0, usable_space);
+    debug_validate_cells!(defragmented_page.0, usable_space, valid_before);
     // TODO: noverflow
     page.write_cell_count(number_new_cells as u16);
     Ok(())
@@ -10274,6 +10301,8 @@ fn page_insert_array(
     if count == 0 {
         return Ok(());
     }
+    #[cfg(debug_assertions)]
+    let valid_before = validate_page(page, _usable_space).is_ok();
 
     tracing::debug!(
         "page_insert_array(first={}, count={}, start_insert={}, cell_count={}, page_type={:?})",
@@ -10383,7 +10412,7 @@ fn page_insert_array(
     page.write_cell_content_area(cell_content_area);
     page.write_cell_count((current_cell_count + count) as u16);
 
-    debug_validate_cells!(page, _usable_space);
+    debug_validate_cells!(page, _usable_space, valid_before);
     Ok(())
 }
 
@@ -10579,6 +10608,8 @@ fn defragment_page_fast(
     freeblock_1st: usize,
     freeblock_2nd: usize,
 ) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = validate_page(page, usable_space).is_ok();
     if unlikely(freeblock_1st == 0) {
         return_corrupt!("defragment_page_fast: expected at least one freeblock");
     }
@@ -10693,7 +10724,7 @@ fn defragment_page_fast(
     page.write_cell_content_area(new_cell_content_area);
     page.write_first_freeblock(0);
 
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
 
     Ok(())
 }
@@ -10737,7 +10768,8 @@ fn defragment_page_for_insert(
     ],
 )]
 fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isize) -> Result<()> {
-    debug_validate_cells!(page, usable_space);
+    #[cfg(debug_assertions)]
+    let valid_before = validate_page(page, usable_space).is_ok();
     tracing::debug!("defragment_page (optimized in-place)");
 
     let cell_count = page.cell_count();
@@ -10745,7 +10777,7 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         page.write_cell_content_area(usable_space);
         page.write_first_freeblock(0);
         page.write_fragmented_bytes_count(0);
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
         return Ok(());
     }
 
@@ -10912,45 +10944,8 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     }
 
     process_cells(page, usable_space, &cells)?;
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
     Ok(())
-}
-
-#[cfg(debug_assertions)]
-/// Only enabled in debug mode, where we ensure that all cells are valid.
-fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
-    let pointer_array_end = page.offset() + page.header_size() + 2 * page.cell_count();
-    turso_assert_greater_than_or_equal!(
-        page.cell_content_area() as usize,
-        pointer_array_end,
-        "cell content area overlaps cell pointer array"
-    );
-    for i in 0..page.cell_count() {
-        let (offset, size) = page.cell_get_raw_region(i, usable_space).unwrap();
-        turso_assert_greater_than_or_equal!(
-            offset,
-            pointer_array_end,
-            "cell overlaps cell pointer array",
-            { "idx": i }
-        );
-        let _buf = &page.as_ptr()[offset..offset + size];
-        // E.g. the following table btree cell may just have two bytes:
-        // Payload size 0 (stored as SerialTypeKind::ConstInt0)
-        // Rowid 1 (stored as SerialTypeKind::ConstInt1)
-        turso_assert_greater_than_or_equal!(
-            size, 2,
-            "cell size should be at least 2 bytes",
-            { "idx": i, "offset": offset, "buf": _buf }
-        );
-        if page.is_leaf() {
-            turso_assert!(page.as_ptr()[offset] != 0);
-        }
-        turso_assert_less_than_or_equal!(
-            offset + size,
-            usable_space,
-            "cell spans out of usable space"
-        );
-    }
 }
 
 /// Insert a record into a cell.
@@ -10987,6 +10982,8 @@ fn _insert_into_cell(
     usable_space: usize,
     allow_regular_insert_despite_overflow: bool, // used during balancing to allow regular insert despite overflow cells
 ) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = validate_page(page, usable_space).is_ok();
     turso_assert_less_than_or_equal!(
         cell_idx, page.cell_count() + page.overflow_cells.len(),
         "attempting to add cell to incorrect place",
@@ -11064,7 +11061,7 @@ fn _insert_into_cell(
     // update cell count
     let new_n_cells = (page.cell_count() + 1) as u16;
     page.write_cell_count(new_n_cells);
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
     Ok(())
 }
 
@@ -11545,6 +11542,8 @@ fn delete_may_need_balancing(
     ],
 )]
 fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = validate_page(page, usable_space).is_ok();
     // The cell count comes from the file. If the cell pointer array does not fit in the page,
     // shifting the pointers would copy past the end of the page. Check this before we change
     // the page, as SQLite does when it decodes the page header.
@@ -11572,14 +11571,83 @@ fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Re
         );
     }
 
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
+    Ok(())
+}
+
+/// Checks the cells of the page with `validate_cells`, and checks that the cells, the freeblocks
+/// and the fragmented bytes cover the cell content area exactly once. The debug checks use this
+/// function to decide if a page was valid before a change.
+#[cfg(debug_assertions)]
+fn validate_page(page: &PageContent, usable_space: usize) -> Result<()> {
+    validate_cells(page, usable_space)?;
+    crate::assert_or_bail_corrupt!(
+        page_layout_consistent(page, usable_space, None),
+        "page {}: the cells, the freeblocks and the fragmented bytes do not cover the cell content area exactly once",
+        page.id()
+    );
+    Ok(())
+}
+
+/// Checks that each cell of the page is inside the cell content area and the usable space, and
+/// that the payload size of each cell with a payload is not 0. Returns `LimboError::Corrupt` for
+/// the first problem. Only the debug checks use this function.
+#[cfg(debug_assertions)]
+fn validate_cells(page: &PageContent, usable_space: usize) -> Result<()> {
+    let pointer_array_end = page.offset() + page.header_size() + 2 * page.cell_count();
+    let content_area = page.cell_content_area() as usize;
+    if content_area < pointer_array_end {
+        return_corrupt!(
+            "page {}: cell content area {content_area} overlaps the cell pointer array, which ends at {pointer_array_end}",
+            page.id()
+        );
+    }
+    // A record has a header of at least one byte, so a payload size of 0 is not possible. A
+    // balance copies the payload of an index interior cell into a leaf, so check it here too.
+    let payload_size_offset = match page.page_type()? {
+        PageType::TableLeaf | PageType::IndexLeaf => Some(0),
+        PageType::IndexInterior => Some(4),
+        PageType::TableInterior => None,
+    };
+    let buf = page.as_ptr();
+    for i in 0..page.cell_count() {
+        let (offset, size) = page.cell_get_raw_region(i, usable_space)?;
+        if offset < pointer_array_end {
+            return_corrupt!(
+                "page {}: cell {i} at offset {offset} overlaps the cell pointer array, which ends at {pointer_array_end}",
+                page.id()
+            );
+        }
+        if offset + size > usable_space {
+            return_corrupt!(
+                "page {}: cell {i} at offset {offset} with size {size} ends after usable space {usable_space}",
+                page.id()
+            );
+        }
+        // Each cell has at least a one-byte varint and one more byte.
+        if size < 2 {
+            return_corrupt!(
+                "page {}: cell {i} at offset {offset} has size {size}, less than 2",
+                page.id()
+            );
+        }
+        if let Some(payload_size_offset) = payload_size_offset {
+            if buf.get(offset + payload_size_offset) == Some(&0) {
+                return_corrupt!(
+                    "page {}: cell {i} at offset {offset} has payload size 0",
+                    page.id()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
 /// Returns true when the cells, the freeblocks, the fragmented bytes and `extra_cell` (a region
 /// that a caller allocated but did not yet add to the cell pointer array) cover each byte from
-/// the cell content area to `usable_space` exactly once. Only the specs use this function.
-#[cfg(anodized_panic)]
+/// the cell content area to `usable_space` exactly once. The specs and `validate_page` use this
+/// function.
+#[cfg(any(debug_assertions, anodized_panic))]
 fn page_layout_consistent(
     page: &PageContent,
     usable_space: usize,
@@ -12082,7 +12150,7 @@ mod tests {
         let mut previous_key = None;
         let mut valid = true;
         let mut depth = None;
-        debug_validate_cells!(contents, pager.usable_space());
+        debug_assert_cells!(contents, pager.usable_space());
         let mut child_pages = Vec::new();
         for cell_idx in 0..contents.cell_count() {
             let cell = contents.cell_get(cell_idx, cursor.usable_space()).unwrap();
@@ -15484,7 +15552,7 @@ mod tests {
                 cells_cloned.push(buf[start..start + len].to_vec());
             }
 
-            debug_validate_cells!(contents, pager.usable_space());
+            debug_assert_cells!(contents, pager.usable_space());
 
             // now free a prefix or suffix of cells added
             let cells_before_free = contents.cell_count();
@@ -15504,8 +15572,7 @@ mod tests {
 
             assert_eq!(removed, size);
             assert_eq!(contents.cell_count(), cells_before_free - size);
-            #[cfg(debug_assertions)]
-            debug_validate_cells_core(contents, pager.usable_space());
+            debug_assert_cells!(contents, pager.usable_space());
             // check cells are correct
             let mut cell_idx_cloned = if prefix { size } else { 0 };
             for cell_idx in 0..contents.cell_count() {
