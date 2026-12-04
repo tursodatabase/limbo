@@ -182,7 +182,7 @@ macro_rules! define_walk_expr {
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
-                            | ast::Expr::Variable(_)
+                            | ast::Expr::Parameter(_)
                             | ast::Expr::Register { .. }
                             | ast::Expr::AggregateOfEnclosingQuery { .. }
                             | ast::Expr::Default => {}
@@ -378,10 +378,12 @@ pub(super) fn expr_contains_function(
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => resolver.resolve_function(name.as_str(), args.len())?,
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => resolver.resolve_function(name.as_str(), 0)?,
             _ => None,
         };

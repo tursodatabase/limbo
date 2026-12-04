@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::dialect::Dialect;
+use turso_core::dialect::{Dialect, DialectChecks};
 use turso_core::{
     ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole, IO,
 };
@@ -36,6 +36,10 @@ impl Dialect for CustomTypesDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
@@ -109,7 +113,7 @@ fn a_database_with_custom_types_is_refused() {
     let cases = [
         (
             "builtin_type.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, n smallint) STRICT",
             "column t.n has a custom type",
         ),
         (

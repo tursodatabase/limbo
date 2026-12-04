@@ -19,23 +19,22 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_full_record, emit_cdc_insns,
-            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
-            emit_index_column_value_old_image, emit_make_record,
+            delete::emit_replace_delete, emit_cdc_autocommit_commit, emit_cdc_full_record,
+            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
+            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            bind_stored_self_reference, emit_constraint_values_decode, emit_dml_expr_index_value,
-            emit_returning_results, emit_returning_scan_back, emit_table_column,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, NoConstantOptReason,
-            ReturningBufferCtx, SelfReference, WalkControl,
+            emit_constraint_values_decode, emit_dml_partial_index_where, emit_returning_results,
+            emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
-            emit_fk_update_parent_actions, fire_fk_update_actions, ForeignKeyActions,
+            emit_fk_update_parent_actions, fire_fk_update_actions,
         },
         insert::format_unique_violation_desc,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
@@ -107,14 +106,6 @@ pub fn emit_program_for_update(
     let mut update_loop = open_update_loop(connection, resolver, program, &mut plan)?;
 
     // Emit update instructions
-    turso_assert!(
-        plan.set_clauses.iter().all(|set_clause| {
-            set_clause.update_from_result.as_ref().is_none_or(|result| {
-                matches!(result.as_ref(), ast::Expr::Column { .. })
-            })
-        }),
-        "materialized UPDATE set clauses must stay attached to their original clause and read from scratch-table columns"
-    );
     emit_update_insns(
         connection,
         &mut update_loop.write_phase_tables,
@@ -521,22 +512,7 @@ fn prepare_update_write_phase(
     };
 
     let write_set_plan = plan.write_set_plan.take();
-    // The write set select reads the FROM tables, which the write phase no
-    // longer has, so the SET expressions are typed against its tables.
-    let tables_read_by_set_expressions = write_set_plan
-        .as_ref()
-        .map_or(&target_tables, |plan| &plan.select.table_references);
-    let target_is_strict = matches!(&target_table.table, Table::BTree(btree) if btree.is_strict);
-    let set_value_sources = if target_is_strict {
-        set_value_sources(
-            target_table.table.columns().len(),
-            tables_read_by_set_expressions,
-            plan.set_clauses.iter().map(|c| (c.column_index, &*c.expr)),
-            resolver,
-        )
-    } else {
-        Vec::new()
-    };
+    let set_value_sources = std::mem::take(&mut plan.set_value_sources);
     let temp_cursor_id = match write_set_plan.as_ref() {
         Some(plan) => {
             let QueryDestination::EphemeralTable { cursor_id, .. } = &plan.select.query_destination
@@ -770,130 +746,6 @@ fn update_trigger_context(
     }
 }
 
-/// Emit the delete half of `OR REPLACE` conflict resolution during an UPDATE.
-///
-/// When the new image of the row being updated would violate a UNIQUE or
-/// PRIMARY KEY constraint and `OR REPLACE` is in effect, the existing
-/// conflicting row (identified by `conflicting_rowid_reg`) must be removed
-/// before the UPDATE can proceed. This function emits that delete:
-/// it removes every index entry belonging to the conflicting row from
-/// `all_index_cursors`, deletes the btree row itself, and — when foreign
-/// keys are enabled — prepares and fires the appropriate FK actions and
-/// child-FK counter decrements. `recheck_after_replace_reg`, when provided,
-/// is set to 1 after the delete.
-#[allow(clippy::too_many_arguments)]
-fn emit_replace_delete<'a>(
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    table_references: &mut TableReferences,
-    target_table: &Arc<JoinedTable>,
-    target_table_cursor_id: usize,
-    all_index_cursors: &[(Arc<Index>, usize)],
-    conflicting_rowid_reg: usize,
-    recheck_after_replace_reg: Option<usize>,
-    update_namespace: NamespaceRef,
-    t_ctx: &mut TranslateCtx<'a>,
-) -> crate::Result<()> {
-    let update_database_id = update_namespace.database_id;
-    let table_name = target_table.table.legacy_name();
-    let internal_id = target_table.internal_id;
-    let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        ForeignKeyActions::prepare_fk_delete_actions(
-            program,
-            &mut t_ctx.resolver,
-            &table_name,
-            target_table_cursor_id,
-            conflicting_rowid_reg,
-            update_namespace,
-        )?
-    } else {
-        ForeignKeyActions::default()
-    };
-
-    for (other_index, other_idx_cursor_id) in all_index_cursors {
-        let skip_delete_label = emit_partial_index_where_old_image(
-            program,
-            &t_ctx.resolver,
-            table_references,
-            target_table_cursor_id,
-            internal_id,
-            other_index,
-        )?
-        .map(|where_reg| {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::IfNot {
-                reg: where_reg,
-                target_pc: label,
-                jump_if_null: true,
-            });
-            label
-        });
-        let other_num_regs = other_index.columns.len() + 1;
-        let other_start_reg = program.alloc_registers(other_num_regs);
-
-        for (reg_offset, column_index) in other_index.columns.iter().enumerate() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                target_table_cursor_id,
-                internal_id,
-                column_index,
-                other_start_reg + reg_offset,
-            )?;
-        }
-
-        program.emit_insn(Insn::Copy {
-            src_reg: conflicting_rowid_reg,
-            dst_reg: other_start_reg + other_num_regs - 1,
-            extra_amount: 0,
-        });
-
-        program.emit_insn(Insn::IdxDelete {
-            start_reg: other_start_reg,
-            num_regs: other_num_regs,
-            cursor_id: *other_idx_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        });
-        if let Some(label) = skip_delete_label {
-            program.preassign_label_to_next_insn(label);
-        }
-    }
-
-    if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-        emit_cdc_delete(
-            program,
-            &t_ctx.resolver,
-            cdc_cursor_id,
-            target_table.table.columns(),
-            target_table_cursor_id,
-            conflicting_rowid_reg,
-            &table_name,
-        )?;
-    }
-
-    program.emit_insn(Insn::Delete {
-        cursor_id: target_table_cursor_id,
-        table_name: table_name.to_string(),
-        is_part_of_update: true,
-    });
-
-    prepared_fk_actions.fire_prepared_fk_delete_actions(
-        program,
-        &mut t_ctx.resolver,
-        connection,
-        update_database_id,
-    )?;
-    if let Some(recheck_reg) = recheck_after_replace_reg {
-        program.emit_insn(Insn::Integer {
-            value: 1,
-            dest: recheck_reg,
-        });
-    }
-
-    Ok(())
-}
-
 /// Helper function to evaluate SET expressions and read column values for UPDATE.
 /// This is invoked once for every UPDATE, but will be invoked again if there are
 /// any BEFORE UPDATE triggers that fired, because the triggers may have modified the row,
@@ -916,7 +768,7 @@ fn emit_update_column_values<'a>(
     if let Some(expr) = set_clauses
         .iter()
         .find(|set_clause| set_clause.column_index == ROWID_SENTINEL)
-        .map(UpdateSetClause::emitted_expr)
+        .map(|set_clause| set_clause.expr.as_ref())
     {
         if !skip_set_clauses {
             let rowid_set_clause_reg = column_ctx.rowid_set_clause_reg.unwrap();
@@ -944,7 +796,7 @@ fn emit_update_column_values<'a>(
         let update_expr = set_clauses
             .iter()
             .find(|set_clause| set_clause.column_index == idx)
-            .map(UpdateSetClause::emitted_expr);
+            .map(|set_clause| set_clause.expr.as_ref());
 
         if let Some(expr) = update_expr {
             if !skip_set_clauses {
@@ -1783,7 +1635,7 @@ fn emit_update_insns<'a>(
             .collect();
         let expr_references_virtual = |expr: &ast::Expr| {
             !virtual_col_names.is_empty()
-                && !collect_column_dependencies_of_expr(expr, cols).is_disjoint(&virtual_col_names)
+                && !collect_column_dependencies_of_expr(expr).is_disjoint(&virtual_col_names)
         };
         let index_references_virtual_column = indexes_to_update.iter().any(|idx| {
             idx.columns.iter().any(|col| {
@@ -1974,48 +1826,37 @@ fn emit_update_insns<'a>(
             row_checks,
             &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
             effective_rowid_reg,
-            btree_table.columns().iter().enumerate().map(|(idx, col)| {
-                if col.is_rowid_alias() {
-                    (col, effective_rowid_reg)
-                } else {
-                    (col, layout.to_register(start, idx))
-                }
-            }),
+            layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
         )?;
 
         if !btree_table.check_constraints.is_empty() {
             // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
             // a column that the UPDATE changes, or the rowid when the UPDATE
-            // changes the rowid. It is bound here only to find the columns it
-            // reads, as the stored schema: a CHECK that calls a function this
-            // connection does not have fails only when the UPDATE codes it.
+            // changes the rowid.
             let mut relevant_checks: Vec<CheckConstraint> = Vec::new();
             for check in &btree_table.check_constraints {
-                let mut expr = check.expr.clone();
-                bind_stored_self_reference(
-                    &mut expr,
-                    &target_table.table,
-                    target_table.namespace,
-                    SelfReference::Check,
-                    &t_ctx.resolver,
-                )?;
                 let mut reads_changed = false;
-                walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-                    reads_changed |= match e {
-                        ast::Expr::Column {
-                            column,
-                            is_rowid_alias,
-                            table: _table,
-                            database: _database,
-                        } => affected_columns.get(*column) || (*is_rowid_alias && updates_rowid),
-                        ast::Expr::RowId {
-                            table: _table,
-                            database: _database,
-                        } => updates_rowid,
-                        _ => false,
-                    };
-                    Ok(WalkControl::Continue)
-                })?;
+                walk_expr(
+                    check.bound_expr(),
+                    &mut |e: &ast::Expr| -> Result<WalkControl> {
+                        reads_changed |= match e {
+                            ast::Expr::Column {
+                                column,
+                                is_rowid_alias,
+                                table: _table,
+                                database: _database,
+                            } => {
+                                affected_columns.get(*column) || (*is_rowid_alias && updates_rowid)
+                            }
+                            ast::Expr::RowId {
+                                table: _table,
+                                database: _database,
+                            } => updates_rowid,
+                            _ => false,
+                        };
+                        Ok(WalkControl::Continue)
+                    },
+                )?;
                 if reads_changed {
                     relevant_checks.push(check.clone());
                 }
@@ -2030,13 +1871,7 @@ fn emit_update_insns<'a>(
                 &mut t_ctx.resolver,
                 &btree_table,
                 effective_rowid_reg,
-                btree_table.columns().iter().enumerate().map(|(idx, col)| {
-                    if col.is_rowid_alias() {
-                        (col, effective_rowid_reg)
-                    } else {
-                        (col, layout.to_register(start, idx))
-                    }
-                }),
+                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
                 connection,
                 or_conflict,
                 check_halt_on_error,
@@ -2569,36 +2404,19 @@ fn emit_update_index_and_fk_checks(
             .expect("index.where_clause was checked to be Some above");
 
             // Evaluate the partial index predicate against the NEW row image.
-            // We use emit_dml_expr_index_value which properly sets up SelfTableContext::ForDML,
+            // We use emit_dml_partial_index_where which properly sets up SelfTableContext::ForDML,
             // allowing resolve_union_from_column to find type definitions for custom type
             // functions like union_tag() in the WHERE clause.
             let new_where_expr = index
-                .where_clause
-                .as_ref()
-                .expect("checked where clause to exist")
-                .as_ref()
-                .clone();
-            let columns = target_table.table.columns();
-            let column_regs: Vec<usize> = columns
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    if col.is_rowid_alias() {
-                        effective_rowid_reg
-                    } else {
-                        layout.to_register(start, i)
-                    }
-                })
-                .collect();
+                .bound_where_clause()
+                .expect("checked where clause to exist");
             let new_satisfied_reg = program.alloc_register();
             let bt = target_table.table.require_btree()?;
-            emit_dml_expr_index_value(
+            emit_dml_partial_index_where(
                 program,
                 &t_ctx.resolver,
                 new_where_expr,
-                crate::translate::expr::SelfReference::PartialIndexWhere,
-                columns,
-                &column_regs,
+                layout.row_registers(target_table.table.columns(), start, effective_rowid_reg),
                 effective_rowid_reg,
                 &bt,
                 new_satisfied_reg,
@@ -2617,14 +2435,15 @@ fn emit_update_index_and_fk_checks(
         let idx_start_reg = program.alloc_registers(num_cols + 1);
         let rowid_reg = effective_rowid_reg;
 
-        for (i, col) in index.columns.iter().enumerate() {
+        for i in 0..index.columns.len() {
             emit_index_column_value_new_image(
                 program,
                 &t_ctx.resolver,
                 target_table.table.columns(),
                 start,
                 rowid_reg,
-                col,
+                index,
+                i,
                 idx_start_reg + i,
                 layout,
                 &target_table
@@ -2750,15 +2569,17 @@ fn emit_update_index_and_fk_checks(
 
                     emit_replace_delete(
                         program,
+                        &mut t_ctx.resolver,
                         connection,
                         table_references,
-                        target_table,
+                        &*target_table.table.require_btree()?,
+                        target_table.internal_id,
                         target_table_cursor_id,
+                        update_namespace,
                         all_index_cursors,
                         idx_rowid_reg,
+                        t_ctx.cdc_cursor_id,
                         recheck_after_replace_reg,
-                        update_namespace,
-                        t_ctx,
                     )?;
 
                     program.preassign_label_to_next_insn(after_delete_label);
@@ -2991,14 +2812,15 @@ fn emit_update_index_and_fk_checks(
 
         let num_regs = index.columns.len() + 1;
         let delete_start_reg = program.alloc_registers(num_regs);
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
+        for reg_offset in 0..index.columns.len() {
             emit_index_column_value_old_image(
                 program,
                 &t_ctx.resolver,
                 table_references,
                 target_table_cursor_id,
                 internal_id,
-                column_index,
+                index,
+                reg_offset,
                 delete_start_reg + reg_offset,
             )?;
         }
@@ -3079,15 +2901,17 @@ fn emit_rowid_replace<'a>(
     });
     emit_replace_delete(
         program,
+        &mut t_ctx.resolver,
         connection,
         table_references,
-        target_table,
+        &*target_table.table.require_btree()?,
+        target_table.internal_id,
         target_table_cursor_id,
+        update_namespace,
         all_index_cursors,
         new_rowid_reg,
+        t_ctx.cdc_cursor_id,
         recheck_after_replace_reg,
-        update_namespace,
-        t_ctx,
     )?;
     program.preassign_label_to_next_insn(no_rowid_conflict_label);
     program.emit_insn(Insn::NotExists {

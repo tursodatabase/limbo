@@ -1649,6 +1649,27 @@ fn long_relation_names_survive_schema_reload(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn foreign_key_to_a_long_relation_name_works_with_a_regtype_default(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg.inner().pragma_update("foreign_keys", "ON").unwrap();
+    let name = "a".repeat(60);
+    pg.execute(format!("CREATE TABLE \"{name}\" (x text PRIMARY KEY)"))
+        .unwrap();
+    pg.execute(format!(
+        "CREATE TABLE refs (kind regtype DEFAULT 'text'::regtype, x text REFERENCES \"{name}\"(x))"
+    ))
+    .unwrap();
+    let error = pg
+        .execute("INSERT INTO refs (x) VALUES ('missing')")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "23503");
+    pg.execute(format!("INSERT INTO \"{name}\" VALUES ('present')"))
+        .unwrap();
+    pg.execute("INSERT INTO refs (x) VALUES ('present')")
+        .unwrap();
+}
+
+#[turso_macros::test(mvcc)]
 fn quoted_relation_names_keep_engine_lookup(db: TempDatabase) {
     let pg = db.connect_postgres();
     pg.execute("CREATE TABLE \"MiXeD\" (id int, x text)")

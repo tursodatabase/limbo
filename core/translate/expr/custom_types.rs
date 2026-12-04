@@ -1,4 +1,5 @@
 use super::*;
+use crate::dialect::{CastSource, TypeIdentity, TypeRef};
 use crate::schema::{ResolvedType, TypeDefKind};
 use crate::types::{Conversion, Representation, StorageClass, StrictType};
 
@@ -459,6 +460,7 @@ fn check_string_literal_against_blob_type(
         resolver
             .catalog
             .dialect
+            .checks()
             .check_string_literal_comparison(&type_def.name)?;
     }
     Ok(())
@@ -513,8 +515,8 @@ fn untyped_operands_read_as(
 fn is_untyped_operand(expr: &ast::Expr) -> Result<bool> {
     Ok(match unwrap_parens(expr)? {
         ast::Expr::Literal(ast::Literal::String(_)) => true,
-        ast::Expr::Variable(variable) => {
-            variable.custom_type.is_none() && variable.col_collation.is_none()
+        ast::Expr::Parameter(parameter) => {
+            parameter.custom_type().is_none() && parameter.collation().is_none()
         }
         _ => false,
     })
@@ -548,47 +550,69 @@ pub(crate) fn emit_untyped_operand_store(
     emit_store_value(program, resolved, reg, Coerce::Skip, resolver)
 }
 
-/// Evaluate an index expression or the WHERE clause of a partial index, as
-/// `kind` says, in a DML context (INSERT/UPDATE/UPSERT) from the row's stored
-/// values in `column_regs` and its rowid in `rowid_reg`. Reading a custom-type
-/// column in the expression decodes it, so the expression sees the user's values.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_dml_expr_index_value(
+/// Evaluate an index expression in a DML context (INSERT/UPDATE/UPSERT) from
+/// the row's stored values in the registers that `row` gives for each column,
+/// and its rowid in `rowid_reg`. Reading a custom-type column in the
+/// expression decodes it, so the expression sees the user's values.
+pub(crate) fn emit_dml_expr_index_value<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    mut expr: ast::Expr,
-    kind: SelfReference,
-    columns: &[Column],
-    column_regs: &[usize],
+    expr: &ast::Expr,
+    row: impl Iterator<Item = (&'a Column, usize)>,
     rowid_reg: usize,
     table: &Arc<BTreeTable>,
     dest_reg: usize,
 ) -> Result<()> {
-    // The stored expression names no database: the binder drops a database
-    // name in a WHERE clause, and CREATE INDEX stores an index expression
-    // without qualifiers. So the binder does not use this namespace.
-    bind_self_reference(
-        &mut expr,
-        &Table::BTree(Arc::clone(table)),
-        TableInternalId::SELF_TABLE,
-        crate::namespace::NamespaceRef::root_of(crate::MAIN_DB_ID),
-        kind,
-        resolver,
-    )?;
-    let pairs = columns.iter().zip(column_regs.iter().copied());
+    with_dml_row(program, resolver, row, rowid_reg, table, |program| {
+        translate_expr(program, None, expr, dest_reg, resolver)?;
+        Ok(())
+    })
+}
+
+/// Evaluate the WHERE clause `expr` of a partial index in a DML context, as
+/// [emit_dml_expr_index_value()] evaluates an index expression. `dest_reg` is
+/// set to 1 when the row belongs in the index, and to 0 when the clause is
+/// false or NULL. As in SQLite, the clause is coded as jumps, so an AND or OR
+/// does not run an operand that cannot change its result.
+pub(crate) fn emit_dml_partial_index_where<'a>(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    expr: &ast::Expr,
+    row: impl Iterator<Item = (&'a Column, usize)>,
+    rowid_reg: usize,
+    table: &Arc<BTreeTable>,
+    dest_reg: usize,
+) -> Result<()> {
+    with_dml_row(program, resolver, row, rowid_reg, table, |program| {
+        emit_schema_condition_flag(
+            program,
+            &TableReferences::new_empty(),
+            expr,
+            dest_reg,
+            resolver,
+        )
+    })
+}
+
+/// Runs `emit` with the columns of a schema expression reading the row in
+/// the registers that `row` gives for each column, and in `rowid_reg`.
+fn with_dml_row<'a>(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    row: impl Iterator<Item = (&'a Column, usize)>,
+    rowid_reg: usize,
+    table: &Arc<BTreeTable>,
+    emit: impl FnOnce(&mut ProgramBuilder) -> Result<()>,
+) -> Result<()> {
     let ctx = SelfTableContext::ForDML {
         dml_ctx: DmlColumnContext::from_column_reg_mapping(
-            pairs,
+            row,
             Some(rowid_reg),
             DmlRowForm::Stored,
         ),
         table: Arc::clone(table),
     };
-    resolver.with_self_table_context(program, Some(&ctx), |program, _| {
-        translate_expr(program, None, &expr, dest_reg, resolver)?;
-        Ok(())
-    })?;
-    Ok(())
+    resolver.with_self_table_context(program, Some(&ctx), |program, _| emit(program))
 }
 
 /// Emit bytecode that turns a stored column value into the form expressions
@@ -635,6 +659,75 @@ pub(crate) fn emit_expression_form(
 ) -> Result<()> {
     if resolved.representation() == Representation::Decoded {
         emit_decode_chain(program, resolved, reg, resolver)?;
+    }
+    Ok(())
+}
+
+/// Emits the OUTPUT of the value in `reg` that is written to `column`, when
+/// `source` says the value has a registered type that is not an array (see
+/// `emit_output_for_other_type`).
+pub(crate) fn emit_output_for_assignment(
+    program: &mut ProgramBuilder,
+    source: CastSource,
+    column: &Column,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let CastSource::Typed(TypeRef {
+        identity: TypeIdentity::Registered(source_type),
+        array_dimensions: 0,
+    }) = source
+    else {
+        return Ok(());
+    };
+    if column.is_array() {
+        return Ok(());
+    }
+    emit_output_for_other_type(program, &source_type, &column.ty_str, reg, resolver)
+}
+
+/// Emits the OUTPUT of the value in `reg`, of type `source`, when the value
+/// becomes a value of the type named `target_name`, a type that reads text
+/// other than `source`. Only a type that computes with stored values has its
+/// OUTPUT run here, so the other type takes the text of the value. A domain
+/// is its base type for both.
+pub(crate) fn emit_output_for_other_type(
+    program: &mut ProgramBuilder,
+    source: &TypeDef,
+    target_name: &str,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let schema = resolver.schema();
+    let Some(source) = schema.resolve_type_unchecked(&source.name)? else {
+        return Ok(());
+    };
+    if source.representation() != Representation::Encoded {
+        return Ok(());
+    }
+    let Some(base) = source.base_type() else {
+        return Ok(());
+    };
+    let Some(output) = base.output.clone() else {
+        return Ok(());
+    };
+    let target_reads_text = match schema.resolve_type_unchecked(target_name)? {
+        Some(target) => {
+            if target
+                .base_type()
+                .is_some_and(|target| super::expr_type::same_type_def(target, base))
+            {
+                return Ok(());
+            }
+            matches!(
+                schema.plain_input_type(&target)?,
+                StrictType::Stores(StorageClass::Text)
+            )
+        }
+        None => Affinity::of_written_type(target_name) == Affinity::Text,
+    };
+    if target_reads_text {
+        program.emit_insn(Insn::ValueOutput { reg, output });
     }
     Ok(())
 }

@@ -5,7 +5,9 @@
 //! SQLite parser.
 
 use std::{ops::Range, sync::Arc};
-use turso_core::{ast, Dialect, Result};
+use turso_core::dialect::{CastSource, TypeRef};
+use turso_core::schema::ForeignKeyTargetProblem;
+use turso_core::{ast, Dialect, DialectChecks, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
@@ -46,5 +48,46 @@ impl Dialect for SqliteDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        self
+    }
+}
+
+/// SQLite accepts each of these statements.
+impl DialectChecks for SqliteDialect {
+    fn validate_attach(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_capture_data_changes(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_ctas_column_type(&self, _column: &str, _type_name: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_default(
+        &self,
+        _column_name: &str,
+        _source: &dyn Fn() -> CastSource,
+        _column_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// SQLite accepts every foreign key target, without looking it up. A
+    /// write with foreign keys on then fails with "foreign key mismatch".
+    fn check_foreign_key_target<'a>(
+        &self,
+        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        Ok(())
     }
 }

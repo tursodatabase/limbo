@@ -20,7 +20,7 @@ use crate::translate::expr::expr_type::{
 /// have none for them, so the engine runs them unless the dialect chooses a
 /// function. The dialect is asked even when no operand has a custom type, since
 /// it may run its own function on plain values, as PostgreSQL does for LIKE.
-const DIALECT_ONLY_OPERATORS: [&str; 3] = ["||", "~~", "@>"];
+const DIALECT_ONLY_OPERATORS: [&str; 4] = ["||", "~~", "@>", "&&"];
 
 /// The function that runs the operator expression `expr`, such as `a + b` or
 /// `-a`, for code that has not computed the operands' types yet. See
@@ -49,6 +49,40 @@ pub(crate) fn check_custom_operator(expr: &ast::Expr, env: &TypeEnv) -> Result<(
     find_operator_call(expr, &types, env).map(|_| ())
 }
 
+/// Applies the function that the dialect chooses for the aggregate call
+/// `expr` before the query lists the call. [read_literal_operands] casts the
+/// call to the type of the choice later.
+pub(crate) fn choose_aggregate_function(
+    expr: &mut ast::Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if resolver.schema().type_registry.is_empty() {
+        return Ok(());
+    }
+    let ast::Expr::FunctionCall {
+        name,
+        args,
+        filter_over,
+        within_group,
+        ..
+    } = expr
+    else {
+        return Ok(());
+    };
+    let context = ExprContext::new(tables, resolver);
+    let windowed = filter_over.over_clause.is_some();
+    choose_function_call(
+        name,
+        windowed,
+        args,
+        within_group,
+        &context,
+        resolver.catalog.dialect.as_ref(),
+    )?;
+    Ok(())
+}
+
 /// Asks the dialect to choose the operator of each operator in `expr` and
 /// wraps each string literal operand in a CAST to the type the chosen
 /// operator takes, as PostgreSQL reads `1 = '1'` as `1 = '1'::int4`. The
@@ -73,15 +107,27 @@ pub(crate) fn read_literal_operands(
         let chosen_already = std::mem::take(&mut wrapped);
         let cast_to = if chosen_already {
             None
-        } else if let ast::Expr::FunctionCall { name, args, .. } = expr {
-            choose_function_call(name, args, &context, dialect)?
+        } else if let ast::Expr::FunctionCall {
+            name,
+            args,
+            filter_over,
+            within_group,
+            ..
+        } = expr
+        {
+            let windowed = filter_over.over_clause.is_some();
+            choose_function_call(name, windowed, args, within_group, &context, dialect)?
         } else if let ast::Expr::Case {
             when_then_pairs,
             else_expr,
             ..
         } = expr
         {
-            choose_case_type(when_then_pairs, else_expr.as_deref(), &context, dialect)?
+            let ty = choose_case_type(when_then_pairs, else_expr.as_deref(), &context, dialect)?;
+            if let Some(ty) = &ty {
+                cast_case_results(when_then_pairs, else_expr, ty);
+            }
+            ty
         } else {
             None
         };
@@ -117,6 +163,25 @@ pub(crate) fn read_literal_operands(
     Ok(())
 }
 
+/// Casts each result of a CASE to the type the dialect chose for the CASE.
+fn cast_case_results(
+    when_then_pairs: &mut [(Box<ast::Expr>, Box<ast::Expr>)],
+    else_expr: &mut Option<Box<ast::Expr>>,
+    ty: &ast::Type,
+) {
+    let results = when_then_pairs
+        .iter_mut()
+        .map(|(_, then)| then)
+        .chain(else_expr.iter_mut());
+    for result in results {
+        let value = std::mem::replace(&mut **result, ast::Expr::Literal(ast::Literal::Null));
+        **result = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ty.clone()),
+        };
+    }
+}
+
 /// Asks the dialect for the type of the results of a CASE. Gives the type to
 /// cast the CASE to.
 fn choose_case_type(
@@ -141,13 +206,17 @@ fn choose_case_type(
 /// replaces is renamed. Gives the type to cast the call to.
 fn choose_function_call(
     name: &mut ast::Name,
+    windowed: bool,
     args: &mut [Box<ast::Expr>],
+    within_group: &[ast::SortedColumn],
     context: &ExprContext<'_, '_>,
     dialect: &dyn Dialect,
 ) -> Result<Option<ast::Type>> {
     let env = context.type_env();
-    let choice = dialect.choose_function(name.as_str(), &|| {
+    let choice = dialect.choose_function(name.as_str(), windowed, &|| {
         args.iter()
+            .map(|arg| arg.as_ref())
+            .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
             .map(|arg| operand_type(arg, &env, OperandType::Unnamed))
             .collect()
     })?;
@@ -493,7 +562,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Subquery(_)
-        | ast::Expr::Variable(_) => (Vec::new(), Vec::new()),
+        | ast::Expr::Parameter(_) => (Vec::new(), Vec::new()),
         ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -745,6 +814,7 @@ fn binary_symbol(op: &ast::Operator) -> Option<&'static str> {
         Operator::RightShift => ">>",
         Operator::Concat => "||",
         Operator::ArrayContains => "@>",
+        Operator::ArrayOverlap => "&&",
         _ => return None,
     })
 }
@@ -1031,11 +1101,7 @@ fn emit_function(program: &mut ProgramBuilder, call: &OperatorCall, start_reg: u
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(start_reg),
         dest: crate::vdbe::insn::to_u32(dest),
-        func: FuncCtx {
-            func: call.func.clone(),
-            arg_count: call.encode.len(),
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(call.func.clone(), call.encode.len()),
     });
 }
 

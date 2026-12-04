@@ -433,7 +433,6 @@ expect {
     f
 }
 
-@compat-gap "type:numeric"
 @setup operands
 test string-literal-with-more-digits-than-a-double-next-to-a-numeric-column-errors {
     CREATE TABLE doubles (n numeric);
@@ -442,10 +441,6 @@ test string-literal-with-more-digits-than-a-double-next-to-a-numeric-column-erro
 }
 expect {
     f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    has more digits than a double keeps
 }
 
 @setup operands
@@ -804,9 +799,8 @@ expect error {
     operator does not exist: numeric % double precision
 }
 
-# tursopg gives the type text to a jsonb or inet value that a cast returns.
-# Those types have a `+` or a `-`, so tursopg does not refuse the arithmetic
-# of text.
+# tursopg gives the type text to a jsonb value that a cast returns. That type
+# has a `-`, so tursopg does not refuse the arithmetic of text.
 @compat-gap "operator:text + int4"
 @setup operands
 test text-plus-integer-errors {
@@ -1312,10 +1306,6 @@ test oid-equals-numeric-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: oid = numeric
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: oid = double precision
 }
 
 @setup oid_operands

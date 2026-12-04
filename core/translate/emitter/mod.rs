@@ -9,9 +9,10 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bind_self_reference, emit_column_expression_form, emit_constraint_values_decode,
-        emit_stored_column, emit_table_column, translate_expr_no_constant_opt, walk_expr,
-        NoConstantOptReason, SelfReference, WalkControl,
+        bound_to_table, emit_column_expression_form, emit_constraint_values_decode,
+        emit_schema_condition_flag, emit_stored_column, emit_table_column,
+        translate_check_constraint_jumps, translate_expr_no_constant_opt, walk_expr,
+        NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -1562,11 +1563,8 @@ pub fn emit_cdc_insns(
     program.mark_last_insn_constant();
 
     // change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
@@ -1582,11 +1580,8 @@ pub fn emit_cdc_insns(
     if has_txn_id {
         let candidate_reg = program.alloc_register();
         emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
-        let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        };
+        let conn_txn_id_fn_ctx =
+            crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
         program.emit_insn(Insn::Function {
             constant_mask: 0,
             start_reg: crate::vdbe::insn::to_u32(candidate_reg),
@@ -1686,11 +1681,8 @@ pub fn emit_cdc_commit_insns(
     program.mark_last_insn_constant();
 
     // reg+1: change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
@@ -1702,11 +1694,8 @@ pub fn emit_cdc_commit_insns(
     // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
+    let conn_txn_id_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
@@ -1771,11 +1760,8 @@ pub fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let is_autocommit_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::IsAutocommit), 0);
     let autocommit_reg = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
@@ -1804,11 +1790,10 @@ pub fn emit_cdc_autocommit_commit(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
                 dest: crate::vdbe::insn::to_u32(txn_id_reg),
-                func: crate::function::FuncCtx {
-                    func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    arg_count: 1,
-                    collation: CollationSeq::BINARY,
-                },
+                func: crate::function::FuncCtx::new(
+                    Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+                    1,
+                ),
             });
             program.emit_insn(Insn::Eq {
                 lhs: txn_id_reg,
@@ -1859,11 +1844,10 @@ pub fn emit_cdc_explicit_commit_insns(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
         dest: crate::vdbe::insn::to_u32(txn_id_reg),
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+            1,
+        ),
     });
 
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
@@ -2169,36 +2153,20 @@ pub(crate) fn emit_columns_and_dependencies(
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
 /// Handling expression indexes and regular columns
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_references: &mut TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let mut expr = expr.clone();
-        // UPDATE ... FROM writes through an outer reference to the target.
-        let (table, namespace) = table_references
-            .find_joined_table_by_internal_id(table_internal_id)
-            .map(|t| (&t.table, t.namespace))
-            .or_else(|| {
-                table_references
-                    .find_outer_query_ref_by_internal_id(table_internal_id)
-                    .map(|t| (&t.table, t.namespace))
-            })
-            .expect("the index's table is in the statement");
-        bind_self_reference(
-            &mut expr,
-            table,
-            table_internal_id,
-            namespace,
-            SelfReference::IndexExpression,
-            resolver,
-        )?;
-
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
+        let expr = bound_to_table(expr, table_internal_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id: table_internal_id,
             referenced_tables: table_references.clone(),
@@ -2238,9 +2206,10 @@ pub(crate) fn emit_index_column_value_old_image(
 }
 
 /// Emit code that evaluates a partial index's WHERE for the row under the table
-/// cursor, and return the register that holds the result. Return None for an
-/// index without a WHERE. The columns are read from the table cursor because it
-/// can be on a different row than a scan cursor, e.g. the row that REPLACE deletes.
+/// cursor, and return the register that holds 1 when the row is in the index,
+/// and 0 when the WHERE is false or NULL. Return None for an index without a
+/// WHERE. The columns are read from the table cursor because it can be on a
+/// different row than a scan cursor, e.g. the row that REPLACE deletes.
 pub(crate) fn emit_partial_index_where_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2249,37 +2218,19 @@ pub(crate) fn emit_partial_index_where_old_image(
     table_internal_id: TableInternalId,
     index: &Index,
 ) -> Result<Option<usize>> {
-    let Some(mut where_clause) = index.where_clause.as_deref().cloned() else {
+    let Some(where_clause) = index.bound_where_clause() else {
         return Ok(None);
     };
-    // UPDATE ... FROM writes through an outer reference to the target.
-    let (table, namespace) = table_references
-        .find_joined_table_by_internal_id(table_internal_id)
-        .map(|t| (&t.table, t.namespace))
-        .or_else(|| {
-            table_references
-                .find_outer_query_ref_by_internal_id(table_internal_id)
-                .map(|t| (&t.table, t.namespace))
-        })
-        .expect("the index's table is in the statement");
-    bind_self_reference(
-        &mut where_clause,
-        table,
-        table_internal_id,
-        namespace,
-        SelfReference::PartialIndexWhere,
-        resolver,
-    )?;
+    let where_clause = bound_to_table(where_clause, table_internal_id);
     let result_reg = program.alloc_register();
     let table_cursor = [(CursorKey::table(table_internal_id), table_cursor_id)];
     program.with_cursor_overrides(&table_cursor, |program| {
-        translate_expr_no_constant_opt(
+        emit_schema_condition_flag(
             program,
-            Some(table_references),
+            table_references,
             &where_clause,
             result_reg,
             resolver,
-            NoConstantOptReason::RegisterReuse,
         )
     })?;
     Ok(Some(result_reg))
@@ -2314,31 +2265,19 @@ fn emit_index_column_value_new_image(
     columns: &[Column],
     columns_start_reg: usize,
     rowid_reg: usize,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
     layout: &ColumnLayout,
     table: &Arc<BTreeTable>,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
-        let column_regs: Vec<usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if col.is_rowid_alias() {
-                    rowid_reg
-                } else {
-                    layout.to_register(columns_start_reg, i)
-                }
-            })
-            .collect();
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
         crate::translate::expr::emit_dml_expr_index_value(
             program,
             resolver,
             expr,
-            crate::translate::expr::SelfReference::IndexExpression,
-            columns,
-            &column_regs,
+            layout.row_registers(columns, columns_start_reg, rowid_reg),
             rowid_reg,
             table,
             dest_reg,
@@ -2347,13 +2286,13 @@ fn emit_index_column_value_new_image(
         let col_in_table = columns
             .get(idx_col.pos_in_table)
             .expect("column index out of bounds");
-        let src_reg = if col_in_table.is_rowid_alias() {
-            rowid_reg
-        } else {
-            layout.to_register(columns_start_reg, idx_col.pos_in_table)
-        };
         program.emit_insn(Insn::Copy {
-            src_reg,
+            src_reg: layout.column_register(
+                columns_start_reg,
+                rowid_reg,
+                idx_col.pos_in_table,
+                col_in_table,
+            ),
             dst_reg: dest_reg,
             extra_amount: 0,
         });
@@ -2377,31 +2316,14 @@ fn emit_check_constraint_bytecode(
     column_mappings: &[(&str, usize)],
 ) -> Result<()> {
     for (check_constraint, bound_expr) in check_constraints {
-        let expr_result_reg = program.alloc_register();
-
-        translate_expr_no_constant_opt(
-            program,
-            Some(referenced_tables),
-            bound_expr,
-            expr_result_reg,
-            resolver,
-            NoConstantOptReason::RegisterReuse,
-        )?;
-
-        // CHECK constraint passes if the result is NULL or non-zero (truthy)
         let constraint_passed_label = program.allocate_label();
-
-        // NULL means unknown, which passes CHECK constraints in SQLite
-        program.emit_insn(Insn::IsNull {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-        });
-
-        program.emit_insn(Insn::If {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-            jump_if_null: false,
-        });
+        translate_check_constraint_jumps(
+            program,
+            referenced_tables,
+            bound_expr,
+            constraint_passed_label,
+            resolver,
+        )?;
 
         // SQLite reports a failed CHECK by its constraint name, or by the
         // expression's source text exactly as the user wrote it.
@@ -2475,15 +2397,7 @@ pub(crate) fn emit_check_constraints<'a>(
     let mut read_columns = ColumnUsedMask::default();
     let mut bound_checks = Vec::with_capacity(check_constraints.len());
     for check in check_constraints {
-        let mut expr = check.expr.clone();
-        bind_self_reference(
-            &mut expr,
-            &target.table,
-            target.internal_id,
-            target.namespace,
-            SelfReference::Check,
-            resolver,
-        )?;
+        let expr = bound_to_table(check.bound_expr(), target.internal_id);
         if let Some((_, columns)) = single_table_column_usage(&expr) {
             read_columns.union_with(&columns)?;
         }

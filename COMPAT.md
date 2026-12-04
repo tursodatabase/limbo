@@ -975,7 +975,7 @@ Modifiers:
 | OpenWrite      | ✅ Yes     |         |
 | Or             | ✅ Yes    |         |
 | Pagecount      | ✅ Yes    |         |
-| Param          | ❌ No     |         |
+| Param          | ✅ Yes    | P1 is a position in the register list of the calling Program |
 | ParseSchema    | ✅ Yes    |         |
 | Permutation    | ❌ No     |         |
 | Prev           | ✅ Yes     |         |

@@ -410,7 +410,6 @@ expect {
     2|f
 }
 
-@compat-gap "operator:bytea = bytea"
 test bytea-generated-column-reads-a-literal-as-bytea {
     CREATE TABLE g (id int PRIMARY KEY, b bytea, k boolean GENERATED ALWAYS AS (b = '\x6162') STORED);
     INSERT INTO g (id, b) VALUES (1, '\x6162'), (2, '\x00');
@@ -420,8 +419,6 @@ expect {
     1|t
     2|f
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test bytea-check-reads-a-literal-as-bytea {
     CREATE TABLE c (b bytea CHECK (b = '\x6162'));

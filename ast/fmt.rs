@@ -1081,6 +1081,7 @@ impl WriteSql for Expr {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
@@ -1108,7 +1109,11 @@ impl WriteSql for Expr {
                 filter_over.write_sql(s, context)?;
                 Ok(())
             }
-            Self::FunctionCallStar { name, filter_over } => {
+            Self::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: _,
+            } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
                 s.punct("*")?;
@@ -1235,14 +1240,15 @@ impl WriteSql for Expr {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
             }
-            Self::Variable(var) => {
-                if let Some(name) = var.name.as_deref() {
-                    return s.text(name);
+            Self::Parameter(parameter) => match &parameter.kind {
+                ParameterKind::Named(name) => s.text(name),
+                ParameterKind::Anonymous
+                | ParameterKind::Numbered
+                | ParameterKind::CallerColumn { .. } => {
+                    let indexed = format!("?{}", parameter.index.get());
+                    s.text(indexed.as_str())
                 }
-
-                let indexed = format!("?{}", var.index.get());
-                s.text(indexed.as_str())
-            }
+            },
             Self::Default => s.keyword("DEFAULT"),
             Self::Array { elements } => {
                 s.text("ARRAY")?;

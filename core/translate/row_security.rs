@@ -232,9 +232,15 @@ pub(crate) fn emit_row_checks<'a>(
     for check in checks {
         let mut expr = check.condition.expr.clone();
         replace_scalar_selects(&mut expr);
-        let kind = SelfReference::RowSecurityPolicy;
-        let columns = expression_index_column_usage(&expr, kind, table, resolver)?;
-        read_columns.union_with(&columns)?;
+        bind_self_reference(
+            &mut expr,
+            &table.table,
+            table.internal_id,
+            table.namespace,
+            SelfReference::RowSecurityPolicy,
+            resolver,
+        )?;
+        read_columns.union_with(&expression_index_column_usage(&expr))?;
     }
     with_columns_in_registers(
         program,
@@ -837,7 +843,7 @@ fn prepare_policy_expr(
             ast::Expr::Id(name) => {
                 *expr = policy_column(name, table)?;
             }
-            ast::Expr::Variable(_) => {
+            ast::Expr::Parameter(_) => {
                 bail_parse_error!("there is no parameter $1")
             }
             ast::Expr::FunctionCall {
@@ -847,6 +853,7 @@ fn prepare_policy_expr(
                 order_by,
                 within_group: _within_group,
                 filter_over,
+                schema_expr: _schema_expr,
             } => {
                 check_policy_function(name.as_str(), args.len(), resolver)?;
                 // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
@@ -862,6 +869,7 @@ fn prepare_policy_expr(
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => {
                 check_policy_function(name.as_str(), 0, resolver)?;
             }
@@ -1017,6 +1025,10 @@ mod tests {
 
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(DialectThatCannotParse)
+        }
+
+        fn checks(&self) -> &dyn crate::dialect::DialectChecks {
+            &DialectThatCannotParse
         }
 
         fn table_rls_enabled(&self, schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {

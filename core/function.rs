@@ -1104,23 +1104,9 @@ pub enum ScalarFunc {
     // Built-in type support functions
     BooleanToInt,
     IntToBoolean,
-    ValidateIpAddr,
-    TemporalEncode,
     EnumInvalidLabel,
     // Numeric type functions
-    NumericEncode,
     NumericFit,
-    NumericDecode,
-    NumericAdd,
-    NumericSub,
-    NumericMul,
-    NumericDiv,
-    NumericMod,
-    NumericNeg,
-    // Date type functions
-    DatePlus,
-    DateMinus,
-    DateDiff,
     // Array construction / element access (desugared from ARRAY[…] and expr[n] syntax)
     Array,
     ArrayElement,
@@ -1238,21 +1224,8 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::TestNondetCounter => false,
             ScalarFunc::BooleanToInt
             | ScalarFunc::IntToBoolean
-            | ScalarFunc::ValidateIpAddr
-            | ScalarFunc::TemporalEncode
             | ScalarFunc::EnumInvalidLabel
-            | ScalarFunc::NumericEncode
-            | ScalarFunc::NumericFit
-            | ScalarFunc::NumericDecode
-            | ScalarFunc::NumericAdd
-            | ScalarFunc::NumericSub
-            | ScalarFunc::NumericMul
-            | ScalarFunc::NumericDiv
-            | ScalarFunc::NumericMod
-            | ScalarFunc::NumericNeg
-            | ScalarFunc::DatePlus
-            | ScalarFunc::DateMinus
-            | ScalarFunc::DateDiff => true,
+            | ScalarFunc::NumericFit => true,
             ScalarFunc::Array
             | ScalarFunc::ArrayElement
             | ScalarFunc::ArraySetElement
@@ -1330,7 +1303,6 @@ impl ScalarFunc {
             | Self::Gcd
             | Self::Lcm
             | Self::BooleanToInt
-            | Self::DateDiff
             | Self::ArrayLength
             | Self::Cardinality
             | Self::ArrayLower
@@ -1377,19 +1349,8 @@ impl ScalarFunc {
             | Self::Repeat
             | Self::Lpad
             | Self::Rpad
-            | Self::TemporalEncode
             | Self::EnumInvalidLabel
             | Self::IntToBoolean
-            | Self::ValidateIpAddr
-            | Self::NumericDecode
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
-            | Self::NumericNeg
-            | Self::DatePlus
-            | Self::DateMinus
             | Self::ArrayToString
             | Self::TestUintEncode
             | Self::StatGet
@@ -1398,7 +1359,6 @@ impl ScalarFunc {
             | Self::ZeroBlob
             | Self::Unhex
             | Self::SetByte
-            | Self::NumericEncode
             | Self::NumericFit
             | Self::StatInit
             | Self::StatPush => ResultType::Declared(ReturnType::Blob),
@@ -1508,21 +1468,8 @@ impl ScalarFunc {
             | Self::Rpad
             | Self::BooleanToInt
             | Self::IntToBoolean
-            | Self::ValidateIpAddr
-            | Self::TemporalEncode
             | Self::EnumInvalidLabel
-            | Self::NumericEncode
             | Self::NumericFit
-            | Self::NumericDecode
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
-            | Self::NumericNeg
-            | Self::DatePlus
-            | Self::DateMinus
-            | Self::DateDiff
             | Self::ArrayElement
             | Self::ArrayLength
             | Self::Cardinality
@@ -1646,21 +1593,8 @@ impl Display for ScalarFunc {
             Self::Rpad => "rpad",
             Self::BooleanToInt => "boolean_to_int",
             Self::IntToBoolean => "int_to_boolean",
-            Self::ValidateIpAddr => "validate_ipaddr",
-            Self::TemporalEncode => "temporal_encode",
             Self::EnumInvalidLabel => "enum_invalid_label",
-            Self::NumericEncode => "numeric_encode",
             Self::NumericFit => "numeric_fit",
-            Self::NumericDecode => "numeric_decode",
-            Self::NumericAdd => "numeric_add",
-            Self::NumericSub => "numeric_sub",
-            Self::NumericMul => "numeric_mul",
-            Self::NumericDiv => "numeric_div",
-            Self::NumericMod => "numeric_mod",
-            Self::NumericNeg => "numeric_neg",
-            Self::DatePlus => "date_plus",
-            Self::DateMinus => "date_minus",
-            Self::DateDiff => "date_diff",
             Self::Array => "array",
             Self::ArrayElement => "array_element",
             Self::ArraySetElement => "array_set_element",
@@ -1711,6 +1645,30 @@ impl ScalarFunc {
                 | Self::ConnTxnId
                 | Self::IsAutocommit
         )
+    }
+
+    /// Whether a call with `arg_count` arguments is in [Self::arities], and,
+    /// for a function that takes any number of arguments, has at least
+    /// [Self::min_arg_count].
+    pub fn takes(&self, arg_count: usize) -> bool {
+        let arities = self.arities();
+        if arities.contains(&-1) {
+            return arg_count >= self.min_arg_count();
+        }
+        arities.contains(&(arg_count as i32))
+    }
+
+    /// The least number of arguments of a function that takes any number of
+    /// arguments. SQLite refuses a call with fewer when it resolves the name.
+    fn min_arg_count(&self) -> usize {
+        match self {
+            Self::Coalesce | Self::Iif | Self::ConcatWs => 2,
+            Self::Concat => 1,
+            #[cfg(feature = "fs")]
+            #[cfg(not(target_family = "wasm"))]
+            Self::LoadExtension => 1,
+            _ => 0,
+        }
     }
 
     /// Returns the valid arities for this function.
@@ -1797,22 +1755,8 @@ impl ScalarFunc {
             // Test functions for custom types
             Self::TestUintEncode | Self::TestUintDecode | Self::StringReverse => &[1],
             // Built-in type functions
-            Self::BooleanToInt
-            | Self::IntToBoolean
-            | Self::ValidateIpAddr
-            | Self::NumericEncode
-            | Self::NumericDecode
-            | Self::NumericNeg => &[1],
-            Self::TemporalEncode
-            | Self::EnumInvalidLabel
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
-            | Self::DatePlus
-            | Self::DateMinus
-            | Self::DateDiff => &[2],
+            Self::BooleanToInt | Self::IntToBoolean => &[1],
+            Self::EnumInvalidLabel => &[2],
             Self::NumericFit => &[3],
             // Array construction / element access
             Self::Array => &[-1], // variable arity
@@ -2063,10 +2007,29 @@ impl Display for Func {
 #[derive(Debug, Clone)]
 pub struct FuncCtx {
     pub func: Func,
-    pub arg_count: usize,
+    /// The number of arguments of the call. It is a u32 so that
+    /// [crate::vdbe::insn::Insn::Function] fits in 64 bytes.
+    pub arg_count: u32,
     /// The collation the function compares its arguments with when
     /// [Func::needs_collation] is true. BINARY for the other functions.
     pub collation: CollationSeq,
+    /// The schema expression that holds the call, where SQLite emits
+    /// OP_PureFunc in place of OP_Function. A date and time function then
+    /// fails when it reads the clock or the local time zone.
+    pub(crate) pure_call: Option<crate::ast::SchemaExprKind>,
+}
+
+impl FuncCtx {
+    /// A call of `func` outside a schema expression, which compares with
+    /// BINARY.
+    pub fn new(func: Func, arg_count: usize) -> Self {
+        Self {
+            func,
+            arg_count: crate::vdbe::insn::to_u32(arg_count),
+            collation: CollationSeq::BINARY,
+            pure_call: None,
+        }
+    }
 }
 
 impl Deterministic for Func {
@@ -2298,11 +2261,35 @@ impl Func {
     /// SQLite name table lives; kept on `Func` for the engine call sites
     /// that classify translated AST.
     ///
-    /// Does not reject a wrong argument count for a scalar function: schema
-    /// loading uses this, and a schema written by an older Turso that accepted
-    /// such a call must still load. Translating the call rejects it.
+    /// Does not check the argument count of a function that is not an
+    /// aggregate or a window function.
+    /// [`crate::functions::builtin::resolve_builtin_function`] checks it.
     pub fn resolve_function(name: &str, arg_count: usize) -> Result<Option<Self>, LimboError> {
         crate::functions::builtin::resolve_builtin_function_name(name, arg_count)
+    }
+
+    /// Whether a call of a function that is not an aggregate or a window
+    /// function can have `arg_count` arguments. SQLite checks this when it
+    /// resolves the name, so also in the stored schema. The name resolution
+    /// checks the count of an aggregate and a window function, and the
+    /// symbol table the count of an extension function. fts_highlight() takes
+    /// any number of text columns and checks the count when it runs.
+    pub fn takes(&self, arg_count: usize) -> bool {
+        let arities = match self {
+            Self::Scalar(func) => return func.takes(arg_count),
+            Self::Math(func) => func.arities(),
+            Self::Vector(func) => func.arities(),
+            #[cfg(feature = "json")]
+            Self::Json(func) => func.arities(),
+            #[cfg(all(feature = "fts", not(target_family = "wasm")))]
+            Self::Fts(_) => return true,
+            Self::Agg(_)
+            | Self::Window(_)
+            | Self::AlterTable(_)
+            | Self::External(_)
+            | Self::Dialect(_) => return true,
+        };
+        arities.contains(&-1) || arities.contains(&(arg_count as i32))
     }
 
     /// Returns a list of all built-in functions for PRAGMA function_list.

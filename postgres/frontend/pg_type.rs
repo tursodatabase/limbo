@@ -6,30 +6,56 @@
 mod boolean;
 mod bytea;
 mod bytea_functions;
+mod datetime;
 mod float;
 mod float_operators;
 mod integer;
 mod integer_operators;
 mod json;
+mod macaddr;
 mod name;
+mod network;
+mod network_functions;
+mod numeric;
+mod numeric_operators;
 mod oid;
 mod oid_alias;
+mod operator_function;
 mod regclass;
 mod regtype;
 mod uuid;
 mod vector;
 
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
+pub(crate) use datetime::{
+    date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
+    timestamp_from_unix, timestamp_json_text, timestamp_out_of_range, timestamp_plus_interval,
+    timestamp_text, timestamp_to_date, timestamptz_json_text, timestamptz_text, truncate_timestamp,
+    DateOperator,
+};
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
+pub(crate) use network::{inet_to_cidr, network_text};
+pub(crate) use network_functions::register_network_functions;
+pub use numeric::NumericType;
+pub(crate) use numeric_operators::{
+    numeric_function_name, numeric_function_takes, register_numeric_operator_functions,
+    NUMERIC_AVG, NUMERIC_SUM,
+};
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
-pub(crate) use uuid::{canonical_uuid, random_uuid_text};
+pub(crate) use uuid::{random_uuid, uuid_bytes, uuid_output};
 pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
+
+/// Whether `byte` is white space as C's `isspace` says in the C locale.
+fn is_c_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
 
 use crate::error::sqlstate_error;
 use crate::session::relation_lookup_namespaces;
@@ -99,7 +125,14 @@ impl BuiltInType {
                 .array_element()
                 .and_then(crate::catalog::pg_type_oid)
                 .unwrap_or(0),
-            Support::NotRegistered(_) => 0,
+            Support::NotRegistered(_) | Support::Pseudo(_) => 0,
+        }
+    }
+
+    pub(crate) fn typtype(&self) -> &'static str {
+        match self.support {
+            Support::Pseudo(_) => "p",
+            Support::Registered(_) | Support::NotRegistered(_) => "b",
         }
     }
 }
@@ -150,6 +183,9 @@ pub(crate) enum Support {
     /// that PostgreSQL prints for it, which the type would give itself if it
     /// were registered.
     NotRegistered(FormatName),
+    /// A pseudo-type, which is the type of an expression or of a function
+    /// result and never the type of a column.
+    Pseudo(FormatName),
 }
 
 macro_rules! built_in_types {
@@ -185,7 +221,7 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 25] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 27] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
     (19, "name", "S", false, 64, false, "c", "p", 1003, ",", Support::Registered(&name::Name), InformationSchemaFacts::None),
@@ -200,27 +236,25 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 25] = built_in_types! {
     // FIXME(registered-types): oidvector has no array yet: `oidvector[]` is refused, so typarray is 0 and not the 1013 of PostgreSQL.
     (30, "oidvector", "A", false, -1, false, "i", "p", 0, ",", Support::Registered(&vector::Vector::Oid), InformationSchemaFacts::None),
     (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::Registered(&json::Json), InformationSchemaFacts::None),
-    // FIXME(registered-types): cidr: the frontend uses the type that core registers, which does not check its text. A cidr type registered in the frontend, with its INPUT, replaces this.
-    (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::NotRegistered(FormatName::Plain("cidr")), InformationSchemaFacts::None),
+    (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::Registered(&network::Network::Cidr), InformationSchemaFacts::None),
     (700, "float4", "N", false, 4, true, "i", "p", 1021, ",", Support::Registered(&float::Float4), InformationSchemaFacts::Float { precision: 24 }),
     // FIXME(pg-catalog): A function of a float4 or float8 has no registered result type, so its result is written as a plain REAL. Result types from pg_proc give it the type.
     (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", Support::Registered(&float::Float8), InformationSchemaFacts::Float { precision: 53 }),
-    // FIXME(registered-types): macaddr: the frontend uses the type that core registers, which does not check its text. A macaddr type registered in the frontend, with its INPUT, replaces this.
-    (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", Support::NotRegistered(FormatName::Plain("macaddr")), InformationSchemaFacts::None),
-    // FIXME(registered-types): inet: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A inet type registered in the frontend, with its INPUT, replaces this.
-    (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", Support::NotRegistered(FormatName::Plain("inet")), InformationSchemaFacts::None),
+    (774, "macaddr8", "U", false, 8, false, "i", "p", 775, ",", Support::Registered(&macaddr::MacAddress::Eight), InformationSchemaFacts::None),
+    (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", Support::Registered(&macaddr::MacAddress::Six), InformationSchemaFacts::None),
+    (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", Support::Registered(&network::Network::Inet), InformationSchemaFacts::None),
     // FIXME(registered-types): varchar with a length is the type that core registers, and without a length it is the TEXT of the engine. A varchar type registered in the frontend, with its INPUT, replaces this.
     (1043, "varchar", "S", false, -1, false, "i", "x", 1015, ",", Support::NotRegistered(FormatName::Length("character varying")), InformationSchemaFacts::CharacterWithLength),
-    // FIXME(registered-types): date: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A date type registered in the frontend, with its INPUT, replaces this. It has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.
-    (1082, "date", "D", false, 4, true, "i", "p", 0, ",", Support::NotRegistered(FormatName::Plain("date")), InformationSchemaFacts::Date),
-    // FIXME(registered-types): timestamp: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamp type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamp[]` is refused, so typarray is 0 and not the 1115 of PostgreSQL.
-    (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp without time zone")), InformationSchemaFacts::Timestamp),
-    // FIXME(registered-types): timestamptz: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamptz type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
-    (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp with time zone")), InformationSchemaFacts::Timestamp),
-    // FIXME(registered-types): numeric with a precision is the type that core registers, and without one it is the REAL of the engine, which does not keep all its digits. A numeric type registered in the frontend, with its INPUT, replaces this.
-    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::NotRegistered(FormatName::Numeric), InformationSchemaFacts::Numeric),
+    // FIXME(registered-types): date has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.
+    (1082, "date", "D", false, 4, true, "i", "p", 0, ",", Support::Registered(&datetime::DateTime::Date), InformationSchemaFacts::Date),
+    // FIXME(registered-types): timestamp has no array yet: `timestamp[]` is refused, so typarray is 0 and not the 1115 of PostgreSQL.
+    (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::Registered(&datetime::DateTime::Timestamp), InformationSchemaFacts::Timestamp),
+    // FIXME(registered-types): timestamptz has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
+    (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::Registered(&datetime::DateTime::TimestampTz), InformationSchemaFacts::Timestamp),
+    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
+    (2278, "void", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("void")), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),
     (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", Support::Registered(&json::Jsonb), InformationSchemaFacts::None),
 };
@@ -231,13 +265,13 @@ impl BuiltInType {
     fn format_name(&self, typmod: i64) -> String {
         match self.support {
             Support::Registered(registered) => registered.format_name().render(typmod),
-            Support::NotRegistered(name) => name.render(typmod),
+            Support::NotRegistered(name) | Support::Pseudo(name) => name.render(typmod),
         }
     }
 }
 
 /// FIXME(pg-catalog): These types have no row in `BUILT_IN_TYPES`, because tursopg does not have them, but `format_type` prints their names: an oid can reach it as a number. An entry goes away when its type gets a row.
-const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 5] = [
+const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 4] = [
     // FIXME(pg-catalog): "char" is not a type that tursopg has.
     (18, FormatName::Plain("\"char\"")),
     // FIXME(pg-catalog): bpchar is stored as varchar, so `char(n)` has no row of its own. `format_type(1042, -1)` gives `bpchar` in PostgreSQL, where this gives `character`, which is what a regtype prints.
@@ -246,8 +280,6 @@ const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 5] = [
     (1083, FormatName::Plain("time without time zone")),
     // FIXME(pg-catalog): interval is refused as the type of a column.
     (1186, FormatName::Plain("interval")),
-    // FIXME(pg-catalog): void is the type of a function result only.
-    (2278, FormatName::Plain("void")),
 ];
 
 /// The name that `format_type` prints for the type with the oid `oid` and the
@@ -285,7 +317,7 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
         .iter()
         .try_fold(builder, |builder, ty| match ty.support {
             Support::Registered(registered) => builder.builtin_type(registered),
-            Support::NotRegistered(_) => Ok(builder),
+            Support::NotRegistered(_) | Support::Pseudo(_) => Ok(builder),
         })
 }
 
@@ -296,7 +328,7 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
 pub fn type_input(oid: i64) -> Option<TextInput> {
     match built_in_type(oid)?.support {
         Support::Registered(registered) => registered.input(),
-        Support::NotRegistered(_) => None,
+        Support::NotRegistered(_) | Support::Pseudo(_) => None,
     }
 }
 

@@ -281,6 +281,10 @@ impl Type for IntegerType {
         true
     }
 
+    fn stored_form_sorts_in_value_order(&self) -> bool {
+        true
+    }
+
     /// FIXME(pg-catalog): The operators that a pg_operator row takes with exactly the types of the operands run the function of the row (see `IntegerOperator`). These signatures run SQLite's operator for every other pair, such as `smallint % integer` and `integer + numeric`, where PostgreSQL casts an operand first. The implicit casts of pg_cast replace this.
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         let binary = BINARY_OPERATORS.into_iter().flat_map(|op| {

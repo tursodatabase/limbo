@@ -5,42 +5,45 @@ use crate::pg_type::{
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::borrow::Cow;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::Arc;
-use turso_core::ast::{self, RefAct, SortOrder};
-use turso_core::schema::RelationKind;
+use turso_core::ast::{self, NullsOrder, RefAct, SortOrder};
+use turso_core::schema::{ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ResultAliases, ScalarFuncContext,
-        SortTermMatching, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
+        ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        generated_expr_with_names, BTreeTable, GeneratedType, Schema, Sequence, Table, UniqueSet,
+        BTreeTable, GeneratedType, IndexColumn, Schema, Sequence, Table, UniqueSet,
         AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, Func, IOResult, LimboError,
-    NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement, Value,
-    WalkControl, MAIN_DB_ID,
+    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, Func, IOResult,
+    LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement,
+    Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
-use crate::error::{sql_parse_error, sqlstate_error};
+use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 
 use turso_pg_parser::translator::BOOTSTRAP_SUPERUSER_NAME;
-pub use turso_pg_parser::translator::{is_catalog_table_name, is_catalog_view_name};
+pub use turso_pg_parser::translator::{
+    is_catalog_relation_name, is_catalog_table_name, is_catalog_view_name,
+};
 use turso_pg_parser::translator::{PG_CLASS_OID, PG_NAMESPACE_OID};
 
 /// PostgreSQL uses OID zero when no object is referenced.
@@ -123,14 +126,6 @@ impl Dialect for PostgresDialect {
 
     fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
         turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-    }
-
-    fn validate_attach(&self) -> Result<()> {
-        Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "ATTACH and DETACH are not supported by the PostgreSQL frontend",
-            None,
-        ))
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -279,11 +274,19 @@ impl Dialect for PostgresDialect {
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        // random() is a native function (see functions.rs) because it returns
-        // a double, not SQLite's integer. Skipping the builtin lets that one
-        // be found.
-        if name.eq_ignore_ascii_case("random") {
+        // FIXME(pg-catalog): A name that has no row in `PROCS` is not in
+        // pg_proc yet, and is left to the SQLite functions.
+        if crate::procs::is_native(name) {
             return Ok(None);
+        }
+        // FIXME(pg-catalog): pg_proc has trunc(numeric, integer), but the
+        // trunc() of SQLite takes one argument. choose_function runs a call
+        // with a numeric first argument as the function of the frontend, so
+        // the SQLite argument count does not decide here, and the translator
+        // checks it for a call that the engine runs. A lookup of the argument
+        // types in pg_proc replaces this.
+        if crate::pg_type::numeric_function_takes(&name.to_ascii_lowercase(), arg_count) {
+            return turso_core::Func::resolve_function(name, arg_count);
         }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
@@ -294,14 +297,7 @@ impl Dialect for PostgresDialect {
         func: &ScalarFunc,
         args: &[Register],
     ) -> Result<Value> {
-        // PostgreSQL joins every argument that is not NULL, so an empty one
-        // keeps its place and its separator: 'concat_ws(",", "", "a")' is
-        // ",a". The shared implementation follows SQLite instead, where the
-        // separator only goes after content, so concat_ws alone needs the
-        // PostgreSQL rule here.
-        if matches!(func, ScalarFunc::ConcatWs) {
-            return Ok(concat_ws_joining_empty_arguments(args));
-        }
+        crate::function_choice::reject_stored_numeric(&func.to_string(), args)?;
         call_builtin_scalar(context, func, args)
     }
 
@@ -326,12 +322,21 @@ impl Dialect for PostgresDialect {
         )
     }
 
+    fn core_checks_check_constraint_types(&self) -> bool {
+        false
+    }
+
+    fn chooses_function_named(&self, name: &str) -> bool {
+        crate::function_choice::is_network_function_name(name)
+    }
+
     fn choose_function(
         &self,
         name: &str,
+        windowed: bool,
         args: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
     ) -> Result<turso_core::dialect::FunctionChoice> {
-        crate::function_choice::choose_function(name, args)
+        crate::function_choice::choose_function(name, windowed, args)
     }
 
     fn choose_list_operator(
@@ -340,17 +345,6 @@ impl Dialect for PostgresDialect {
         operands: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
     ) -> Result<Option<turso_core::dialect::OperatorChoice>> {
         crate::operators::choose_list_operator(op, &operands())
-    }
-
-    // FIXME(registered-types): PostgreSQL reads the literal as the type. Here the statement is not analyzed before this expression is compiled, so nothing read it, and it is refused. A typed expression tree that every context analyzes once reads it.
-    fn check_string_literal_comparison(&self, type_name: &str) -> Result<()> {
-        Err(crate::error::sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "a string literal compared with a value of type {type_name} is not supported here"
-            ),
-            format!("Write the literal as '...'::{type_name}."),
-        ))
     }
 
     fn undefined_operator_error(&self, op: &str, operand_types: &[String]) -> LimboError {
@@ -375,15 +369,6 @@ impl Dialect for PostgresDialect {
         context: turso_core::dialect::CastContext,
     ) -> Result<turso_core::dialect::CastDecision> {
         crate::cast_planning::apply_cast(operand, source, target, context)
-    }
-
-    fn check_column_default(
-        &self,
-        column_name: &str,
-        source: &dyn Fn() -> turso_core::dialect::CastSource,
-        column_type: &turso_core::dialect::TypeRef,
-    ) -> Result<()> {
-        crate::cast_planning::check_column_default(column_name, source, column_type)
     }
 
     fn requires_custom_types(&self) -> bool {
@@ -492,10 +477,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn supports_capture_data_changes(&self) -> bool {
-        false
-    }
-
     fn catalog(&self) -> &dyn turso_core::Catalog {
         &crate::classes::PostgresCatalog
     }
@@ -588,8 +569,8 @@ impl Dialect for PostgresDialect {
         out.push_str(&crate::text::encode_bytea(blob, true));
     }
 
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sql92
+    fn distinct_order_by_must_be_result_column(&self) -> bool {
+        true
     }
 
     fn constraint_errors_show_values(&self) -> bool {
@@ -604,29 +585,12 @@ impl Dialect for PostgresDialect {
     fn ctas_declares_registered_types(&self) -> bool {
         true
     }
-
-    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
-        let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
-        Err(match type_name {
-            Some(type_name) => crate::error::sqlstate_error_with_hint(
-                sqlstate,
-                format!(
-                    "CREATE TABLE AS with a column of type {type_name} is not supported (column \"{column}\")"
-                ),
-                "Create the table with CREATE TABLE, then fill it with INSERT ... SELECT.",
-            ),
-            None => crate::error::sqlstate_error(
-                sqlstate,
-                format!(
-                    "CREATE TABLE AS with a column whose type cannot be determined is not supported (column \"{column}\")"
-                ),
-                None,
-            ),
-        })
-    }
-
     fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
         DropColumnInTableForeignKey::DropConstraint
+    }
+
+    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
+        ForeignKeyColumnCountCheck::AfterTargetLookup
     }
 
     fn mod_of_integers_is_integer(&self) -> bool {
@@ -660,23 +624,144 @@ impl Dialect for PostgresDialect {
     fn json_contains_function(&self) -> Option<&'static str> {
         Some("jsonb_contains")
     }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        self
+    }
 }
 
-/// `concat_ws(separator, ...)` with PostgreSQL's rule: every argument that is
-/// not NULL takes part in the join, an empty one included, so an empty leading
-/// argument still gets a separator before the argument after it.
-fn concat_ws_joining_empty_arguments(args: &[Register]) -> Value {
-    let Some((separator, arguments)) = args.split_first() else {
-        return Value::Null;
-    };
-    let Some(separator) = separator.get_value().cast_text_ref() else {
-        return Value::Null;
-    };
-    let parts: Vec<Cow<'_, str>> = arguments
-        .iter()
-        .filter_map(|argument| argument.get_value().cast_text_ref())
-        .collect();
-    Value::build_text(parts.join(&separator))
+impl DialectChecks for PostgresDialect {
+    fn validate_attach(&self) -> Result<()> {
+        Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "ATTACH and DETACH are not supported by the PostgreSQL frontend",
+            None,
+        ))
+    }
+
+    fn check_capture_data_changes(&self) -> Result<()> {
+        Err(LimboError::ParseError(
+            "capture_data_changes is not supported with this frontend".to_string(),
+        ))
+    }
+
+    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
+        let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
+        Err(match type_name {
+            Some(type_name) => crate::error::sqlstate_error_with_hint(
+                sqlstate,
+                format!(
+                    "CREATE TABLE AS with a column of type {type_name} is not supported (column \"{column}\")"
+                ),
+                "Create the table with CREATE TABLE, then fill it with INSERT ... SELECT.",
+            ),
+            None => crate::error::sqlstate_error(
+                sqlstate,
+                format!(
+                    "CREATE TABLE AS with a column whose type cannot be determined is not supported (column \"{column}\")"
+                ),
+                None,
+            ),
+        })
+    }
+
+    // FIXME(registered-types): PostgreSQL reads the literal as the type. Here the statement is not analyzed before this expression is compiled, so nothing read it, and it is refused. A typed expression tree that every context analyzes once reads it.
+    fn check_string_literal_comparison(&self, type_name: &str) -> Result<()> {
+        Err(crate::error::sqlstate_error_with_hint(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "a string literal compared with a value of type {type_name} is not supported here"
+            ),
+            format!("Write the literal as '...'::{type_name}."),
+        ))
+    }
+
+    fn check_column_default(
+        &self,
+        column_name: &str,
+        source: &dyn Fn() -> turso_core::dialect::CastSource,
+        column_type: &turso_core::dialect::TypeRef,
+    ) -> Result<()> {
+        crate::cast_planning::check_column_default(column_name, source, column_type)
+    }
+
+    fn check_foreign_key_target<'a>(
+        &self,
+        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        let Some(problem) = problem() else {
+            return Ok(());
+        };
+        Err(match problem {
+            ForeignKeyTargetProblem::MissingRelation { relation } => sqlstate_error(
+                SQLSTATE_UNDEFINED_TABLE,
+                format!("relation \"{relation}\" does not exist"),
+                None,
+            ),
+            // FIXME(pg-catalog): PostgreSQL refuses a foreign key to a table
+            // of pg_catalog with 42501, because it is a system catalog, and to
+            // a view of pg_catalog with 42809, because it checks the relation
+            // kind first (ATAddForeignKeyConstraint). This code tells the two
+            // apart by name. It sees them only as virtual tables, because
+            // tursopg serves every catalog either as a virtual table or
+            // through a virtual table overlay, so a catalog stored as a plain
+            // B-tree table without an overlay would not be refused. A lookup
+            // of the relnamespace and relkind of the referenced relation in
+            // pg_class would replace it.
+            ForeignKeyTargetProblem::VirtualTable { table }
+                if is_catalog_relation_name(table) && !is_catalog_view_name(table) =>
+            {
+                sqlstate_error(
+                    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied: \"{table}\" is a system catalog"),
+                    None,
+                )
+            }
+            ForeignKeyTargetProblem::ViewOrSequence { relation }
+            | ForeignKeyTargetProblem::VirtualTable { table: relation } => sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("referenced relation \"{relation}\" is not a table"),
+                None,
+            ),
+            // PostgreSQL fails to open an index as a table before it checks
+            // the relation kind.
+            ForeignKeyTargetProblem::Index { index } => sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("cannot open relation \"{index}\""),
+                Some("This operation is not supported for indexes.".to_owned()),
+            ),
+            ForeignKeyTargetProblem::NoPrimaryKey { table } => sqlstate_error(
+                SQLSTATE_UNDEFINED_OBJECT,
+                format!("there is no primary key for referenced table \"{table}\""),
+                None,
+            ),
+            ForeignKeyTargetProblem::MissingColumn { column } => sqlstate_error(
+                SQLSTATE_UNDEFINED_COLUMN,
+                format!("column \"{column}\" referenced in foreign key constraint does not exist"),
+                None,
+            ),
+            ForeignKeyTargetProblem::RepeatedColumn => sqlstate_error(
+                SQLSTATE_INVALID_FOREIGN_KEY,
+                "foreign key referenced-columns list must not contain duplicates",
+                None,
+            ),
+            ForeignKeyTargetProblem::ColumnCountMismatch => sqlstate_error(
+                SQLSTATE_INVALID_FOREIGN_KEY,
+                "number of referencing and referenced columns for foreign key disagree",
+                None,
+            ),
+            ForeignKeyTargetProblem::ColumnsInOtherOrder { table } => not_supported(format!(
+                "a foreign key that references the columns of a unique constraint of table \"{table}\" in another order than the constraint"
+            )),
+            ForeignKeyTargetProblem::NoMatchingUniqueKey { table } => sqlstate_error(
+                SQLSTATE_INVALID_FOREIGN_KEY,
+                format!(
+                    "there is no unique constraint matching given keys for referenced table \"{table}\""
+                ),
+                None,
+            ),
+        })
+    }
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
@@ -819,6 +904,7 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         "INET" => 869,
         "CIDR" => 650,
         "MACADDR" => 829,
+        "MACADDR8" => 774,
         "NAME" => 19,
         "OID" => 26,
         "REGCLASS" => 2205,
@@ -2302,7 +2388,7 @@ impl SnapshotRows for PgProcTable {
                     Value::Null,
                     Value::Null,
                     Value::Null,
-                    Value::Null,
+                    Value::build_text(proc.source),
                     Value::Null,
                     Value::Null,
                     Value::Null,
@@ -2740,6 +2826,7 @@ impl SnapshotRows for PgIndexesTable {
 struct PgTypeInfo {
     oid: i64,
     name: String,
+    typtype: &'static str,
     typcategory: &'static str,
     typispreferred: bool,
     typlen: i64,
@@ -2756,6 +2843,7 @@ impl PgTypeInfo {
         Self {
             oid: ty.oid,
             name: ty.name.to_string(),
+            typtype: ty.typtype(),
             typcategory: ty.category,
             typispreferred: ty.is_preferred,
             typlen: ty.len,
@@ -2774,6 +2862,7 @@ impl PgTypeInfo {
         Self {
             oid: element.array_oid,
             name: format!("_{}", element.name),
+            typtype: "b",
             typcategory: "A",
             typispreferred: false,
             typlen: -1,
@@ -3018,7 +3107,7 @@ fn make_type_row(t: &PgTypeInfo) -> Vec<Value> {
         Value::from_i64(10),                                          // typowner
         Value::from_i64(t.typlen),                                    // typlen
         Value::from_i64(i64::from(t.typbyval)),                       // typbyval
-        Value::build_text("b"),                                       // typtype
+        Value::build_text(t.typtype),                                 // typtype
         Value::build_text(t.typcategory),                             // typcategory
         Value::from_i64(i64::from(t.typispreferred)),                 // typispreferred
         Value::from_i64(1),                                           // typisdefined
@@ -3479,10 +3568,7 @@ impl SnapshotRows for PgAttrdefTable {
                 }
                 let default = match (&col.default, col.generated_type()) {
                     (Some(default_expr), _) => default_expr.as_ref().clone(),
-                    (None, GeneratedType::Stored { expr, .. }) => {
-                        generated_expr_with_names(expr, btree.columns())
-                            .expect("stored generated column expression resolves its columns")
-                    }
+                    (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
                     (None, _) => continue,
                 };
                 // A default with a form the printer does not know is shown
@@ -5518,8 +5604,14 @@ impl Display for IndexDefinition<'_> {
                 None => f.write_str(&quote_identifier(&column.name))?,
             }
             match column.order {
-                SortOrder::Asc => {}
-                SortOrder::Desc => f.write_str(" DESC")?,
+                SortOrder::Asc => match column.nulls_order {
+                    NullsOrder::First => f.write_str(" NULLS FIRST")?,
+                    NullsOrder::Last => {}
+                },
+                SortOrder::Desc => match column.nulls_order {
+                    NullsOrder::First => f.write_str(" DESC")?,
+                    NullsOrder::Last => f.write_str(" DESC NULLS LAST")?,
+                },
             }
         }
         f.write_str(")")?;
@@ -5571,6 +5663,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                         position,
                         expression: None,
                         order: SortOrder::Asc,
+                        nulls_order: NullsOrder::Last,
                     }],
                     unique: true,
                     primary: true,
@@ -5583,11 +5676,12 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                 .get_indices(namespace, &table_name)
                 .find(|index| index.name.eq_ignore_ascii_case(engine_name))
                 .expect("every index class row has an index in the schema");
+            let for_constraint = index
+                .name
+                .as_str()
+                .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX);
             let primary = btree.get_rowid_alias_column().is_none()
-                && index
-                    .name
-                    .as_str()
-                    .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+                && for_constraint
                 && index
                     .columns
                     .iter()
@@ -5619,14 +5713,12 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
                             .as_ref()
                             .map(|expr| crate::deparse::name_reg_constants(conn, expr).to_string()),
                         order: column.order,
+                        nulls_order: index_columns_nulls_order(column, btree, for_constraint),
                     })
                     .collect(),
                 unique: index.unique,
                 primary,
-                for_constraint: index
-                    .name
-                    .as_str()
-                    .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX),
+                for_constraint,
                 where_clause: index
                     .where_clause
                     .as_ref()
@@ -5637,11 +5729,35 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
     indexes
 }
 
+/// An index column with no NULL order in its SQL keeps NULLs in SQLite's default order. A NOT NULL
+/// column has no NULLs to place, so it gets PostgreSQL's default, which the definition leaves out.
+/// The index of a PRIMARY KEY or UNIQUE constraint also gets PostgreSQL's default, although it
+/// keeps NULLs first: its definition is shown as before, until such an index gets PostgreSQL's NULL
+/// order.
+fn index_columns_nulls_order(
+    column: &IndexColumn,
+    btree: &Arc<BTreeTable>,
+    for_constraint: bool,
+) -> NullsOrder {
+    if for_constraint
+        || (column.expression().is_none() && btree.columns()[column.pos_in_table].notnull())
+    {
+        column.nulls_order.unwrap_or_else(|| {
+            turso_pg_parser::translator::PostgreSQLTranslator::postgres_default_nulls_order(
+                column.order,
+            )
+        })
+    } else {
+        column.effective_nulls_order()
+    }
+}
+
 struct CatalogIndexColumn {
     name: String,
     position: usize,
     expression: Option<String>,
     order: SortOrder,
+    nulls_order: NullsOrder,
 }
 
 pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> bool {

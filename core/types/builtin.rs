@@ -3,16 +3,11 @@
 
 use super::{Conversion, StorageClass, Type};
 use crate::ast::{self, ResolveType};
-use crate::functions::builtin::{
-    exec_boolean_to_int, exec_numeric_decode, exec_numeric_encode, exec_numeric_fit,
-    exec_validate_ipaddr,
-};
-use crate::functions::datetime_input::exec_temporal_encode;
+use crate::functions::builtin::exec_boolean_to_int;
 use crate::schema::{
     sqlite_operator, OperatorArg, OperatorSignature, RangeOffsets, BINARY_OPERATORS,
     PREFIX_OPERATORS,
 };
-use crate::type_ordering::TypeOrdering;
 use crate::{LimboError, Result, Value};
 
 /// The built-in types, in the order they are registered.
@@ -26,27 +21,9 @@ pub(crate) fn builtin_types() -> Vec<Box<dyn Type>> {
         #[cfg(feature = "json")]
         Box::new(Jsonb),
         Box::new(Varchar),
-        Box::new(Date),
-        Box::new(DateTime {
-            name: "time",
-            encode: time_encode,
-        }),
-        Box::new(DateTime {
-            name: "timestamp",
-            encode: timestamp_encode,
-        }),
-        Box::new(DateTime {
-            name: "timestamptz",
-            encode: timestamptz_encode,
-        }),
         Box::new(Smallint),
         Box::new(Bigint),
-        Box::new(Inet),
-        Box::new(UncheckedText("cidr")),
-        Box::new(UncheckedText("macaddr")),
-        Box::new(UncheckedText("macaddr8")),
         Box::new(Bytea),
-        Box::new(Numeric),
     ]
 }
 
@@ -282,113 +259,6 @@ fn varchar_coerce(value: &Value, params: &[Value]) -> Result<Value> {
     }
 }
 
-/// A calendar date. Dates and times read PostgreSQL's input forms and store
-/// one text form with a 4-digit year, which sorts in time order (see
-/// functions/datetime_input.rs).
-#[derive(Debug)]
-struct Date;
-
-impl Type for Date {
-    fn name(&self) -> &str {
-        "date"
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(date_encode))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        less_than()
-    }
-
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-
-    /// `date + integer`, `integer + date` and `date - integer` add or
-    /// subtract days and give a date. `date - date` gives the number of days
-    /// between them; a text literal on either side is encoded to a date
-    /// first. Each signature has its own function, so its result type is
-    /// known before the statement runs. A date has no other operators:
-    /// `-date` is an error, as in PostgreSQL.
-    fn operator_signatures(&self) -> Vec<OperatorSignature> {
-        use OperatorArg::{EncodableLiteral, Integer, Value};
-        vec![
-            call("+", &[Value, Integer], "date_plus", "date"),
-            call("+", &[Integer, Value], "date_plus", "date"),
-            call("-", &[Value, Value], "date_diff", "integer"),
-            call("-", &[Value, EncodableLiteral], "date_diff", "integer"),
-            call("-", &[EncodableLiteral, Value], "date_diff", "integer"),
-            call("-", &[Value, Integer], "date_minus", "date"),
-        ]
-    }
-}
-
-/// A time of day, or a date with a time of day. See [`Date`].
-#[derive(Debug)]
-struct DateTime {
-    name: &'static str,
-    encode: super::ConversionFn,
-}
-
-impl Type for DateTime {
-    fn name(&self) -> &str {
-        self.name
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(self.encode))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        less_than()
-    }
-
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-}
-
-fn date_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_temporal_encode(value, &Value::build_text("date"))
-}
-
-fn time_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_temporal_encode(value, &Value::build_text("time"))
-}
-
-fn timestamp_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_temporal_encode(value, &Value::build_text("timestamp"))
-}
-
-fn timestamptz_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_temporal_encode(value, &Value::build_text("timestamptz"))
-}
-
 /// An integer from -32768 to 32767.
 #[derive(Debug)]
 struct Smallint;
@@ -466,63 +336,6 @@ impl Type for Bigint {
     }
 }
 
-/// An IPv4 or IPv6 address, stored as the text that was written.
-#[derive(Debug)]
-struct Inet;
-
-impl Type for Inet {
-    fn name(&self) -> &str {
-        "inet"
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(inet_encode))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-}
-
-fn inet_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_validate_ipaddr(value)
-}
-
-/// A type that stores the text that was written and does not check it: cidr,
-/// macaddr and macaddr8.
-#[derive(Debug)]
-struct UncheckedText(&'static str);
-
-impl Type for UncheckedText {
-    fn name(&self) -> &str {
-        self.0
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![value_param("text")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-}
-
 /// Binary data, as BLOB is.
 #[derive(Debug)]
 struct Bytea;
@@ -545,96 +358,6 @@ impl Type for Bytea {
     }
 }
 
-/// An exact decimal number. `numeric(precision, scale)` limits the digits; a
-/// column declared `numeric` has no limits. It is stored as a blob, which
-/// does not sort in the order of the numbers, and read as text.
-#[derive(Debug)]
-struct Numeric;
-
-impl Type for Numeric {
-    fn name(&self) -> &str {
-        "numeric"
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![
-            value_param("any"),
-            param("precision", "integer"),
-            param("scale", "integer"),
-        ]
-    }
-
-    fn base(&self) -> &str {
-        "blob"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_encode))
-    }
-
-    fn coerce(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_coerce))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(numeric_decode))
-    }
-
-    fn range_offsets(&self) -> RangeOffsets {
-        RangeOffsets::Numeric
-    }
-
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::numeric())
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
-    }
-
-    /// `numeric op x` and `x op numeric` for `+ - * / %`, and `-numeric`,
-    /// compute exactly, and the result is a numeric. The functions read plain
-    /// values as they are, so nothing is encoded first: encoding a literal to
-    /// the column's type would round it to the column's scale first
-    /// (`n * 0.005` would be `n * 0.01`). With a REAL value `+ - * /` are
-    /// SQLite's operators and give a REAL, as PostgreSQL gives double
-    /// precision; `%` with a REAL value does not exist, as in PostgreSQL. A
-    /// numeric has no other operators: `numeric & 1` is an error, as in
-    /// PostgreSQL.
-    fn operator_signatures(&self) -> Vec<OperatorSignature> {
-        use OperatorArg::{Exact, Real, Value};
-        let mut signatures = Vec::new();
-        for (op, func) in [
-            ("+", "numeric_add"),
-            ("-", "numeric_sub"),
-            ("*", "numeric_mul"),
-            ("/", "numeric_div"),
-            ("%", "numeric_mod"),
-        ] {
-            for args in [[Value, Value], [Value, Exact], [Exact, Value]] {
-                signatures.push(call(op, &args, func, "numeric"));
-            }
-            if op != "%" {
-                signatures.extend(sqlite_operator(op, Real));
-            }
-        }
-        signatures.push(call("-", &[Value], "numeric_neg", "numeric"));
-        signatures
-    }
-}
-
-fn numeric_encode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_numeric_encode(value)
-}
-
-fn numeric_coerce(value: &Value, params: &[Value]) -> Result<Value> {
-    exec_numeric_fit(value, &params[0], &params[1])
-}
-
-fn numeric_decode(value: &Value, _params: &[Value]) -> Result<Value> {
-    exec_numeric_decode(value)
-}
-
 /// The `value` parameter of a type that takes values of type `ty`.
 fn value_param(ty: &str) -> ast::TypeParam {
     param("value", ty)
@@ -654,22 +377,6 @@ fn less_than() -> Vec<ast::TypeOperator> {
         op: "<".to_string(),
         func_name: None,
     }]
-}
-
-/// The signature of an operator that runs the SQL function `func`, which
-/// returns a value of the type `result`.
-fn call(
-    op: &'static str,
-    args: &[OperatorArg],
-    func: &str,
-    result: &'static str,
-) -> OperatorSignature {
-    OperatorSignature {
-        op,
-        args: args.to_vec(),
-        func: Some(func.to_string()),
-        result: Some(result),
-    }
 }
 
 /// The operators of a type that stores plain integers: SQLite's operators

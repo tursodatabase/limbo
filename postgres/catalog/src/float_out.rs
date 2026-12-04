@@ -20,6 +20,17 @@ pub fn float4_text(value: f32) -> String {
     float_text(&shortest_f32(value), -4..6)
 }
 
+/// A float as the numeric that PostgreSQL's `float8_numeric` and
+/// `float4_numeric` make of it: its first `digits` significant digits, written
+/// without an exponent and without zeros at the end of the fraction, such as
+/// `0.1` for the float4 0.1 with 6 digits.
+pub fn float_numeric_text(value: f64, digits: usize) -> String {
+    if let Some(text) = float_special_text(value) {
+        return text;
+    }
+    float_text(&format!("{:.*e}", digits - 1, value), -1000..1000)
+}
+
 fn float_special_text(value: f64) -> Option<String> {
     if value.is_nan() {
         return Some("NaN".to_string());
@@ -162,6 +173,23 @@ mod tests {
             (5e-324, "5e-324"),
         ] {
             assert_eq!(float8_text(value), text, "{value:e}");
+        }
+    }
+
+    #[test]
+    fn float_numeric_text_keeps_the_digits_of_the_type() {
+        for (value, digits, text) in [
+            (f64::from(0.1_f32), 6, "0.1"),
+            (312985.125, 6, "312985"),
+            (1.0 / 3.0, 15, "0.333333333333333"),
+            (1e20, 15, "100000000000000000000"),
+            (1.5e-10, 15, "0.00000000015"),
+            (-2.5, 15, "-2.5"),
+            (0.0, 15, "0"),
+            (f64::NAN, 15, "NaN"),
+            (f64::NEG_INFINITY, 15, "-Infinity"),
+        ] {
+            assert_eq!(float_numeric_text(value, digits), text, "{value:e}");
         }
     }
 

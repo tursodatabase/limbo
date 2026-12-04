@@ -1296,10 +1296,11 @@ pub enum Insn {
     /// subprogram, so subprograms can be reentrant and recursive. The Param opcode
     /// is used by subprograms to access content in registers of the calling bytecode program."
     Program {
-        /// Parent register indices for each parameter the subprogram reads.
-        /// At runtime, values are copied from these parent registers into
-        /// the child statement's parameters via bind_at.
-        param_registers: Vec<usize>,
+        /// For each parameter of the subprogram, the parent register that
+        /// holds its value. The parent lends its registers to the subprogram
+        /// for each step, and the [Insn::Param] opcodes of the subprogram
+        /// read its parameters there.
+        param_registers: Arc<[usize]>,
         program: Subprogram,
         /// Jump target when RAISE(IGNORE) fires in the subprogram.
         /// Points to the "skip this row" address in the parent program.
@@ -2082,6 +2083,15 @@ pub enum Insn {
         index: NonZero<usize>,
         dest: usize,
     },
+    /// Copy into register `dest` the value of parameter `index` of a
+    /// subprogram: the register of its caller at position `index` of the
+    /// `param_registers` of the calling [Insn::Program]. A trigger reads its
+    /// NEW and OLD columns with this opcode, and a foreign key action reads
+    /// the keys of the parent row.
+    Param {
+        index: NonZero<usize>,
+        dest: usize,
+    },
     /// If either register is null put null else put 0
     ZeroOrNull {
         /// Source register (P1).
@@ -2682,6 +2692,7 @@ impl InsnVariants {
             InsnVariants::ShiftLeft => execute::op_shift_left,
             InsnVariants::AddImm => execute::op_add_imm,
             InsnVariants::Variable => execute::op_variable,
+            InsnVariants::Param => execute::op_param,
             InsnVariants::ZeroOrNull => execute::op_zero_or_null,
             InsnVariants::Not => execute::op_not,
             InsnVariants::IsTrue => execute::op_is_true,

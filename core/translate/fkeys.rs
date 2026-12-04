@@ -704,13 +704,8 @@ pub fn emit_parent_index_key_change_checks(
     for (i, index_col) in index.columns.iter().enumerate() {
         let pos_in_table = index_col.pos_in_table;
         let column = &table_btree.columns()[pos_in_table];
-        let src = if column.is_rowid_alias() {
-            new_rowid_reg
-        } else {
-            layout.to_register(new_values_start, pos_in_table)
-        };
         program.emit_insn(Insn::Copy {
-            src_reg: src,
+            src_reg: layout.column_register(new_values_start, new_rowid_reg, pos_in_table, column),
             dst_reg: new_key + i,
             extra_amount: 0,
         });
@@ -1038,13 +1033,8 @@ pub fn emit_fk_child_update_counters(
             is_self_ref && fk_ref.parent_key_may_change(updated_cols, child_tbl)?;
         for cname in &fk_ref.fk.child_columns {
             let (i, col) = child_tbl.get_column(cname).unwrap();
-            let src = if col.is_rowid_alias() {
-                new_rowid_reg
-            } else {
-                layout.to_register(new_start_reg, i)
-            };
             program.emit_insn(Insn::IsNull {
-                reg: src,
+                reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
                 target_pc: fk_ok,
             });
         }
@@ -1060,11 +1050,7 @@ pub fn emit_fk_child_update_counters(
                     .iter()
                     .map(|name| {
                         let (pos, col) = child_tbl.get_column(name).unwrap();
-                        if col.is_rowid_alias() {
-                            new_rowid_reg
-                        } else {
-                            layout.to_register(new_start_reg, pos)
-                        }
+                        layout.column_register(new_start_reg, new_rowid_reg, pos, col)
                     })
                     .collect();
                 Some(Box::new(fk_constraint_info(
@@ -1104,17 +1090,19 @@ pub fn emit_fk_child_update_counters(
         if is_self_ref && !fk_ref.parent_uses_rowid {
             let self_mismatch = program.allocate_label();
             for (idx, &child_pos) in fk_ref.child_pos.iter().enumerate() {
-                let child_reg = if child_tbl.columns()[child_pos].is_rowid_alias() {
-                    new_rowid_reg
-                } else {
-                    layout.to_register(new_start_reg, child_pos)
-                };
+                let child_reg = layout.column_register(
+                    new_start_reg,
+                    new_rowid_reg,
+                    child_pos,
+                    &child_tbl.columns()[child_pos],
+                );
                 let parent_pos = fk_ref.parent_pos[idx];
-                let parent_reg = if child_tbl.columns()[parent_pos].is_rowid_alias() {
-                    new_rowid_reg
-                } else {
-                    layout.to_register(new_start_reg, parent_pos)
-                };
+                let parent_reg = layout.column_register(
+                    new_start_reg,
+                    new_rowid_reg,
+                    parent_pos,
+                    &child_tbl.columns()[parent_pos],
+                );
                 program.emit_insn(Insn::Ne {
                     lhs: child_reg,
                     rhs: parent_reg,
@@ -1137,11 +1125,7 @@ pub fn emit_fk_child_update_counters(
 
             // Take the first child column value from NEW image
             let (i_child, col_child) = child_tbl.get_column(&fk_ref.fk.child_columns[0]).unwrap();
-            let val_reg = if col_child.is_rowid_alias() {
-                new_rowid_reg
-            } else {
-                layout.to_register(new_start_reg, i_child)
-            };
+            let val_reg = layout.column_register(new_start_reg, new_rowid_reg, i_child, col_child);
 
             let tmp = program.alloc_register();
             program.emit_insn(Insn::Copy {
@@ -1219,11 +1203,7 @@ pub fn emit_fk_child_update_counters(
                 for (k, cname) in fk_ref.fk.child_columns.iter().enumerate() {
                     let (i, col) = child_tbl.get_column(cname).unwrap();
                     program.emit_insn(Insn::Copy {
-                        src_reg: if col.is_rowid_alias() {
-                            new_rowid_reg
-                        } else {
-                            layout.to_register(new_start_reg, i)
-                        },
+                        src_reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
                         dst_reg: start + k,
                         extra_amount: 0,
                     });
@@ -1529,13 +1509,8 @@ fn copy_key_from_values(
         let (pos, col) = parent_bt
             .get_column(pcol)
             .ok_or_else(|| LimboError::InternalError(format!("col {pcol} missing")))?;
-        let src = if col.is_rowid_alias() {
-            rowid_reg
-        } else {
-            layout.to_register(values_start, pos)
-        };
         program.emit_insn(Insn::Copy {
-            src_reg: src,
+            src_reg: layout.column_register(values_start, rowid_reg, pos, col),
             dst_reg: dest_start + i,
             extra_amount: 0,
         });
@@ -1665,7 +1640,7 @@ fn emit_fk_action_subprogram(
     }
     let ignore_jump_target = program.allocate_label();
     program.emit_insn(Insn::Program {
-        param_registers,
+        param_registers: param_registers.into(),
         program: subprogram,
         ignore_jump_target,
     });
@@ -1739,9 +1714,12 @@ fn generate_fk_action_stmt(
         .enumerate()
         .map(|(i, col)| {
             let value = match action {
-                RefAct::Cascade => {
-                    Expr::Variable(ast::Variable::indexed(fk_param(child_cols.len() + i + 1)))
-                }
+                RefAct::Cascade => Expr::Parameter(ast::Parameter::for_column(
+                    fk_param(child_cols.len() + i + 1),
+                    None,
+                    None,
+                    false,
+                )),
                 RefAct::SetDefault => fk_ref
                     .child_table
                     .get_column(col)
@@ -1785,14 +1763,14 @@ fn build_fk_match_where_clause(
     let mut conditions: Vec<Expr> = Vec::with_capacity(child_cols.len());
 
     for (i, (col, collation)) in child_cols.iter().zip(parent_collations).enumerate() {
-        let parent_key = ast::Variable::for_column(
+        let parent_key = ast::Parameter::for_column(
             fk_param(i + 1),
             None,
             Some(&collation.name()),
             parent_is_rowid[i],
         );
         let cond = Expr::Binary(
-            Box::new(Expr::Variable(parent_key)),
+            Box::new(Expr::Parameter(parent_key)),
             ast::Operator::Equals,
             Box::new(Expr::Id(Name::from_string(col))),
         );

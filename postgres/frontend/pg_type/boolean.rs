@@ -39,7 +39,7 @@ impl Type for Boolean {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(bool_output)
+        Some(TextOutput::from_fn(bool_output))
     }
 
     fn encode(&self) -> Option<Conversion> {

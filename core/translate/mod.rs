@@ -166,8 +166,8 @@ pub fn translate(
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
 
     walk_stmt_expressions(&stmt, &mut |expr| {
-        if let ast::Expr::Variable(variable) = expr {
-            program.register_variable(variable);
+        if let ast::Expr::Parameter(parameter) = expr {
+            program.register_parameter(parameter);
         }
         Ok(WalkControl::Continue)
     })?;

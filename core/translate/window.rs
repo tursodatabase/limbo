@@ -550,6 +550,7 @@ fn rewrite_expr_referencing_current_window(
             filter_over,
             name: _name,
             distinctness: _distinctness,
+            schema_expr: _schema_expr,
         } => {
             let evaluate_args_after_buffer = window_function_uses_subtypes(func);
             for arg in args.iter_mut() {
@@ -568,6 +569,7 @@ fn rewrite_expr_referencing_current_window(
         Expr::FunctionCallStar {
             filter_over,
             name: _name,
+            schema_expr: _schema_expr,
         } => filter_over,
         _ => unreachable!("only functions can reference windows"),
     };
@@ -799,6 +801,7 @@ fn allocate_window_minmax(
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let cursor = program.alloc_cursor_id(CursorType::BTreeIndex(index));
         let registers = program.alloc_registers(3);
@@ -2853,7 +2856,7 @@ fn check_range_offset_type(
     let offset_type = match offset.map(without_wrappers) {
         // A parameter's type comes from where it is used, as a string's does,
         // though `type_of` gives it SQLite's ANY.
-        Some(Expr::Variable(variable)) if variable.custom_type.is_none() => ExprType::Untyped,
+        Some(Expr::Parameter(parameter)) if parameter.custom_type().is_none() => ExprType::Untyped,
         Some(offset) => without_domain(type_of(offset, env), schema),
         None => ExprType::Null,
     };
@@ -3469,10 +3472,12 @@ fn emit_function_step(
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => args.iter().map(|a| (**a).clone()).collect(),
             Expr::FunctionCallStar {
                 name: _name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
@@ -3633,10 +3638,12 @@ fn emit_function_inverse(
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => args.iter().map(|a| (**a).clone()).collect(),
             Expr::FunctionCallStar {
                 name: _name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => vec![],
             _ => unreachable!("window functions are FunctionCall or FunctionCallStar expressions"),
         };
@@ -3762,6 +3769,7 @@ fn emit_lag_lead_lookup(
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("lag / lead are always Expr::FunctionCall"),
         };
@@ -3906,6 +3914,7 @@ fn emit_first_value_nth_value_lookup(
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => args.iter().map(|a| a.as_ref()).collect(),
             _ => unreachable!("first_value / nth_value are always Expr::FunctionCall"),
         };

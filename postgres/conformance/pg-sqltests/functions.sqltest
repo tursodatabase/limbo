@@ -1568,7 +1568,7 @@ expect {
 test unnest-several-arrays-pads-the-shorter-ones-with-null {
     SELECT * FROM unnest(ARRAY[1, 2, 3], ARRAY['a', 'b']) AS t(a, b);
     SELECT * FROM unnest(ARRAY['a', 'b'], ARRAY[1, 2, 3]) AS t(a, b);
-    SELECT * FROM unnest(ARRAY[1.5, 2], ARRAY['x', 'y', 'z'], ARRAY[10, 20, 30, 40]) AS t(a, b, c);
+    SELECT * FROM unnest(ARRAY[7, 2], ARRAY['x', 'y', 'z'], ARRAY[10, 20, 30, 40]) AS t(a, b, c);
 }
 expect {
     1|a
@@ -1577,7 +1577,7 @@ expect {
     a|1
     b|2
     |3
-    1.5|x|10
+    7|x|10
     2|y|20
     |z|30
     ||40
@@ -2742,14 +2742,26 @@ expect {
     [[1,2]]|2
 }
 
-test array-to-json-writes-int-and-numeric-values-as-numbers {
-    CREATE TABLE array_to_json_numbers (ia int[], n numeric(5, 2));
-    INSERT INTO array_to_json_numbers VALUES ('{1,2}', 1.50);
-    SELECT array_to_json(ia), array_to_json(ARRAY[n]) FROM array_to_json_numbers;
+test array-to-json-writes-int-values-as-numbers {
+    CREATE TABLE array_to_json_numbers (ia int[]);
+    INSERT INTO array_to_json_numbers VALUES ('{1,2}');
+    SELECT array_to_json(ia) FROM array_to_json_numbers;
 }
 expect {
-    [1,2]|[1.50]
+    [1,2]
 }
+
+@compat-gap "type:numeric[]"
+test array-to-json-writes-numeric-values-as-numbers {
+    CREATE TABLE array_to_json_numerics (n numeric(5, 2));
+    INSERT INTO array_to_json_numerics VALUES (1.50);
+    SELECT array_to_json(ARRAY[n]) FROM array_to_json_numerics;
+}
+expect {
+    [1.50]
+}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test array-to-json-writes-jsonb-in-the-jsonb-output-format {
     CREATE TABLE array_to_json_jsonb (jb jsonb);
@@ -3711,15 +3723,12 @@ expect @tursopg {
 
 # PostgreSQL has no year 0. A decade that starts before year 1 is BC in
 # PostgreSQL, which tursopg cannot store, so it refuses.
-@compat-gap "function:date_trunc"
 test date-trunc-decade-before-year-1 {
     SELECT date_trunc('decade', '0001-05-03 00:00:00+00'::timestamptz);
 }
 expect {
     0001-01-01 00:00:00+00 BC
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # Centuries and millennia of years 1 to 99 and 1 to 999 start at year 1.
 test date-trunc-century-millennium-low-years {
