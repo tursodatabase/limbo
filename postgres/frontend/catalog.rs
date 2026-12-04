@@ -311,6 +311,7 @@ impl Dialect for PostgresDialect {
 
     fn choose_common_type(
         &self,
+        _construct: &str,
         results: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
     ) -> Result<Option<turso_core::ast::Type>> {
         Ok(

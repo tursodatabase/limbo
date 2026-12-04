@@ -851,13 +851,20 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(OperatorChoice::LeftToTheEngine)
     }
 
-    /// The type that the results of a CASE have in common, which the CASE is
-    /// cast to. `results` gives the types of the results, and is only called by
-    /// a dialect that needs them. A NULL result has no type. `None` leaves the
-    /// type to the engine.
+    /// The type that the inputs of a construct that gives one value or one
+    /// column from several, have in common, which each input is cast to.
+    /// `construct` is the name of the construct as a dialect words it in an
+    /// error: `CASE`, `COALESCE`, `GREATEST`, `LEAST`, `UNION`, `INTERSECT` or
+    /// `EXCEPT`. `inputs` gives the types of the inputs, and is only called by
+    /// a dialect that needs them. The inputs are in the order of the construct,
+    /// but for a CASE, whose ELSE result comes first and then the THEN results,
+    /// as PostgreSQL lists them. A NULL input has no type. An error refuses
+    /// the inputs, as PostgreSQL does when they have no type in common. `None`
+    /// leaves the type to the engine.
     fn choose_common_type(
         &self,
-        _results: &dyn Fn() -> Vec<OperandType>,
+        _construct: &str,
+        _inputs: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<Option<ast::Type>> {
         Ok(None)
     }

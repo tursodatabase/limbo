@@ -497,7 +497,7 @@ fn push_compound_arm(
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_compound_select_plan(
-    left: Vec<(SelectPlan, ast::CompoundOperator)>,
+    mut left: Vec<(SelectPlan, ast::CompoundOperator)>,
     mut last: Box<SelectPlan>,
     order_by: Vec<ast::SortedColumn>,
     limit: Option<ast::Limit>,
@@ -515,6 +515,7 @@ fn finish_compound_select_plan(
             );
         }
     }
+    crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
     // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
     // the compound.
     let query = QueryBindContext::default();

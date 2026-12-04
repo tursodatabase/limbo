@@ -1,6 +1,6 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
-use crate::ast::{Expr, UnaryOperator};
+use crate::ast::{self, Expr, UnaryOperator};
 use crate::dialect::{Dialect, OperandType, OperatorChoice};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
@@ -15,7 +15,7 @@ use crate::{
         catalog::CatalogContext,
         emitter::Resolver,
         expr::{
-            check_in_subquery_operator,
+            check_in_subquery_operator, common_type_input,
             expr_type::{
                 first_and_third_arguments, iif_values, query_column_type, same_type_def, type_of,
                 type_ordering, ExprType,
@@ -603,6 +603,80 @@ pub fn compound_column_collation(
             .map(|(expr, context)| (type_of(expr, &context.type_env()), context.schema())),
     )?;
     first_collation(compound_result_column_exprs(arms, column, resolver))
+}
+
+/// Casts each result column of the SELECTs of a compound query to the type that
+/// the dialect gives its values, as PostgreSQL does for the columns of a
+/// UNION, INTERSECT and EXCEPT: it asks for the common type of the first and
+/// second SELECT, of that type and the third, and so on, and every SELECT then gives
+/// the last type. A dialect that gives none leaves the columns as they are. A
+/// column that a VALUES list gives is left as it is.
+pub fn cast_compound_columns(
+    left: &mut [(SelectPlan, ast::CompoundOperator)],
+    right_most: &mut SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let dialect = resolver.catalog.dialect.as_ref();
+    let has_values = left
+        .iter()
+        .map(|(select, _)| select)
+        .chain([&*right_most])
+        .any(|select| !select.values.is_empty());
+    if has_values {
+        return Ok(());
+    }
+    for column in 0..right_most.result_columns.len() {
+        let inputs: Vec<OperandType> = left
+            .iter()
+            .map(|(select, _)| select)
+            .chain([&*right_most])
+            .map(|select| {
+                let context = ExprContext::new(Some(&select.table_references), resolver);
+                common_type_input(&select.result_columns[column].expr, &context.type_env())
+            })
+            .collect();
+        let mut common: Option<ast::Type> = None;
+        let mut current = inputs[0].clone();
+        for (index, next) in inputs.iter().enumerate().skip(1) {
+            let construct = match left[index - 1].1 {
+                ast::CompoundOperator::Union | ast::CompoundOperator::UnionAll => "UNION",
+                ast::CompoundOperator::Intersect => "INTERSECT",
+                ast::CompoundOperator::Except => "EXCEPT",
+            };
+            match dialect.choose_common_type(construct, &|| vec![current.clone(), next.clone()])? {
+                Some(ty) => {
+                    current = OperandType::Registered(ty.clone());
+                    common = Some(ty);
+                }
+                None if matches!(current, OperandType::Untyped | OperandType::Unnamed) => {
+                    current = next.clone();
+                }
+                None => {}
+            }
+        }
+        let Some(ty) = common else {
+            continue;
+        };
+        for select in left
+            .iter_mut()
+            .map(|(select, _)| select)
+            .chain([&mut *right_most])
+        {
+            let result_column = &mut select.result_columns[column];
+            if result_column.alias.is_none() {
+                result_column.alias = result_column
+                    .name(&select.table_references)
+                    .map(str::to_string);
+            }
+            let expr = &mut result_column.expr;
+            let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
+            *expr = Expr::Cast {
+                expr: Box::new(value),
+                type_name: Some(ty.clone()),
+            };
+        }
+    }
+    Ok(())
 }
 
 /// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,

@@ -1349,7 +1349,30 @@ pub(crate) fn common_type<'e>(
     exprs: impl Iterator<Item = &'e ast::Expr>,
     env: &TypeEnv,
 ) -> ExprType {
-    common_of_types(exprs.map(|expr| type_of(expr, env)), env.schema())
+    let exprs: Vec<&ast::Expr> = exprs.collect();
+    if let Some(ty) = dialect_common_type(&exprs, env) {
+        return ty;
+    }
+    common_of_types(
+        exprs.into_iter().map(|expr| type_of(expr, env)),
+        env.schema(),
+    )
+}
+
+/// The type that the dialect gives the values of `exprs`, when it decides.
+fn dialect_common_type(exprs: &[&ast::Expr], env: &TypeEnv) -> Option<ExprType> {
+    let resolver = env.resolver()?;
+    let chosen = resolver
+        .catalog
+        .dialect
+        .choose_common_type("CASE", &|| {
+            exprs
+                .iter()
+                .map(|expr| super::common_type_input(expr, env))
+                .collect()
+        })
+        .ok()??;
+    Some(cast_type(&chosen, resolver.schema()))
 }
 
 /// The type of the operand `expr`, whose type is `ty`, as a dialect sees it.
