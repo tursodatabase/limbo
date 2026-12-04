@@ -435,3 +435,41 @@ expect {
     abcde|5
     xy|2
 }
+
+test length-of-a-bpchar-ignores-the-trailing-spaces {
+    CREATE TABLE t (c char(4), b bpchar);
+    INSERT INTO t VALUES ('ab', 'ab  ');
+    SELECT length(c), char_length(c), character_length(c), octet_length(c), length(b) FROM t;
+}
+expect {
+    2|2|2|4|2
+}
+
+test bpchar-goes-to-a-text-function-without-its-trailing-spaces {
+    CREATE TABLE t (c char(4), b bpchar);
+    INSERT INTO t VALUES ('ab', 'ab  ');
+    SELECT '[' || upper(c) || ']', '[' || lower(c) || ']', '[' || replace(c, 'b', 'x') || ']', '[' || substr(c, 1, 4) || ']',
+           '[' || reverse(c) || ']', '[' || upper(b) || ']', strpos(c, 'b')
+    FROM t;
+}
+expect {
+    [AB]|[ab]|[ax]|[ab]|[ba]|[AB]|2
+}
+
+test bpchar-keeps-its-trailing-spaces-where-a-function-takes-any-type {
+    CREATE TABLE t (c char(4));
+    INSERT INTO t VALUES ('ab');
+    SELECT '[' || concat(c, 'x') || ']', '[' || format('%s', c) || ']', octet_length(c), length(c) FROM t;
+}
+expect {
+    [ab  x]|[ab  ]|4|2
+}
+
+test bpchar-aggregates {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('ab'), ('cd');
+    SELECT '[' || string_agg(c, ',') || ']', min(c)::text, max(c)::text, count(c) FROM t;
+}
+expect {
+    [ab,cd]|ab|cd|2
+}

@@ -139,6 +139,11 @@ pub(crate) fn choose_function(
     if name == "numeric" && args.len() == 2 {
         return Ok(cast_result("numeric"));
     }
+    if args.iter().any(is_bpchar) {
+        if let Some(choice) = cast_bpchar_to_text(&name, &args) {
+            return Ok(choice);
+        }
+    }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
     }
@@ -202,6 +207,55 @@ fn engine_has_function(name: &str, arg_count: usize) -> bool {
         .flatten()
         .is_some()
         || PERCENTILE_EXTENSION.contains(&name)
+}
+
+/// Casts each bpchar argument to text that a function of PostgreSQL takes as
+/// text, as the implicit cast of bpchar to text does, which drops the spaces at
+/// the end. A function that takes the bpchar itself (`octet_length`, `min`,
+/// `max`) or an argument of any type (`concat`, `format`, `to_json`) gets it as
+/// it is, with its spaces.
+fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+    let cast_args: Vec<Option<ast::Type>> = args
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            (is_bpchar(arg) && takes_text_at(name, args.len(), index)).then(|| type_named("text"))
+        })
+        .collect();
+    if cast_args.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
+}
+
+/// FIXME(pg-catalog): `length`, `char_length` and `character_length` of a bpchar are `bpcharlen`, which counts the characters without the spaces at the end. This takes it for the length of the text that the cast gives, because the functions of pg_proc are not run under their oids yet. The function of the row replaces the exception.
+/// Whether PostgreSQL has a function `name` of `arg_count` arguments that
+/// takes text at `index` and no bpchar there. `length`, `char_length` and
+/// `character_length` have a row for bpchar, but it counts the characters
+/// without the spaces at the end, as the length of the text does.
+fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
+    const TEXT: turso_pg_catalog::Oid = 25;
+    const BPCHAR: turso_pg_catalog::Oid = 1042;
+    if matches!(name, "length" | "char_length" | "character_length") {
+        return true;
+    }
+    let takes = |ty: turso_pg_catalog::Oid| {
+        turso_pg_catalog::PG_PROC.iter().any(|row| {
+            row.proname == name
+                && usize::try_from(row.pronargs) == Ok(arg_count)
+                && row.proargtypes.get(index) == Some(&ty)
+        })
+    };
+    takes(TEXT) && !takes(BPCHAR)
+}
+
+fn is_bpchar(arg: &OperandType) -> bool {
+    matches!(arg, OperandType::Registered(ty)
+        if ty.array_dimensions == 0 && ty.name.eq_ignore_ascii_case("bpchar"))
 }
 
 fn is_numeric(arg: &OperandType) -> bool {
