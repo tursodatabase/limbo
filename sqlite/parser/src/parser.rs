@@ -5321,11 +5321,10 @@ impl<'a> Parser<'a> {
 
         let mut encode = None;
         let mut coerce = None;
-        let mut decode = None;
         let mut default = None;
         let mut operators = Vec::new();
 
-        // Parse optional clauses: ENCODE, COERCE, DECODE, DEFAULT, OPERATOR
+        // Parse optional clauses: ENCODE, COERCE, DEFAULT, OPERATOR
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_ID => {
@@ -5340,11 +5339,6 @@ impl<'a> Parser<'a> {
                             eat_assert!(self, TK_ID);
                             let expr = self.parse_expr(0)?;
                             coerce = Some(expr);
-                        }
-                        "DECODE" => {
-                            eat_assert!(self, TK_ID);
-                            let expr = self.parse_expr(0)?;
-                            decode = Some(expr);
                         }
                         "OPERATOR" => {
                             eat_assert!(self, TK_ID);
@@ -5391,7 +5385,7 @@ impl<'a> Parser<'a> {
                                 let next_kw = from_bytes_as_str(self.peek()?.unwrap().as_bytes())
                                     .to_ascii_uppercase();
                                 match next_kw.as_str() {
-                                    "ENCODE" | "COERCE" | "DECODE" | "OPERATOR" | "DEFAULT" => {
+                                    "ENCODE" | "COERCE" | "OPERATOR" | "DEFAULT" => {
                                         // Naked operator: no function name
                                         None
                                     }
@@ -5446,7 +5440,6 @@ impl<'a> Parser<'a> {
                 base,
                 encode,
                 coerce,
-                decode,
                 operators,
                 default,
             },

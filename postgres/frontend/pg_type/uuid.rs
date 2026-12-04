@@ -258,7 +258,6 @@ mod tests {
     #[test]
     fn uuid_computes_with_its_stored_bytes() {
         assert_eq!(Uuid.representation(), Representation::Encoded);
-        assert!(Uuid.decode().is_none());
         let output = Uuid.output().unwrap();
         let stored = Value::from_slice(&BYTES).unwrap();
         assert_eq!(

@@ -138,7 +138,6 @@ mod tests {
     #[test]
     fn boolean_computes_with_its_stored_value() {
         assert_eq!(Boolean.representation(), Representation::Encoded);
-        assert!(Boolean.decode().is_none());
         assert!(Boolean.output().is_some());
     }
 }

@@ -376,8 +376,7 @@ statements of one query string;
 precision.
 
 Comparing values of two different custom types fails when either type changes
-the values it stores (a STRUCT or UNION, a type with ENCODE or a DECODE other
-than `value`), unless the two already have one order in common, as `numeric`
+the values it stores (a STRUCT or UNION, a type with ENCODE), unless the two already have one order in common, as `numeric`
 and `bigint` do. A domain compares as the type it is declared on, so two
 domains over one type compare as that type. A `date` compares with a `timestamp` and a `timestamptz` as the timestamp at
 midnight of the date, and a `timestamp` compares with a `timestamptz` (`=`, `<`,

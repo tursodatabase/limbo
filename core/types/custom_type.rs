@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// A Rust function that converts `value`, which is never NULL. `params` are
 /// the values written after the type name, such as 10 and 2 in
 /// `numeric(10, 2)`, with NULL for one that is left out. Only a COERCE gets
-/// them. An ENCODE and a DECODE get none.
+/// them. An ENCODE gets none.
 pub type ConversionFn = fn(value: &Value, params: &[Value]) -> Result<Value>;
 
 /// A Rust function that reads `text` as a value of a type. `connection` is
@@ -75,8 +75,7 @@ pub type Subscript = fn(text: &str, subscript: i64) -> Option<String>;
 /// How a type converts a value when it stores the value or reads it back.
 #[derive(Debug, Clone)]
 pub enum Conversion {
-    /// The value stays as it is. `ENCODE value` and `DECODE value` say this in
-    /// CREATE TYPE.
+    /// The value stays as it is. `ENCODE value` says this in CREATE TYPE.
     Unchanged,
     /// A Rust function converts the value. NULL is not converted.
     Function(ConversionFn),
@@ -143,8 +142,7 @@ pub enum Representation {
 /// that was written into the form the type stores. The stored form is then
 /// converted to the BASE as a STRICT column of the BASE converts it. COERCE
 /// checks or adjusts the stored form with the parameters of the column, such
-/// as the 10 and 2 of `numeric(10, 2)`. Reading a column runs DECODE on the
-/// stored form.
+/// as the 10 and 2 of `numeric(10, 2)`.
 ///
 /// The schema reads a `Type` once, when the type is registered.
 pub trait Type: Debug + Send + Sync {
@@ -201,11 +199,6 @@ pub trait Type: Debug + Send + Sync {
     /// COERCE: checks or adjusts the stored form with the parameters of the
     /// column.
     fn coerce(&self) -> Option<Conversion> {
-        None
-    }
-
-    /// DECODE: turns the stored form into the value that is read.
-    fn decode(&self) -> Option<Conversion> {
         None
     }
 
@@ -273,7 +266,7 @@ pub trait Type: Debug + Send + Sync {
 
     /// Whether a PRIMARY KEY of one column of the type is the rowid of its
     /// table, as `INTEGER PRIMARY KEY` is. Such a type has BASE integer and
-    /// no ENCODE or DECODE, so the rowid is the value.
+    /// no ENCODE, so the rowid is the value.
     fn can_be_rowid_alias(&self) -> bool {
         false
     }
@@ -314,8 +307,8 @@ pub trait Type: Debug + Send + Sync {
     }
 }
 
-/// A type that a CREATE TYPE statement defines. Its ENCODE, COERCE and DECODE
-/// are the SQL expressions of the statement.
+/// A type that a CREATE TYPE statement defines. Its ENCODE and COERCE are the
+/// SQL expressions of the statement.
 #[derive(Debug, Clone)]
 pub struct UserType {
     pub name: String,
@@ -323,7 +316,6 @@ pub struct UserType {
     pub base: String,
     pub encode: Option<Box<ast::Expr>>,
     pub coerce: Option<Box<ast::Expr>>,
-    pub decode: Option<Box<ast::Expr>>,
     pub operators: Vec<ast::TypeOperator>,
     pub default: Option<Box<ast::Expr>>,
     pub ordering: Option<TypeOrdering>,
@@ -356,7 +348,6 @@ impl UserType {
                 &values,
             ))),
             coerce: None,
-            decode: None,
             operators: Vec::new(),
             default: None,
             ordering: Some(ordering),
@@ -385,10 +376,6 @@ impl Type for UserType {
 
     fn coerce(&self) -> Option<Conversion> {
         self.coerce.clone().map(Conversion::Expr)
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        self.decode.clone().map(Conversion::Expr)
     }
 
     fn default(&self) -> Option<Box<ast::Expr>> {

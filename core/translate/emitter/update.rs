@@ -27,7 +27,7 @@ use crate::{
         },
         eqp::eqp_detail_for_table_op,
         expr::{
-            emit_constraint_values_decode, emit_dml_partial_index_where, emit_returning_results,
+            emit_constraint_values_output, emit_dml_partial_index_where, emit_returning_results,
             emit_returning_scan_back, emit_table_column, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
             walk_expr, NoConstantOptReason, ReturningBufferCtx, WalkControl,
@@ -722,12 +722,11 @@ fn emit_notnull_constraint_check(
 /// a `trigger_conflict_override` pushed by an enclosing UPSERT `DO UPDATE`
 /// wins, otherwise the outer UPDATE's explicit `OR <conflict>` overrides the
 /// trigger's own conflict resolution. Without an OR clause the trigger's own
-/// resolution applies. `new_form` says which NEW registers hold stored values.
+/// resolution applies.
 fn update_trigger_context(
     program: &ProgramBuilder,
     btree_table: &Arc<BTreeTable>,
     new_registers: Option<Vec<usize>>,
-    new_form: DmlRowForm,
     old_registers: Option<Vec<usize>>,
     or_conflict: ResolveType,
 ) -> TriggerContext {
@@ -738,8 +737,7 @@ fn update_trigger_context(
             .then_some(or_conflict)
     });
 
-    let trigger_ctx =
-        TriggerContext::new(btree_table.clone(), new_registers, new_form, old_registers);
+    let trigger_ctx = TriggerContext::new(btree_table.clone(), new_registers, old_registers);
     match override_conflict {
         Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
         None => trigger_ctx,
@@ -1485,7 +1483,6 @@ fn emit_update_insns<'a>(
                     program,
                     &btree_table,
                     Some(new_registers),
-                    DmlRowForm::StoredExceptUpdated(user_value_columns.clone()),
                     Some(old_registers.clone()),
                     or_conflict,
                 );
@@ -2159,7 +2156,6 @@ fn emit_update_insns<'a>(
                 .any(|s| !s.has_been_evaluated() && s.is_post_write_returning());
             if has_post_write_returning_subqueries {
                 let cache_state = seed_returning_row_image_in_cache(
-                    program,
                     table_references,
                     start,
                     effective_rowid_reg,
@@ -2235,7 +2231,6 @@ fn emit_update_insns<'a>(
                         program,
                         &btree_table,
                         Some(new_registers_after),
-                        DmlRowForm::Stored,
                         old_registers_after,
                         or_conflict,
                     );
@@ -2982,7 +2977,7 @@ fn emit_unique_conflict_halt(
         index,
         (idx_start_reg..idx_start_reg + num_cols).collect(),
     );
-    emit_constraint_values_decode(program, resolver, btree_table, &mut constraint_info)?;
+    emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info)?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(constraint_info)),

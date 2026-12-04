@@ -35,8 +35,7 @@ use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
-    base_value_type, decode_type, first_and_third_arguments, iif_values, query_column_type,
-    value_type, BuiltinType, ExprType,
+    first_and_third_arguments, iif_values, query_column_type, BuiltinType, ExprType,
 };
 use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
@@ -360,8 +359,8 @@ fn resolve_func_return_type(
     let type_of = |arg: &ast::Expr| resolve_check_expr_type(arg, columns, resolver);
     // A call with the wrong number of arguments is reported when it is translated.
     // A function that computes a new value from a custom-type value, such as
-    // abs or substr of a numeric, computes it from the value a read gives,
-    // after DECODE. Its type is not declared, so the result's type is unknown.
+    // abs or substr of a numeric, computes it from the stored value. Its type
+    // is not declared, so the result's type is unknown.
     let first_argument = || args.first().map(|arg| type_of(arg)).transpose();
     match func.result_type() {
         ResultType::Declared(ReturnType::Integer | ReturnType::Boolean) => {
@@ -2872,7 +2871,7 @@ pub(crate) fn find_object_using_sequence(
     }))
 }
 
-/// Validate an encode or decode expression for safety.
+/// Validate an encode or coerce expression for safety.
 /// Rejects subqueries, aggregates, and window functions.
 fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -> Result<()> {
     walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
@@ -3060,12 +3059,11 @@ pub fn translate_create_type(
     }
     check_name_not_cast_to("type", &normalized_name, resolver)?;
 
-    // Validate encode/coerce/decode expressions for safety (only for custom types)
+    // Validate encode and coerce expressions for safety (only for custom types)
     if let ast::CreateTypeBody::CustomType {
         ref params,
         ref encode,
         ref coerce,
-        ref decode,
         ..
     } = body
     {
@@ -3075,10 +3073,7 @@ pub fn translate_create_type(
         if let Some(ref coerce) = coerce {
             validate_type_expr(coerce, "COERCE", &resolver.catalog)?;
         }
-        if let Some(ref decode) = decode {
-            validate_type_expr(decode, "DECODE", &resolver.catalog)?;
-        }
-        crate::schema::check_type_param_use(params, encode, decode)?;
+        crate::schema::check_type_param_use(params, encode)?;
         let type_def = TypeDef::from_create_type(
             resolver.schema().enum_ranks(),
             crate::type_ordering::RankSource::Added,
@@ -3089,12 +3084,11 @@ pub fn translate_create_type(
         resolver
             .schema()
             .plain_value_type(&normalized_name, type_def.value_input_type())?;
-        // A CAST to the type from its own DECODE would run that DECODE again
+        // A CAST to the type from its own COERCE would run that COERCE again
         // without end.
         if type_def_uses_type(&type_def, &type_registry_key(&normalized_name))? {
             bail_parse_error!("cannot create type {normalized_name}: it casts to itself");
         }
-        check_decode_type(&type_def, resolver)?;
     }
 
     // Build canonical SQL (without IF NOT EXISTS) for persistence.
@@ -3166,34 +3160,6 @@ pub fn translate_create_type(
     persist_type_definition(normalized_name, sql, resolver, connection, program)
 }
 
-/// Refuse a DECODE when the kind of value it returns can't be worked out:
-/// comparisons with the type's values convert the other side to that kind,
-/// so they would have to guess it.
-fn check_decode_type(type_def: &TypeDef, resolver: &Resolver) -> Result<()> {
-    let schema = resolver.schema();
-    let syms = resolver.catalog.symbol_table;
-    if value_type(type_def, schema, syms).is_some() {
-        return Ok(());
-    }
-    let name = &type_def.name;
-    if let Some(base) = base_value_type(type_def.base(), schema) {
-        if let Some(ExprType::Custom {
-            type_def: other, ..
-        }) = decode_type(type_def, base, schema, syms)
-        {
-            if schema.type_ordering(&other).is_some() {
-                bail_parse_error!(
-                    "DECODE of type {name} returns a {}, which only compares in its own order; wrap it in CAST(... AS <type>), such as CAST(... AS text)",
-                    other.name
-                );
-            }
-        }
-    }
-    bail_parse_error!(
-        "cannot tell what kind of value DECODE of type {name} returns; wrap it in CAST(... AS <type>), such as CAST(... AS text)"
-    );
-}
-
 /// Build canonical CREATE TYPE SQL from a normalized name and parsed body.
 fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<String> {
     use crate::util::quote_identifier as quote_ident;
@@ -3207,7 +3173,6 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
             base,
             encode,
             coerce,
-            decode,
             default,
             operators,
         } => {
@@ -3237,9 +3202,6 @@ fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<Strin
             }
             if let Some(ref coerce) = coerce {
                 sql.push_str(&format!(" COERCE {coerce}"));
-            }
-            if let Some(ref decode) = decode {
-                sql.push_str(&format!(" DECODE {decode}"));
             }
             if let Some(ref default) = default {
                 sql.push_str(&format!(" DEFAULT {default}"));
@@ -3913,7 +3875,6 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
             base,
             encode,
             coerce,
-            decode,
             cast,
             default,
             // These name functions and comparison rules, never a type.
@@ -3932,7 +3893,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
                 .chain(params.iter().filter_map(|param| param.ty.as_deref()))
                 .collect(),
             // A conversion written in Rust names no type.
-            [encode, coerce, decode, cast]
+            [encode, coerce, cast]
                 .into_iter()
                 .flatten()
                 .filter_map(Conversion::expr)

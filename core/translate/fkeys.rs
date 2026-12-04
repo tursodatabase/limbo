@@ -9,7 +9,7 @@ use crate::translate::emitter::{
     delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
     emit_columns_and_dependencies,
 };
-use crate::translate::expr::{emit_constraint_values_decode, emit_stored_column};
+use crate::translate::expr::{emit_constraint_values_output, emit_stored_column};
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
@@ -1257,7 +1257,7 @@ pub fn emit_fk_child_update_counters(
     Ok(())
 }
 
-/// Builds the error info for a missing parent row, and emits the decode of the
+/// Builds the error info for a missing parent row, and emits the OUTPUT of the
 /// child key values it reports. Emit it on the violation path only.
 pub(crate) fn fk_constraint_info(
     program: &mut ProgramBuilder,
@@ -1275,7 +1275,7 @@ pub(crate) fn fk_constraint_info(
         regs,
         fk.parent_table.as_str().to_string(),
     );
-    emit_constraint_values_decode(program, resolver, child_table, &mut info)?;
+    emit_constraint_values_output(program, resolver, child_table, &mut info)?;
     Ok(info)
 }
 
@@ -1468,30 +1468,6 @@ impl FkActionContext {
             FkActionParentChange::Delete
         }
     }
-}
-
-/// Decode FK key registers in-place for custom type columns.
-/// FK action subprograms are compiled as normal SQL (via translate_inner), which
-/// means column reads in the WHERE clause apply decode automatically. Therefore,
-/// the parameter values passed to subprograms must also be in decoded (user-facing)
-/// form for the comparison to match.
-fn decode_fk_key_registers(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    parent_bt: &BTreeTable,
-    parent_cols: &[String],
-    key_start: usize,
-) -> Result<()> {
-    for (i, pcol) in parent_cols.iter().enumerate() {
-        if let Some((_, col)) = parent_bt.get_column(pcol) {
-            let reg = key_start + i;
-            super::expr::emit_column_expression_form(
-                program, reg, reg, col, true, // custom types require STRICT tables
-                resolver,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// Copy key values from value registers into destination registers.
@@ -1936,14 +1912,6 @@ impl ForeignKeyActions<PreparedFkDeleteAction> {
             match fk_ref.fk.on_delete {
                 RefAct::NoAction | RefAct::Restrict => {}
                 RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => {
-                    // Decode encoded values so they match the subprogram's decoded column reads
-                    decode_fk_key_registers(
-                        program,
-                        resolver,
-                        &parent_bt,
-                        parent_cols,
-                        key_regs_start,
-                    )?;
                     let old_key_registers: Vec<usize> =
                         (key_regs_start..key_regs_start + ncols).collect();
                     let ctx = FkActionContext::new_for_delete(old_key_registers);
@@ -2046,40 +2014,13 @@ pub fn fire_fk_update_actions(
         )?;
         // ON UPDATE CASCADE copies the parent's stored key into a child column
         // of the same type, as PostgreSQL copies a value assigned to a column
-        // of its own type. A child column of another type, or of a type whose
-        // DECODE changes values, gets the parent's value and runs its own
-        // ENCODE. When no key column has a DECODE, the decoded key below is
-        // the stored key.
+        // of its own type. A child column of another type gets the parent's
+        // value and runs its own ENCODE.
         let new_key_is_stored = matches!(fk_ref.fk.on_update, RefAct::Cascade)
             && child_key_takes_parent_stored_key(resolver, &parent_bt, fk_ref)?;
-        let key_has_decode = parent_cols.iter().any(|pcol| {
-            parent_bt
-                .get_column(pcol)
-                .is_some_and(|(_, col)| resolver.schema().column_has_decode(col, true))
-        });
-        let new_stored_key_start = if new_key_is_stored && key_has_decode {
-            let start = program.alloc_registers(ncols);
-            copy_key_from_values(
-                program,
-                &parent_bt,
-                parent_cols,
-                new_values_start,
-                &new_image_layout,
-                new_rowid_reg,
-                start,
-            )?;
-            start
-        } else {
-            new_key_start
-        };
-
-        // Decode encoded values so they match the subprogram's decoded column reads
-        decode_fk_key_registers(program, resolver, &parent_bt, parent_cols, old_key_start)?;
-        decode_fk_key_registers(program, resolver, &parent_bt, parent_cols, new_key_start)?;
 
         let old_key_registers: Vec<usize> = (old_key_start..old_key_start + ncols).collect();
-        let new_key_registers: Vec<usize> =
-            (new_stored_key_start..new_stored_key_start + ncols).collect();
+        let new_key_registers: Vec<usize> = (new_key_start..new_key_start + ncols).collect();
 
         // Check if parent key changed - skip action if all values are equal
         let skip_action = program.allocate_label();
@@ -2111,14 +2052,8 @@ pub fn fire_fk_update_actions(
 
 /// Whether the parent's stored key is also the child's stored key, so ON UPDATE
 /// CASCADE can copy it. Holds when every child key column has the type of its
-/// parent key column and that type's DECODE returns the stored value
-/// unchanged. Columns without a custom type always qualify: their stored form
-/// is their value.
-///
-/// The cascade finds child rows by decoded key. A DECODE that changes values
-/// could read two stored keys back as one value (`DECODE lower(value)` reads
-/// 'A' and 'a' as 'a'), and copying the stored key would then move the child
-/// of another parent.
+/// parent key column. Columns without a custom type always qualify: their
+/// stored form is their value.
 fn child_key_takes_parent_stored_key(
     resolver: &Resolver,
     parent_bt: &BTreeTable,
@@ -2142,10 +2077,10 @@ fn child_key_takes_parent_stored_key(
         {
             return Ok(false);
         }
-        let decode_changes_values = schema
+        let stored_key_differs = schema
             .resolve_type(&parent_col.ty_str, parent_bt.is_strict)?
             .is_some_and(|resolved| !resolved.reads_stored_values_unchanged());
-        if decode_changes_values {
+        if stored_key_differs {
             return Ok(false);
         }
     }
@@ -2304,9 +2239,6 @@ pub fn emit_fk_drop_table_check(
             key_regs_start,
             resolver,
         )?;
-
-        // Decode encoded values so they match the subprogram's decoded column reads
-        decode_fk_key_registers(program, resolver, &parent_tbl, parent_cols, key_regs_start)?;
 
         let old_key_registers: Vec<usize> = (key_regs_start..key_regs_start + ncols).collect();
         let ctx = FkActionContext::new_for_delete(old_key_registers);

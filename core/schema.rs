@@ -140,7 +140,7 @@ use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::collate::{key_collation, CollationSeq, TextCollation};
 use crate::translate::expr::expr_type::{
-    column_type, primitive_value_type, stored_value_type, value_type, BuiltinType, ExprType,
+    base_value_type, column_type, primitive_value_type, stored_value_type, BuiltinType, ExprType,
 };
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{
@@ -267,7 +267,6 @@ pub enum TypeDefKind {
         base: String,
         encode: Option<Conversion>,
         coerce: Option<Conversion>,
-        decode: Option<Conversion>,
         /// What a CAST to the type does to its value before the type stores
         /// it (see `Type::cast`).
         cast: Option<Conversion>,
@@ -276,8 +275,7 @@ pub enum TypeDefKind {
         /// SQLite does.
         ordering: Option<TypeOrdering>,
         /// The kinds of value the type reads as and stores. `None` only while
-        /// the type is being registered (see Schema::update_value_types),
-        /// since a DECODE may call functions of the connection.
+        /// the type is being registered (see Schema::update_value_types).
         kinds: Option<ValueKinds>,
         operators: std::vec::Vec<TypeOperator>,
         /// How operators such as `+` and `-x` run on values of this type.
@@ -295,8 +293,7 @@ pub enum TypeDefKind {
 /// The kinds of value a custom type reads as and stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueKinds {
-    /// What DECODE gives, or the stored value without a DECODE. A domain
-    /// reads as the type it is based on.
+    /// The value a read gives. A domain reads as the type it is based on.
     pub read: BuiltinType,
     /// That of the BASE, which for a domain is the type it is based on.
     pub stored: BuiltinType,
@@ -344,6 +341,7 @@ pub const BINARY_OPERATORS: [&str; 9] = ["+", "-", "*", "/", "%", "&", "|", "<<"
 pub const PREFIX_OPERATORS: [&str; 2] = ["-", "~"];
 
 /// SQLite's binary operator `op` on a value of the type and an operand `other`.
+#[cfg(test)]
 pub(crate) fn sqlite_operator(op: &'static str, other: OperatorArg) -> [OperatorSignature; 2] {
     use OperatorArg::Value;
     [[Value, other], [other, Value]].map(|args| OperatorSignature {
@@ -428,7 +426,6 @@ impl ResolvedType {
         self.chain
             .iter()
             .all(|td| matches!(td.kind, TypeDefKind::Custom { .. }))
-            && self.decode_returns_value_unchanged()
     }
 
     /// The form of a value of the type that expressions compute with: that
@@ -438,13 +435,6 @@ impl ResolvedType {
             .map_or(crate::types::Representation::Decoded, |type_def| {
                 type_def.representation
             })
-    }
-
-    /// Whether every type in the chain has no DECODE, or `DECODE value`.
-    pub fn decode_returns_value_unchanged(&self) -> bool {
-        self.chain
-            .iter()
-            .all(|td| td.decode_returns_value_unchanged())
     }
 
     /// Find the first DEFAULT expression in the type chain (child first, then ancestors).
@@ -458,11 +448,6 @@ impl ResolvedType {
     /// chain has an ENCODE or a COERCE.
     pub fn has_encode_or_coerce(&self) -> bool {
         self.chain.iter().any(|td| td.has_encode_or_coerce())
-    }
-
-    /// Whether reading a stored value of the type runs a DECODE.
-    pub fn has_decode(&self) -> bool {
-        self.chain.iter().any(|td| td.decode().is_some())
     }
 
     /// Whether the type refuses NULL: some type in the chain is NOT NULL.
@@ -587,14 +572,6 @@ impl TypeDef {
         self.encode().is_some() || self.coerce().is_some()
     }
 
-    /// The DECODE of the type (Custom types only).
-    pub fn decode(&self) -> Option<&Conversion> {
-        match &self.kind {
-            TypeDefKind::Custom { decode, .. } => decode.as_ref(),
-            _ => None,
-        }
-    }
-
     /// What a CAST to the type does to its value before the type stores it
     /// (Custom types only).
     pub fn cast(&self) -> Option<&Conversion> {
@@ -605,26 +582,11 @@ impl TypeDef {
     }
 
     /// Whether a column of this type is not the same as a column of its base type: a
-    /// STRUCT or UNION, or a type that converts values when it stores or reads them.
+    /// STRUCT or UNION, or a type that converts values when it stores them.
     /// A type with at most a COERCE check, such as varchar(n), is not, because its
     /// values stay what they were stored as.
     pub fn changes_stored_value(&self) -> bool {
-        self.is_struct()
-            || self.is_union()
-            || self.encode().is_some()
-            || !self.decode_returns_value_unchanged()
-    }
-
-    /// Whether different stored values always read back as different values:
-    /// the DECODE is `value`, or the type is an enum, whose labels are
-    /// distinct.
-    pub fn decode_is_one_to_one(&self) -> bool {
-        self.decode_returns_value_unchanged() || self.enum_values().is_some()
-    }
-
-    /// True when stored values are read back unchanged (no DECODE, or `DECODE value`).
-    pub fn decode_returns_value_unchanged(&self) -> bool {
-        self.decode().is_none_or(Conversion::keeps_value)
+        self.is_struct() || self.is_union() || self.encode().is_some()
     }
 
     /// Returns the base type name.
@@ -711,13 +673,12 @@ impl TypeDef {
 
     /// Whether ORDER BY and CREATE INDEX accept values of the type. A type
     /// with its own order sorts in it. Otherwise values sort by their stored
-    /// value, which only keeps the order of the decoded values when the type
-    /// says so with OPERATOR '<', or has no DECODE and computes with decoded
-    /// values, so the two are the same.
+    /// value, which only keeps the order of the values when the type says so
+    /// with OPERATOR '<', or computes with decoded values, so the two are the
+    /// same.
     pub fn is_sortable(&self) -> bool {
         self.ordering().is_some()
-            || (self.decode().is_none()
-                && self.representation == crate::types::Representation::Decoded)
+            || self.representation == crate::types::Representation::Decoded
             || self.operators().iter().any(|op| op.op == "<")
     }
 
@@ -807,32 +768,16 @@ impl TypeDef {
                 ty.base()
             )));
         };
-        let read = match (ty.reads_as(), ty.decode()) {
-            (Some(StorageClass::Integer), _) => BuiltinType::Integer,
-            (Some(StorageClass::Real), _) => BuiltinType::Real,
-            (Some(StorageClass::Text), _) => BuiltinType::Text,
-            (Some(StorageClass::Blob), _) => BuiltinType::Blob,
-            // Nothing else tells what a Rust function gives, and a wrong
-            // kind would give expressions on the type a wrong type.
-            (None, Some(Conversion::Function(_))) => {
-                return Err(crate::LimboError::InternalError(format!(
-                    "built-in type {} has a DECODE written in Rust and does not say what it reads as",
-                    ty.name()
-                )));
-            }
-            (None, _) => stored,
+        let read = match ty.reads_as() {
+            Some(StorageClass::Integer) => BuiltinType::Integer,
+            Some(StorageClass::Real) => BuiltinType::Real,
+            Some(StorageClass::Text) => BuiltinType::Text,
+            Some(StorageClass::Blob) => BuiltinType::Blob,
+            None => stored,
         };
-        if ty.representation() == crate::types::Representation::Encoded && ty.decode().is_some() {
+        if ty.can_be_rowid_alias() && !(stored == BuiltinType::Integer && ty.encode().is_none()) {
             return Err(crate::LimboError::InternalError(format!(
-                "built-in type {} computes with stored values, so it must have no DECODE",
-                ty.name()
-            )));
-        }
-        if ty.can_be_rowid_alias()
-            && !(stored == BuiltinType::Integer && ty.encode().is_none() && ty.decode().is_none())
-        {
-            return Err(crate::LimboError::InternalError(format!(
-                "built-in type {} can be a rowid alias, so it must have BASE integer and no ENCODE or DECODE",
+                "built-in type {} can be a rowid alias, so it must have BASE integer and no ENCODE",
                 ty.name()
             )));
         }
@@ -858,7 +803,6 @@ impl TypeDef {
                 base,
                 encode,
                 coerce,
-                decode,
                 operators,
                 default,
             } => {
@@ -871,7 +815,6 @@ impl TypeDef {
                     base: base.clone(),
                     encode: encode.clone(),
                     coerce: coerce.clone(),
-                    decode: decode.clone(),
                     operators: operators.clone(),
                     default: default.clone(),
                     ordering: None,
@@ -1006,7 +949,6 @@ impl TypeDef {
                 base: ty.base().to_string(),
                 encode: ty.encode(),
                 coerce: ty.coerce(),
-                decode: ty.decode(),
                 cast: ty.cast(),
                 ordering: ty.ordering(),
                 kinds,
@@ -1052,7 +994,6 @@ impl TypeDef {
                 base: base_type.to_string(),
                 encode: None,
                 coerce: None,
-                decode: None,
                 // A CAST to a domain converts as the type it is based on.
                 cast: None,
                 // A domain has the order and arithmetic of the type it is based on.
@@ -1106,29 +1047,26 @@ impl TypeDef {
 pub(crate) fn check_type_param_use(
     params: &[ast::TypeParam],
     encode: &Option<Box<ast::Expr>>,
-    decode: &Option<Box<ast::Expr>>,
 ) -> crate::Result<()> {
     let type_params: std::vec::Vec<String> = params
         .iter()
         .map(|p| normalize_ident(&p.name))
         .filter(|name| name != "value")
         .collect();
-    for (clause, expr) in [("ENCODE", encode), ("DECODE", decode)] {
-        let Some(expr) = expr else {
-            continue;
-        };
-        walk_expr(expr, &mut |e| {
-            if let Expr::Id(name) | Expr::Name(name) = e {
-                let name = normalize_ident(name.as_str());
-                if type_params.contains(&name) {
-                    return Err(crate::LimboError::ParseError(format!(
-                        "{clause} cannot use type parameter \"{name}\": only COERCE can"
-                    )));
-                }
+    let Some(expr) = encode else {
+        return Ok(());
+    };
+    walk_expr(expr, &mut |e| {
+        if let Expr::Id(name) | Expr::Name(name) = e {
+            let name = normalize_ident(name.as_str());
+            if type_params.contains(&name) {
+                return Err(crate::LimboError::ParseError(format!(
+                    "ENCODE cannot use type parameter \"{name}\": only COERCE can"
+                )));
             }
-            Ok(WalkControl::Continue)
-        })?;
-    }
+        }
+        Ok(WalkControl::Continue)
+    })?;
     Ok(())
 }
 
@@ -2385,15 +2323,6 @@ impl Schema {
                 })
     }
 
-    /// Whether reading the column runs a DECODE, so a read gives a value other
-    /// than the stored one.
-    pub fn column_has_decode(&self, column: &Column, is_strict: bool) -> bool {
-        self.resolve_type(&column.ty_str, is_strict)
-            .ok()
-            .flatten()
-            .is_some_and(|resolved| resolved.has_decode())
-    }
-
     /// Fails when `column` is lossy, so it cannot be an index, UNIQUE, PRIMARY KEY
     /// or FOREIGN KEY column. See [Self::column_is_lossy].
     pub fn check_column_can_be_key(&self, column: &Column, is_strict: bool) -> crate::Result<()> {
@@ -2420,26 +2349,16 @@ impl Schema {
             _ => column.ty_str.clone(),
         };
         crate::bail_parse_error!(
-            "column '{name}' of type '{}{brackets}' cannot be a key: its type has a DECODE other than value, which might read different stored values back as the same value. Index CAST({name} AS {primitive}{brackets}) instead",
+            "column '{name}' of type '{}{brackets}' cannot be a key: its type cannot be resolved. Index CAST({name} AS {primitive}{brackets}) instead",
             column.ty_str
         );
     }
 
     /// Whether different stored values of the column might read back as the same
     /// value, so a key on the column would tell apart values that queries
-    /// treat as equal. The column's type decides: built-in types, types
-    /// without a DECODE and types whose DECODE is `value` are not lossy, and a
-    /// domain or array follows the type it is based on. Everything else is
-    /// lossy, including a type that cannot be resolved.
+    /// treat as equal. A type that cannot be resolved is lossy.
     pub fn column_is_lossy(&self, column: &Column, is_strict: bool) -> bool {
-        match self.resolve_type(&column.ty_str, is_strict) {
-            Ok(None) => false,
-            Ok(Some(resolved)) => !resolved
-                .chain
-                .iter()
-                .all(|td| td.is_builtin || td.decode_is_one_to_one()),
-            Err(_) => true,
-        }
+        self.resolve_type(&column.ty_str, is_strict).is_err()
     }
 
     /// Look up a custom type definition by name without a strictness check.
@@ -2670,28 +2589,27 @@ impl Schema {
     }
 
     /// Parse a CREATE TYPE SQL string and add the type to the in-memory
-    /// registry. `syms` has the functions its DECODE may call.
+    /// registry.
     pub fn add_type_from_sql(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         sql: &str,
-        syms: &SymbolTable,
     ) -> crate::Result<()> {
         self.insert_type_from_sql(dialect, sql, crate::type_ordering::RankSource::Added)?;
-        self.update_value_types(syms)
+        self.update_value_types()
     }
 
-    /// Adds a type to the in-memory registry. `syms` has the functions its
-    /// DECODE may call.
+    /// Adds a type to the in-memory registry.
     #[cfg(test)]
-    pub(crate) fn add_type(&mut self, type_def: TypeDef, syms: &SymbolTable) -> crate::Result<()> {
+    pub(crate) fn add_type(&mut self, type_def: TypeDef) -> crate::Result<()> {
         self.type_registry
             .insert(type_registry_key(&type_def.name), Arc::new(type_def));
-        self.update_value_types(syms)
+        self.update_value_types()
     }
 
     /// Parse a CREATE TYPE or CREATE DOMAIN SQL string and add the type to the
-    /// in-memory registry without working out the kind its DECODE gives.
+    /// in-memory registry without working out the kinds of value it reads as and
+    /// stores.
     fn insert_type_from_sql(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
@@ -2748,7 +2666,7 @@ impl Schema {
     /// definition names (see type_def_uses_type), so a type is worked out only
     /// after all of those are, whatever order the types were added in. Built-in
     /// types name their kinds when they are created.
-    fn update_value_types(&mut self, syms: &SymbolTable) -> Result<()> {
+    fn update_value_types(&mut self) -> Result<()> {
         let mut pending: std::vec::Vec<String> = self
             .type_registry
             .iter()
@@ -2796,9 +2714,9 @@ impl Schema {
                         type_def.name
                     )));
                 };
-                let Some(read) = value_type(type_def, self, syms) else {
+                let Some(read) = base_value_type(type_def.base(), self) else {
                     return Err(LimboError::ParseError(format!(
-                        "cannot tell what kind of value DECODE of type {} returns",
+                        "cannot tell what kind of value type {} reads as",
                         type_def.name
                     )));
                 };
@@ -2817,7 +2735,6 @@ impl Schema {
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
         type_sqls: &[String],
-        syms: &SymbolTable,
     ) -> crate::Result<()> {
         for sql in type_sqls {
             self.insert_type_from_sql(dialect, sql, crate::type_ordering::RankSource::Loaded)
@@ -2825,7 +2742,7 @@ impl Schema {
                     crate::LimboError::Corrupt(format!("malformed database schema - {e}"))
                 })?;
         }
-        self.update_value_types(syms)
+        self.update_value_types()
             .map_err(|e| crate::LimboError::Corrupt(format!("malformed database schema - {e}")))?;
         self.resolve_all_custom_type_affinities()?;
         Ok(())
@@ -4329,7 +4246,7 @@ impl Schema {
             self.refuse_custom_types()?;
         }
         if !type_sqls.is_empty() {
-            self.load_type_definitions(&**dialect, type_sqls, syms)?;
+            self.load_type_definitions(&**dialect, type_sqls)?;
         }
         if !self.namespace_names_loaded && !views.view_info.is_empty() {
             // A view body names tables by their namespace, so the views wait
@@ -9101,9 +9018,8 @@ impl Column {
         Ok(())
     }
     /// The affinity comparisons with the column's values use: that of the
-    /// values a custom type reads as, which may differ from what it stores
-    /// (`BASE text DECODE CAST(value AS real)` compares as REAL). A column
-    /// without a custom type compares by its own affinity, as in SQLite.
+    /// values a custom type reads as. A column without a custom type compares
+    /// by its own affinity, as in SQLite.
     #[inline]
     pub fn comparison_affinity(&self) -> Affinity {
         match self.value_affinity {
@@ -9698,34 +9614,6 @@ mod tests {
     use crate::dialect::cannot_parse::DialectThatCannotParse;
 
     #[derive(Debug)]
-    struct EncodedWithDecode;
-
-    impl crate::types::Type for EncodedWithDecode {
-        fn name(&self) -> &str {
-            "encoded_with_decode"
-        }
-
-        fn params(&self) -> std::vec::Vec<ast::TypeParam> {
-            std::vec![ast::TypeParam {
-                name: "value".to_string(),
-                ty: Some("any".to_string()),
-            }]
-        }
-
-        fn base(&self) -> &str {
-            "integer"
-        }
-
-        fn decode(&self) -> Option<crate::types::Conversion> {
-            Some(crate::types::Conversion::Unchanged)
-        }
-
-        fn representation(&self) -> crate::types::Representation {
-            crate::types::Representation::Encoded
-        }
-    }
-
-    #[derive(Debug)]
     struct EncodedWithoutOrder;
 
     impl crate::types::Type for EncodedWithoutOrder {
@@ -9756,18 +9644,9 @@ mod tests {
     }
 
     #[test]
-    fn a_type_that_computes_with_stored_values_cannot_have_a_decode() {
-        let error = TypeDef::builtin(&EncodedWithDecode).unwrap_err();
-        assert!(
-            error.to_string().contains("must have no DECODE"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
     #[should_panic(expected = "kinds of type price were read before they were worked out")]
     fn reading_the_kind_of_a_type_not_yet_worked_out_panics() {
-        // CREATE TYPE price(value any) BASE text ENCODE value DECODE CAST(value AS real)
+        // CREATE TYPE price(value any) BASE text ENCODE value
         let value = || Box::new(Expr::Id(Name::exact("value".to_string())));
         let body = ast::CreateTypeBody::CustomType {
             params: std::vec![ast::TypeParam {
@@ -9777,14 +9656,6 @@ mod tests {
             base: "text".to_string(),
             encode: Some(value()),
             coerce: None,
-            decode: Some(Box::new(Expr::Cast {
-                expr: value(),
-                type_name: Some(ast::Type {
-                    name: "real".to_string(),
-                    size: None,
-                    array_dimensions: 0,
-                }),
-            })),
             operators: std::vec![],
             default: None,
         };

@@ -17,7 +17,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::{Plan, SelectPlan, TableReferences};
 use crate::type_ordering::TypeOrdering;
-use crate::types::{Conversion, StorageClass, StrictType, TextOutput};
+use crate::types::{StorageClass, StrictType, TextOutput};
 use crate::vdbe::affinity::Affinity;
 use crate::{Result, SymbolTable};
 
@@ -243,13 +243,6 @@ pub(crate) enum TypeEnv<'a> {
         schema: &'a Schema,
         syms: &'a SymbolTable,
     },
-    /// The DECODE of a custom type. `value` is the stored value, a value of
-    /// the type's BASE.
-    TypeBody {
-        value: ExprType,
-        schema: &'a Schema,
-        syms: &'a SymbolTable,
-    },
 }
 
 impl<'a> TypeEnv<'a> {
@@ -272,7 +265,7 @@ impl<'a> TypeEnv<'a> {
     pub(crate) fn schema(&self) -> &Schema {
         match self {
             Self::Statement { resolver, .. } => resolver.schema(),
-            Self::Table { schema, .. } | Self::TypeBody { schema, .. } => schema,
+            Self::Table { schema, .. } => schema,
         }
     }
 
@@ -282,7 +275,7 @@ impl<'a> TypeEnv<'a> {
             Self::Statement { resolver, .. } => resolver.resolve_function(name, arg_count),
             // The schema is read without the connection's dialect. Both
             // dialects resolve built-in functions the same way.
-            Self::Table { syms, .. } | Self::TypeBody { syms, .. } => {
+            Self::Table { syms, .. } => {
                 match crate::dialect::resolve_builtin_function(name, arg_count)? {
                     Some(func) => Ok(Some(func)),
                     None => Ok(syms.resolve_function(name, arg_count).map(Func::External)),
@@ -294,40 +287,29 @@ impl<'a> TypeEnv<'a> {
     pub(super) fn tables(&self) -> Option<&TableReferences> {
         match self {
             Self::Statement { tables, .. } => *tables,
-            Self::Table { .. } | Self::TypeBody { .. } => None,
+            Self::Table { .. } => None,
         }
     }
 
     pub(super) fn resolver(&self) -> Option<&Resolver<'a>> {
         match self {
             Self::Statement { resolver, .. } => Some(resolver),
-            Self::Table { .. } | Self::TypeBody { .. } => None,
+            Self::Table { .. } => None,
         }
     }
 
-    /// The type of a name that is not bound: in a CREATE TYPE body, `value`
-    /// or a parameter, and in an expression over a table that the schema
-    /// reads before it binds it, a column of the table. In a statement a
-    /// name is not bound yet.
+    /// The type of a name that is not bound: in an expression over a table
+    /// that the schema reads before it binds it, a column of the table. In a
+    /// statement a name is not bound yet.
     fn name_type(&self, name: &str) -> ExprType {
-        let value = match self {
-            Self::TypeBody { value, .. } => value,
-            // The schema reads an index expression before it binds it.
-            Self::Table { table, schema, .. } => {
-                return table
-                    .get_column(name)
-                    .map_or(ExprType::NotKnownYet, |(_, column)| {
-                        column_type(column, table.is_strict, schema)
-                    })
-            }
-            Self::Statement { .. } => return ExprType::NotKnownYet,
-        };
-        if name.eq_ignore_ascii_case("value") {
-            return value.clone();
+        match self {
+            Self::Table { table, schema, .. } => table
+                .get_column(name)
+                .map_or(ExprType::NotKnownYet, |(_, column)| {
+                    column_type(column, table.is_strict, schema)
+                }),
+            Self::Statement { .. } => ExprType::NotKnownYet,
         }
-        // A type parameter holds the argument written in the column's type,
-        // such as numeric(10, 2), unconverted, so its kind is not known.
-        ExprType::Unknown
     }
 
     fn self_table_column_type(&self, column: usize) -> Option<ExprType> {
@@ -345,7 +327,6 @@ impl<'a> TypeEnv<'a> {
                 table.is_strict,
                 schema,
             )),
-            Self::TypeBody { .. } => None,
         }
     }
 }
@@ -1039,52 +1020,6 @@ fn stored_type(type_def: &TypeDef) -> ExprType {
     ExprType::Builtin(type_def.stored_type())
 }
 
-/// The kind of value a custom type or domain reads as, worked out when the
-/// type is registered: the kind its DECODE gives, or without a DECODE the
-/// kind of its BASE. A domain reads as the type it is based on. `None` when
-/// the kind can't be worked out, such as a DECODE that gives a text or an integer
-/// depending on the value.
-pub(crate) fn value_type(
-    type_def: &TypeDef,
-    schema: &Schema,
-    syms: &SymbolTable,
-) -> Option<BuiltinType> {
-    let base = base_value_type(type_def.base(), schema)?;
-    match decode_type(type_def, base, schema, syms) {
-        Some(ty) => value_kind(&ty, schema),
-        None => Some(base),
-    }
-}
-
-/// The type of a custom type's DECODE, in which `value` is a value of the
-/// type's BASE, whose kind is `base`. None without a DECODE, or when DECODE
-/// gives `value` unchanged.
-pub(crate) fn decode_type(
-    type_def: &TypeDef,
-    base: BuiltinType,
-    schema: &Schema,
-    syms: &SymbolTable,
-) -> Option<ExprType> {
-    if type_def.decode_returns_value_unchanged() {
-        return None;
-    }
-    let decode = match type_def.decode()? {
-        Conversion::Expr(decode) => decode,
-        // A type written in Rust says what its DECODE gives when it is
-        // registered.
-        Conversion::Function(_) => return Some(ExprType::Builtin(type_def.value_type())),
-        Conversion::Unchanged => return None,
-    };
-    Some(type_of(
-        decode,
-        &TypeEnv::TypeBody {
-            value: ExprType::Builtin(base),
-            schema,
-            syms,
-        },
-    ))
-}
-
 /// The kind of value a BASE holds: that of a type it names, or of a SQLite type.
 pub(crate) fn base_value_type(base: &str, schema: &Schema) -> Option<BuiltinType> {
     match schema.get_type_def_unchecked(base) {
@@ -1112,34 +1047,6 @@ pub(crate) fn primitive_value_type(primitive: &str) -> Option<BuiltinType> {
         StrictType::Stores(StorageClass::Text) => Some(BuiltinType::Text),
         StrictType::Stores(StorageClass::Blob) => Some(BuiltinType::Blob),
         StrictType::Any => None,
-    }
-}
-
-/// The kind of value an expression of type `ty` gives, for a DECODE. None
-/// when it varies, and for a value of a type with its own order, such as
-/// numeric: such a value only compares correctly in that order.
-pub(crate) fn value_kind(ty: &ExprType, schema: &Schema) -> Option<BuiltinType> {
-    match ty {
-        ExprType::Builtin(BuiltinType::Any)
-        | ExprType::Null
-        | ExprType::Unknown
-        | ExprType::NotKnownYet
-        | ExprType::RowValue => None,
-        ExprType::Builtin(BuiltinType::Decimal) => Some(BuiltinType::Real),
-        ExprType::Builtin(BuiltinType::Boolean) => Some(BuiltinType::Integer),
-        ExprType::Builtin(
-            builtin @ (BuiltinType::Integer
-            | BuiltinType::Real
-            | BuiltinType::Numeric
-            | BuiltinType::Text
-            | BuiltinType::Blob),
-        ) => Some(*builtin),
-        ExprType::Untyped => Some(BuiltinType::Text),
-        ExprType::Array { .. } => Some(BuiltinType::Blob),
-        ExprType::Custom { type_def, .. } => match schema.type_ordering(type_def) {
-            Some(_) => None,
-            None => Some(type_def.value_type()),
-        },
     }
 }
 
@@ -2066,34 +1973,6 @@ mod tests {
         );
     }
 
-    /// CREATE TYPE accepts a DECODE only when this gives a kind.
-    #[test]
-    fn value_kind_of_every_type() {
-        let schema = test_schema();
-        let cases = [
-            (builtin(BuiltinType::Integer), Some(BuiltinType::Integer)),
-            (builtin(BuiltinType::Real), Some(BuiltinType::Real)),
-            (builtin(BuiltinType::Decimal), Some(BuiltinType::Real)),
-            (builtin(BuiltinType::Numeric), Some(BuiltinType::Numeric)),
-            (builtin(BuiltinType::Text), Some(BuiltinType::Text)),
-            (builtin(BuiltinType::Blob), Some(BuiltinType::Blob)),
-            (builtin(BuiltinType::Any), None),
-            (ExprType::Untyped, Some(BuiltinType::Text)),
-            (ExprType::Null, None),
-            (ExprType::Unknown, None),
-            (
-                ExprType::array(builtin(BuiltinType::Integer), 1),
-                Some(BuiltinType::Blob),
-            ),
-            (custom("cents", &[]), Some(BuiltinType::Integer)),
-            // numeric compares in its own order, which no affinity gives.
-            (custom("numeric", &[10, 2]), None),
-        ];
-        for (ty, expected) in cases {
-            assert_eq!(value_kind(&ty, &schema), expected, "{ty:?}");
-        }
-    }
-
     fn builtin(ty: BuiltinType) -> ExprType {
         ExprType::Builtin(ty)
     }
@@ -2204,6 +2083,13 @@ mod tests {
             "smallint"
         }
 
+        fn params(&self) -> Vec<ast::TypeParam> {
+            vec![ast::TypeParam {
+                name: "value".to_string(),
+                ty: Some("integer".to_string()),
+            }]
+        }
+
         fn base(&self) -> &str {
             "integer"
         }
@@ -2310,13 +2196,12 @@ mod tests {
                 Arc::new(TypeDef::builtin(&TestSmallint).unwrap()),
             )
             .build();
-        let sql = "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100";
+        let sql = "CREATE TYPE cents BASE integer ENCODE value * 100";
         let cents = ast::CreateTypeBody::CustomType {
             params: vec![],
             base: "integer".to_string(),
             encode: Some(Box::new(binary(id("value"), Operator::Multiply, int(100)))),
             coerce: None,
-            decode: Some(Box::new(binary(id("value"), Operator::Divide, int(100)))),
             operators: vec![],
             default: None,
         };
@@ -2328,7 +2213,7 @@ mod tests {
             sql.to_string(),
         )
         .unwrap();
-        schema.add_type(cents, &SymbolTable::new()).unwrap();
+        schema.add_type(cents).unwrap();
         schema
     }
 }

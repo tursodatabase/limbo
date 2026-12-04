@@ -374,7 +374,7 @@ fn emit_loop_source<'a>(
                 )?;
                 t_ctx
                     .resolver
-                    .cache_expr_reg(Cow::Owned(column.clone()), *reg, false);
+                    .cache_expr_reg(Cow::Owned(column.clone()), *reg);
             }
 
             if let Some(label) = label_emit_nonagg_only_once {
@@ -488,7 +488,7 @@ fn condition_operands_are_available(
         };
         if resolver
             .resolve_cached_expr_reg(e)
-            .is_some_and(|(reg, ..)| payload_regs.contains(&reg))
+            .is_some_and(|reg| payload_regs.contains(&reg))
         {
             return Ok(WalkControl::SkipChildren);
         }

@@ -31,7 +31,7 @@ use crate::{
         trigger_exec::{fire_trigger, TriggerContext},
     },
     vdbe::{
-        builder::{CursorKey, DmlRowForm, ProgramBuilder},
+        builder::{CursorKey, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
     },
     Connection,
@@ -864,7 +864,6 @@ fn emit_delete_row_common(
             column_count: delete_table.columns().len(),
         };
         let cache_state = seed_returning_row_image_in_cache(
-            program,
             table_references,
             columns_start_reg,
             rowid_reg,
@@ -1013,7 +1012,6 @@ fn emit_delete_insns_when_triggers_present(
             let trigger_ctx = TriggerContext::new(
                 btree_table,
                 None, // No NEW for DELETE
-                DmlRowForm::Stored,
                 Some(old_registers),
             );
 
@@ -1078,7 +1076,6 @@ fn emit_delete_insns_when_triggers_present(
             let trigger_ctx_after = TriggerContext::new(
                 btree_table,
                 None, // No NEW for DELETE
-                DmlRowForm::Stored,
                 Some(old_registers),
             );
 

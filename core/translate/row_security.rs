@@ -31,11 +31,8 @@ use crate::{
             validate_function_tail, walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference,
             WalkControl,
         },
-        expression_index::{expression_index_column_usage, single_table_column_usage},
-        plan::{
-            ColumnUsedMask, JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm,
-            WhereTermOrigin,
-        },
+        expression_index::single_table_column_usage,
+        plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
         roles,
         schema::emit_schema_cookie,
@@ -228,28 +225,12 @@ pub(crate) fn emit_row_checks<'a>(
     let btree = table
         .btree()
         .expect("row-level security checks rows of B-tree tables");
-    let mut read_columns = ColumnUsedMask::default();
-    for check in checks {
-        let mut expr = check.condition.expr.clone();
-        replace_scalar_selects(&mut expr);
-        bind_self_reference(
-            &mut expr,
-            &table.table,
-            table.internal_id,
-            table.namespace,
-            SelfReference::RowSecurityPolicy,
-            resolver,
-        )?;
-        read_columns.union_with(&expression_index_column_usage(&expr))?;
-    }
     with_columns_in_registers(
         program,
         resolver,
-        &btree,
         rowid_reg,
         columns,
         table,
-        &read_columns,
         |program, resolver, _| {
             for check in checks {
                 let expr = bind_policy_expr(&check.condition.expr, table, resolver, program)?;

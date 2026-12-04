@@ -96,10 +96,7 @@ pub(crate) use affinity::{
     comparison_affinity, do_comparison_affinity, expr_data_type, get_expr_affinity,
     StorageClassMask,
 };
-pub(crate) use arrays::{
-    emit_array_decode, emit_array_leaf_loop, emit_custom_type_decode_columns,
-    emit_custom_type_encode_columns, ArrayInput,
-};
+pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
@@ -114,10 +111,9 @@ pub(crate) use custom_type_operators::{
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{
-    emit_coerce_rowid, emit_column_expression_form, emit_constraint_values_decode, emit_conversion,
-    emit_conversion_with_params, emit_dml_expr_index_value, emit_dml_partial_index_where,
-    emit_encode_for_comparison, emit_expression_form, emit_output_for_assignment,
-    emit_output_for_other_type, emit_store_value, emit_trigger_decode_registers,
+    emit_coerce_rowid, emit_constraint_values_output, emit_conversion_with_params,
+    emit_dml_expr_index_value, emit_dml_partial_index_where, emit_encode_for_comparison,
+    emit_output_for_assignment, emit_output_for_other_type, emit_store_value,
     emit_untyped_operand_store,
 };
 pub(crate) use custom_types::{runs_custom_type_function, takes_input_of_type};

@@ -375,7 +375,6 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
         // Test type functions (for custom type system testing)
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
-        "test_uint_decode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintDecode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),
         "string_reverse" | "reverse" => Ok(Some(Func::Scalar(ScalarFunc::StringReverse))),
@@ -988,13 +987,6 @@ pub fn call_builtin_scalar(
                         "test_uint_encode: unsupported type".to_string(),
                     ));
                 }
-            })
-        }
-        ScalarFunc::TestUintDecode => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                other => other.clone(),
             })
         }
         ScalarFunc::StringReverse => {

@@ -14620,9 +14620,8 @@ pub fn op_add_type(
         },
     };
     let conn = connection.clone();
-    let syms = conn.syms.read();
     conn.with_database_schema_mut(*db, |schema| {
-        schema.add_type_from_sql(conn.dialect().as_ref(), &sql, &syms)
+        schema.add_type_from_sql(conn.dialect().as_ref(), &sql)
     })??;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

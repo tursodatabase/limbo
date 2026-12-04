@@ -9,10 +9,9 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bound_to_table, emit_column_expression_form, emit_constraint_values_decode,
-        emit_schema_condition_flag, emit_stored_column, emit_table_column,
-        translate_check_constraint_jumps, translate_expr_no_constant_opt, walk_expr,
-        NoConstantOptReason, WalkControl,
+        bound_to_table, emit_constraint_values_output, emit_schema_condition_flag,
+        emit_stored_column, emit_table_column, translate_check_constraint_jumps,
+        translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -38,9 +37,8 @@ use crate::schema::{
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
-use crate::translate::expression_index::single_table_column_usage;
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::{ColumnMask, ColumnUsedMask};
+use crate::translate::plan::ColumnMask;
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -110,13 +108,10 @@ fn init_exists_result_regs(
 pub struct CachedExprReg<'a> {
     pub expr: Cow<'a, ast::Expr>,
     pub reg: usize,
-    pub needs_decode: bool,
     /// The [Resolver::query_level] of the query that computes the aggregate
     /// call `expr` into `reg`, or None if `expr` is not such a call.
     pub aggregate_of_query_level: Option<usize>,
 }
-
-pub type CachedExprRegHit = (usize, bool);
 
 /// Whether SQLite's DQS (double-quoted strings) misfeature is enabled for DML.
 /// When `Enabled`, unresolved double-quoted identifiers fall back to string literals;
@@ -147,8 +142,6 @@ pub struct Resolver<'a> {
     pub(crate) catalog: CatalogContext<'a>,
     pub expr_to_reg_cache_enabled: bool,
     /// Cache entries for previously translated expressions.
-    /// The `needs_custom_type_decode` flag is true for hash-join payload registers
-    /// that contain raw encoded values and need DECODE applied when read.
     pub expr_to_reg_cache: Vec<CachedExprReg<'a>>,
     /// The number of queries that the code being made is nested in.
     pub(crate) query_level: usize,
@@ -219,15 +212,6 @@ impl RegisterColumn {
             affinity: column.affinity(),
             collation: crate::translate::collate::column_collation(column),
             column_type: column_type(column, is_strict, schema),
-        }
-    }
-
-    /// A column of the table being written whose register holds the value
-    /// DECODE gave, so comparisons use the affinity of that value's kind.
-    pub fn decoded_table_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
-        Self {
-            affinity: column.comparison_affinity(),
-            ..Self::table_column(column, is_strict, schema)
         }
     }
 
@@ -686,11 +670,10 @@ impl<'a> Resolver<'a> {
         self.expr_to_reg_cache_enabled = true;
     }
 
-    pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize, needs_decode: bool) {
+    pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
         self.expr_to_reg_cache.push(CachedExprReg {
             expr,
             reg,
-            needs_decode,
             aggregate_of_query_level: None,
         });
     }
@@ -701,7 +684,6 @@ impl<'a> Resolver<'a> {
         self.expr_to_reg_cache.push(CachedExprReg {
             expr,
             reg,
-            needs_decode: false,
             aggregate_of_query_level: Some(self.query_level),
         });
     }
@@ -713,32 +695,31 @@ impl<'a> Resolver<'a> {
         &self,
         call: &ast::Expr,
         queries_out: usize,
-    ) -> Option<CachedExprRegHit> {
+    ) -> Option<usize> {
         let level = self.query_level.checked_sub(queries_out)?;
         self.expr_to_reg_cache
             .iter()
             .rev()
             .filter(|entry| entry.aggregate_of_query_level == Some(level))
             .find(|entry| exprs_are_equivalent(call, &entry.expr))
-            .map(|entry| (entry.reg, entry.needs_decode))
+            .map(|entry| entry.reg)
     }
 
     pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
         self.catalog.resolve_collation(name)
     }
 
-    /// Returns the register and decode flag for a previously translated expression.
+    /// Returns the register of a previously translated expression.
     ///
     /// We scan from newest to oldest so later translations win when equivalent
     /// expressions are seen multiple times in the same translation pass.
-    /// Returns `(register, needs_custom_type_decode)`.
-    pub fn resolve_cached_expr_reg(&self, expr: &ast::Expr) -> Option<CachedExprRegHit> {
+    pub fn resolve_cached_expr_reg(&self, expr: &ast::Expr) -> Option<usize> {
         if self.expr_to_reg_cache_enabled {
             self.expr_to_reg_cache
                 .iter()
                 .rev()
                 .find(|entry| exprs_are_equivalent(expr, &entry.expr))
-                .map(|entry| (entry.reg, entry.needs_decode))
+                .map(|entry| entry.reg)
         } else {
             None
         }
@@ -2355,7 +2336,7 @@ fn emit_check_constraint_bytecode(
                     col_names,
                 );
                 if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
-                    emit_constraint_values_decode(program, resolver, &table, &mut constraint_info)?;
+                    emit_constraint_values_output(program, resolver, &table, &mut constraint_info)?;
                 }
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
@@ -2394,23 +2375,17 @@ pub(crate) fn emit_check_constraints<'a>(
         return Ok(());
     }
     let target = &referenced_tables.joined_tables()[0];
-    let mut read_columns = ColumnUsedMask::default();
     let mut bound_checks = Vec::with_capacity(check_constraints.len());
     for check in check_constraints {
         let expr = bound_to_table(check.bound_expr(), target.internal_id);
-        if let Some((_, columns)) = single_table_column_usage(&expr) {
-            read_columns.union_with(&columns)?;
-        }
         bound_checks.push((check, expr));
     }
     with_columns_in_registers(
         program,
         resolver,
-        table,
         rowid_reg,
         stored_columns,
         target,
-        &read_columns,
         |program, resolver, stored_column_mappings| {
             emit_check_constraint_bytecode(
                 program,
@@ -2427,28 +2402,21 @@ pub(crate) fn emit_check_constraints<'a>(
     )
 }
 
-/// Runs `emit` with the resolver reading the columns of a row of `table`,
+/// Runs `emit` with the resolver reading the columns of a row of a table,
 /// which `target` scans, from registers instead of a cursor: the rowid from
 /// `rowid_reg`, and each column from the register `stored_columns` gives,
 /// which holds its stored value, after ENCODE. `stored_columns` gives every
-/// column of the table, in order. A custom-type column in `read_columns` is
-/// DECODEd into a new register first, so that expressions see the value a
-/// SELECT reads. `emit` gets each column's name and stored register.
-#[allow(clippy::too_many_arguments)]
+/// column of the table, in order. `emit` gets each column's name and stored
+/// register.
 pub(crate) fn with_columns_in_registers<'a>(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table: &BTreeTable,
     rowid_reg: usize,
     stored_columns: impl Iterator<Item = (&'a Column, usize)>,
     target: &JoinedTable,
-    read_columns: &ColumnUsedMask,
     emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver, &[(&'a str, usize)]) -> Result<()>,
 ) -> Result<()> {
     let mut stored_column_mappings = Vec::new();
-    // An expression sees the values a SELECT reads, so it reads a custom-type
-    // column after DECODE, as `ceil(n)` on a numeric must compute from 4.50,
-    // not from the stored blob. Only the columns it reads are decoded.
     let mut column_mappings = Vec::new();
     for (idx, (column, stored_reg)) in stored_columns.enumerate() {
         turso_assert!(column.name == target.columns()[idx].name);
@@ -2456,23 +2424,7 @@ pub(crate) fn with_columns_in_registers<'a>(
             continue;
         };
         stored_column_mappings.push((col_name, stored_reg));
-        let register = if resolver.schema().column_has_decode(column, table.is_strict)
-            && read_columns.get(idx)
-        {
-            let decoded_reg = program.alloc_register();
-            emit_column_expression_form(
-                program,
-                stored_reg,
-                decoded_reg,
-                column,
-                table.is_strict,
-                resolver,
-            )?;
-            decoded_reg
-        } else {
-            stored_reg
-        };
-        column_mappings.push((idx, column.is_rowid_alias(), register));
+        column_mappings.push((idx, column.is_rowid_alias(), stored_reg));
     }
     let initial_cache_size = resolver.expr_to_reg_cache.len();
     resolver.cache_expr_reg(
@@ -2481,7 +2433,6 @@ pub(crate) fn with_columns_in_registers<'a>(
             table: target.internal_id,
         }),
         rowid_reg,
-        false,
     );
     for (column, is_rowid_alias, register) in column_mappings {
         resolver.cache_expr_reg(
@@ -2492,7 +2443,6 @@ pub(crate) fn with_columns_in_registers<'a>(
                 is_rowid_alias,
             }),
             register,
-            false,
         );
     }
 

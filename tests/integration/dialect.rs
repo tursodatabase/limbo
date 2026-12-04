@@ -1623,9 +1623,9 @@ fn dialect_registers_a_type_written_in_rust() {
     assert_eq!(
         rows,
         vec![
-            // ENCODE stored HELLO, and DECODE added the question mark.
+            // ENCODE stored HELLO.
             vec![
-                Value::build_text("HELLO?"),
+                Value::build_text("HELLO"),
                 Value::from_i64(1),
                 Value::from_i64(0)
             ],
@@ -1952,7 +1952,7 @@ fn a_type_with_an_encode_cannot_be_a_rowid_alias() {
     assert!(
         error
             .to_string()
-            .contains("must have BASE integer and no ENCODE or DECODE"),
+            .contains("must have BASE integer and no ENCODE"),
         "{error}"
     );
 }
@@ -2065,12 +2065,6 @@ impl Type for Loud {
     fn encode(&self) -> Option<Conversion> {
         Some(Conversion::Function(|value, _params| {
             Ok(Value::build_text(value.to_string().to_uppercase()))
-        }))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            Ok(Value::build_text(format!("{value}?")))
         }))
     }
 
@@ -2513,7 +2507,7 @@ fn the_catalog_gets_new_and_dropped_types_and_domains() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")
+    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100")
         .unwrap();
     conn.execute("CREATE DOMAIN positive AS integer CHECK (value > 0)")
         .unwrap();
@@ -2641,16 +2635,6 @@ impl Type for MagnitudeInt {
         }))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| match value {
-            Value::Blob(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-                Ok(bytes) => Ok(Value::from_i64(i64::from_be_bytes(bytes))),
-                Err(_) => Err(LimboError::Constraint("not 8 bytes".to_string())),
-            },
-            other => Ok(other.clone()),
-        }))
-    }
-
     fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
         Some(turso_core::types::StorageClass::Integer)
     }
@@ -2699,7 +2683,14 @@ fn integers(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<i64>> {
         .run_collect_rows()
         .unwrap()
         .iter()
-        .map(|row| row.iter().map(|value| value.as_int().unwrap()).collect())
+        .map(|row| {
+            row.iter()
+                .map(|value| match value {
+                    Value::Blob(bytes) => i64::from_be_bytes(bytes.as_slice().try_into().unwrap()),
+                    other => other.as_int().unwrap(),
+                })
+                .collect()
+        })
         .collect()
 }
 
@@ -2907,17 +2898,6 @@ impl Type for Labelled {
         }))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| match value {
-            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
-                .iter()
-                .find(|(_, label_id)| label_id == id)
-                .map(|(label, _)| Value::build_text(*label))
-                .ok_or_else(|| LimboError::Constraint(format!("{id} is not a label id"))),
-            other => Ok(other.clone()),
-        }))
-    }
-
     fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
         Some(turso_core::types::StorageClass::Text)
     }
@@ -2996,7 +2976,14 @@ fn labelled_order(ranks: &turso_core::type_ordering::EnumRanks, labels: &[&str])
 fn labels(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
     first_column(conn, sql)
         .iter()
-        .map(|value| value.to_string())
+        .map(|value| match value {
+            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
+                .iter()
+                .find(|(_, label_id)| label_id == id)
+                .map(|(label, _)| label.to_string())
+                .unwrap(),
+            other => other.to_string(),
+        })
         .collect()
 }
 
