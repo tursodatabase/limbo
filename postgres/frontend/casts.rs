@@ -700,6 +700,7 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Blob(bytes), CastType::Bytea) => encode_bytea(bytes, false),
         (Value::Blob(bytes), CastType::MacAddr | CastType::MacAddr8) => mac_address_text(bytes),
         (Value::Blob(_), CastType::Inet | CastType::Cidr) => network_text(value)?,
+        (Value::Blob(_), CastType::Uuid) => crate::pg_type::uuid_output(value)?,
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,

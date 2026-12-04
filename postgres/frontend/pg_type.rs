@@ -48,7 +48,7 @@ pub(crate) use numeric_operators::{
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
-pub(crate) use uuid::{canonical_uuid, random_uuid_text};
+pub(crate) use uuid::{random_uuid, uuid_bytes, uuid_output};
 pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
 
 /// Whether `byte` is white space as C's `isspace` says in the C locale.

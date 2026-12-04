@@ -3754,13 +3754,13 @@ fn test_postgres_select_now_and_uuid(db: TempDatabase) {
     drop(stmt);
 
     // SELECT gen_random_uuid()
-    let mut stmt = conn.prepare("SELECT gen_random_uuid()").unwrap();
+    let mut stmt = conn.prepare("SELECT gen_random_uuid()::text").unwrap();
     let StepResult::Row = stmt.step().unwrap() else {
         panic!("expected row");
     };
     let row = stmt.row().unwrap();
     let Value::Text(uuid) = row.get_value(0) else {
-        panic!("expected text from gen_random_uuid()");
+        panic!("expected text from gen_random_uuid()::text");
     };
     assert_eq!(
         uuid.value.split('-').count(),

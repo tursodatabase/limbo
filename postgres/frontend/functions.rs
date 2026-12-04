@@ -448,7 +448,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         },
         "gen_random_uuid"(FunctionArity::Exact(0), false) => {
             let io = &connection.get_pager().io;
-            Uuid(crate::pg_type::random_uuid_text(
+            Uuid(crate::pg_type::random_uuid(
                 io.generate_random_number(),
                 io.generate_random_number(),
             ))
@@ -605,15 +605,14 @@ impl ScalarReturn for Boolean {
     }
 }
 
-/// A `uuid` value in its text form, such as
-/// `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`.
-pub(crate) struct Uuid(pub(crate) String);
+/// A `uuid` value as its 16 bytes.
+pub(crate) struct Uuid(pub(crate) [u8; 16]);
 
 impl ScalarReturn for Uuid {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("uuid"));
 
     fn into_value(self) -> Value {
-        Value::build_text(self.0)
+        Value::from_slice(&self.0).expect("16 bytes fit in memory")
     }
 }
 
@@ -1982,6 +1981,8 @@ enum JsonElement {
     Jsonb,
     /// `"\\x0102"`: the bytes in hex, as a string.
     Bytea,
+    /// The canonical text of the 16 bytes, as a JSON string.
+    Uuid,
     /// The name of the relation that has the value as its oid, as a JSON
     /// string.
     RegClass,
@@ -2012,6 +2013,7 @@ impl JsonElement {
             "jsonb" => Self::Jsonb,
             // A cast to bytea is a cast to blob, so a blob is a bytea.
             "bytea" | "blob" => Self::Bytea,
+            "uuid" => Self::Uuid,
             "regclass" => Self::RegClass,
             "regtype" => Self::RegType,
             "date" => Self::Date,
@@ -2048,7 +2050,8 @@ fn write_json_array_level(
             json.push_str(separator);
         }
         let inner_level = level < layout.dimensions
-            || (matches!(element, Value::Blob(_)) && !matches!(layout.element, JsonElement::Bytea));
+            || (matches!(element, Value::Blob(_))
+                && !matches!(layout.element, JsonElement::Bytea | JsonElement::Uuid));
         match element {
             Value::Null => json.push_str("null"),
             // Only the outermost level gets line feeds, as in PostgreSQL.
@@ -2098,6 +2101,9 @@ fn write_json_element(
             Some(false) => json.push_str("false"),
             None => write_json_string(text.as_str(), json),
         },
+        (JsonElement::Uuid, Value::Blob(_)) => {
+            write_json_string(&crate::pg_type::uuid_output(element)?, json)
+        }
         (JsonElement::Json, Value::Text(text)) => json.push_str(text.as_str()),
         // A jsonb value that a column stores is in the form jsonb_out writes
         // it. The value is read and written again all the same, so that a
