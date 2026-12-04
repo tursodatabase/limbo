@@ -369,6 +369,10 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             crate::pg_type::varchar_length_coercion,
             args,
         )?,
+        "numeric"(FunctionArity::Exact(2), true) => match (args[0].get_value(), args[1].get_value().as_int()) {
+            (Value::Null, _) | (_, None) => Value::Null,
+            (value, Some(typmod)) => crate::pg_type::numeric_modifier_coercion(value, typmod)?,
+        },
         "bpchar"(FunctionArity::Exact(3), true) => crate::pg_type::length_coercion_function(
             crate::pg_type::bpchar_length_coercion,
             args,

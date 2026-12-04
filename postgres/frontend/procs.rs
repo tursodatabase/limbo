@@ -88,6 +88,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1531, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[602], 701, "path_length"),
     (1598, "random", "f", false, true, false, "v", "r", 1.0, 0.0, 0, &[], 701, "drandom"),
     (1681, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1560], 23, "bitlength"),
+    (1703, "numeric", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700, 23], 1700, "numeric"),
     (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
     (1713, "length", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[17, 19], 23, "length_in_encoding"),
     (1715, "cidr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "inet_to_cidr"),

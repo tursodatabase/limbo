@@ -31,7 +31,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 52] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -42,6 +42,7 @@ const NUMERIC_ROWS: [(&str, NumericRow); 52] = [
     ("least", NumericRow::PassThrough),
     ("count", NumericRow::PassThrough),
     ("pg_cast", NumericRow::PassThrough),
+    ("numeric", NumericRow::PassThrough),
     ("typeof", NumericRow::PassThrough),
     ("unlikely", NumericRow::PassThrough),
     ("to_json", NumericRow::PassThrough),
@@ -133,6 +134,10 @@ pub(crate) fn choose_function(
     let args = args();
     if PROCS.iter().any(|row| row.name == name) {
         check_arguments_that_never_cast(&name, &args)?;
+    }
+    // `numeric(numeric, int4)` gives a numeric.
+    if name == "numeric" && args.len() == 2 {
+        return Ok(cast_result("numeric"));
     }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);

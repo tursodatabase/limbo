@@ -191,3 +191,18 @@ test trunc-of-a-numeric-to-a-number-of-digits {
 expect {
     1.5|-1.5|120|1|1.6
 }
+
+test numeric-function-of-pg-cast-rounds-to-the-type-modifier {
+    SELECT "numeric"(1.239, 327686), "numeric"(2.5, 262148), "numeric"(1.5, -1);
+}
+expect {
+    1.24|3|1.5
+}
+
+test numeric-function-of-pg-cast-refuses-a-number-that-is-too-large {
+    SELECT "numeric"(1234.5, 327686);
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}

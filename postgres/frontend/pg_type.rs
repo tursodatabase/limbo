@@ -49,6 +49,7 @@ pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
+pub(crate) use numeric::numeric_modifier_coercion;
 pub use numeric::NumericType;
 pub(crate) use numeric_operators::{
     numeric_function_name, numeric_function_takes, register_numeric_operator_functions,

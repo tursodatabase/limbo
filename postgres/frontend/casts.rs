@@ -205,6 +205,7 @@ use CastType::*;
 const CASTS: &[Cast] = &[
     cast_by(BpChar, BpChar, I, 668),
     cast_by(Varchar, Varchar, I, 669),
+    cast_by(Numeric, Numeric, I, 1703),
     cast(Name, Text, I),
     cast(Text, Name, I),
     cast(Name, BpChar, A),
@@ -335,7 +336,7 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
         let method = match (cast.source, cast.target) {
             (Json, Jsonb) | (Jsonb, Json) => "i",
             (Cidr, Inet) => "b",
-            (Varchar, Varchar) | (BpChar, BpChar) => "f",
+            (Varchar, Varchar) | (BpChar, BpChar) | (Numeric, Numeric) => "f",
             (Text | Varchar, Text | Varchar | BpChar) => "b",
             _ => "f",
         };

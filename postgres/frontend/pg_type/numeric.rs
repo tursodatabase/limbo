@@ -4,7 +4,7 @@ use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature, RangeOffsets};
 use turso_core::type_ordering::TypeOrdering;
-use turso_core::types::{Conversion, TextInput, TextOutput, Type};
+use turso_core::types::{TextInput, TextOutput, Type};
 use turso_core::{
     fit_stored_numeric, format_numeric_text, stored_numeric_from_text, stored_numeric_text,
     LimboError, Numeric, Result, Value,
@@ -62,12 +62,6 @@ impl Type for NumericType {
         true
     }
 
-    fn coerce(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, params| {
-            fit_stored_numeric(value, &params[0], &params[1])
-        }))
-    }
-
     fn range_offsets(&self) -> RangeOffsets {
         RangeOffsets::Numeric
     }
@@ -104,6 +98,19 @@ impl Type for NumericType {
         signatures.push(call("-", &[Value], "pg_numeric_neg"));
         signatures
     }
+}
+
+/// `numeric(numeric, int4)` (numeric.c): `value` as a numeric with the
+/// precision and the scale that the type modifier `typmod` holds. A type
+/// modifier of -1 has none.
+pub(crate) fn numeric_modifier_coercion(value: &Value, typmod: i64) -> Result<Value> {
+    if typmod < super::VARHDRSZ {
+        return Ok(value.clone());
+    }
+    let modifier = typmod - super::VARHDRSZ;
+    let precision = (modifier >> 16) & 0xffff;
+    let scale = ((modifier & 0x7ff) ^ 1024) - 1024;
+    fit_stored_numeric(value, &Value::from_i64(precision), &Value::from_i64(scale))
 }
 
 /// The text of a numeric as it is read. An element of an array can still hold
