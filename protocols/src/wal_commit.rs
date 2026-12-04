@@ -199,176 +199,193 @@ impl CommitCore {
         }
     }
 
+    /// Runs phases until the core emits an effect, or the commit is done or
+    /// failed.
     pub fn step<S: WalCommitShared>(&mut self, sh: &mut S) -> Step {
         loop {
-            match self.phase {
-                Phase::LoadPages => {
-                    return self.emit(
-                        Phase::AwaitPages { db_size: DbSize(0) },
-                        Effect::LoadDirtyPages,
-                    );
-                }
-                Phase::CheckHeader => {
-                    if sh.wal_initialized() {
-                        self.phase = self.after_header();
-                    } else {
-                        return self.emit(Phase::AwaitHeader, Effect::WriteHeader);
-                    }
-                }
-                Phase::AwaitHeader => match self.take_result() {
-                    // After a failed WAL fsync, a header fsync does not prove
-                    // that the header is on disk. The shell also refuses the
-                    // fsync, but the core does not depend on the shell for this.
-                    EffectResult::Ok if sh.sync_failed() => {
-                        self.phase = Phase::Failed(CommitError::HeaderSync(IoError::SyncFailed));
-                    }
-                    EffectResult::Ok => {
-                        return self.emit(Phase::AwaitHeaderSync, Effect::SyncHeader);
-                    }
-                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Header(e)),
-                    r => self.unexpected(r),
-                },
-                Phase::AwaitHeaderSync => match self.take_result() {
-                    EffectResult::Ok => {
-                        sh.mark_initialized();
-                        self.phase = self.after_header();
-                    }
-                    EffectResult::Err(e) => {
-                        sh.mark_sync_failed();
-                        self.phase = Phase::Failed(CommitError::HeaderSync(e));
-                    }
-                    r => self.unexpected(r),
-                },
-                Phase::GetDbSize => return self.emit(Phase::AwaitDbSize, Effect::ReadDbSize),
-                Phase::AwaitDbSize => match self.take_result() {
-                    EffectResult::DbSize(db_size) => {
-                        return self.emit(Phase::AwaitPages { db_size }, Effect::LoadDirtyPages);
-                    }
-                    r => self.unexpected(r),
-                },
-                Phase::AwaitPages { db_size } => match self.take_result() {
-                    EffectResult::Pages(0) => {
-                        self.phase = match self.cfg.mode {
-                            // No dirty pages, but frames written through
-                            // `write_frame_raw` can still owe an fsync.
-                            Mode::Commit => Phase::CheckSync,
-                            Mode::Append => Phase::Done(Outcome::Appended),
-                        }
-                    }
-                    EffectResult::Pages(pages) => {
-                        self.phase = match self.cfg.mode {
-                            Mode::Commit => Phase::ReserveRange { db_size, pages },
-                            Mode::Append => {
-                                self.pages = pages;
-                                Phase::CheckHeader
-                            }
-                        }
-                    }
-                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Load(e)),
-                    r => self.unexpected(r),
-                },
-                Phase::ReserveRange { db_size, pages } => {
-                    let FrameNo(local) = sh.local_max_frame();
-                    let range = FrameRange {
-                        first: FrameNo(local + 1),
-                        last: FrameNo(local + u64::from(pages)),
-                    };
-                    self.range = Some(range);
-                    return self.emit(Phase::AwaitWrites, Effect::WriteFrames { range, db_size });
-                }
-                Phase::AwaitWrites => match self.take_result() {
-                    EffectResult::Ok => {
-                        self.phase = match self.cfg.mode {
-                            Mode::Commit => Phase::CheckSync,
-                            // An append does not fsync: the next commit does.
-                            Mode::Append => Phase::PublishFrames,
-                        }
-                    }
-                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Write(e)),
-                    r => self.unexpected(r),
-                },
-                // All writes finished before this phase: an fsync submitted
-                // before a partial write is resubmitted does not make the
-                // write durable.
-                Phase::CheckSync => {
-                    let owes_sync = self.range.is_some() || sh.is_dirty();
-                    if self.cfg.sync_full && owes_sync {
-                        // A failed fsync can drop the dirty pages and mark
-                        // them clean. Then a later fsync succeeds, but it
-                        // does not prove that the frames are on disk.
-                        if sh.sync_failed() {
-                            self.phase = self.sync_error(IoError::SyncFailed);
-                            continue;
-                        }
-                        return self.emit(Phase::AwaitSync, Effect::SyncWal);
-                    }
-                    self.phase = self.after_sync();
-                }
-                Phase::AwaitSync => match self.take_result() {
-                    EffectResult::Ok => {
-                        sh.clear_dirty();
-                        self.phase = self.after_sync();
-                    }
-                    EffectResult::Err(e) => {
-                        sh.mark_sync_failed();
-                        self.phase = self.sync_error(e);
-                    }
-                    r => self.unexpected(r),
-                },
-                Phase::PublishFrames => {
-                    let range = self.committed_range();
-                    sh.publish_frames(range);
-                    match self.cfg.mode {
-                        Mode::Commit => self.phase = Phase::PublishCommit,
-                        Mode::Append => {
-                            return self
-                                .emit(Phase::AwaitMarkSpilled, Effect::MarkPagesSpilled { range });
-                        }
-                    }
-                }
-                Phase::PublishCommit => {
-                    sh.publish_commit();
-                    let range = self.committed_range();
-                    return self.emit(Phase::ReleaseLocks, Effect::MarkPagesClean { range });
-                }
-                Phase::AwaitMarkSpilled => match self.take_result() {
-                    EffectResult::Ok => self.phase = Phase::Done(Outcome::Appended),
-                    r => self.unexpected(r),
-                },
-                Phase::ReleaseLocks => {
-                    // A commit without frames comes here from the sync
-                    // phases, with no effect result.
-                    match self.result.take() {
-                        None | Some(EffectResult::Ok) => {}
-                        Some(r) => self.unexpected(r),
-                    }
-                    if self.cfg.release_locks {
-                        sh.release_locks();
-                    }
-                    self.phase = if self.range.is_some() {
-                        Phase::CheckCheckpoint
-                    } else {
-                        Phase::Done(Outcome::Committed)
-                    };
-                }
-                Phase::CheckCheckpoint => {
-                    if self.cfg.auto_ckpt && sh.should_checkpoint(self.cfg.ckpt_threshold) {
-                        return self.emit(Phase::AwaitCheckpoint, Effect::Checkpoint);
-                    }
-                    self.phase = Phase::Done(Outcome::Committed);
-                }
-                Phase::AwaitCheckpoint => match self.take_result() {
-                    // A failed checkpoint does not fail the commit: the commit
-                    // is already durable.
-                    EffectResult::Ok | EffectResult::Err(_) => {
-                        self.phase = Phase::Done(Outcome::CommittedNeedsCheckpoint);
-                    }
-                    r => self.unexpected(r),
-                },
-                Phase::Done(outcome) => return Step::Done(outcome),
-                Phase::Failed(e) => return Step::Failed(e),
+            if let Some(s) = self.step_once(sh) {
+                return s;
             }
         }
+    }
+
+    /// Runs one phase. Returns None when the next phase must run.
+    ///
+    /// `step` loops over this function, and the arms use `panic!` directly
+    /// instead of a diverging helper, because Aeneas cannot translate a
+    /// `loop { match }` or a call to a `-> !` function in a match arm. The
+    /// panic messages have no format arguments, because each argument adds
+    /// formatting code to the translation. The Lean proofs of this core use
+    /// the Aeneas translation.
+    fn step_once<S: WalCommitShared>(&mut self, sh: &mut S) -> Option<Step> {
+        match self.phase {
+            Phase::LoadPages => {
+                return self.emit(
+                    Phase::AwaitPages { db_size: DbSize(0) },
+                    Effect::LoadDirtyPages,
+                );
+            }
+            Phase::CheckHeader => {
+                if sh.wal_initialized() {
+                    self.phase = self.after_header();
+                } else {
+                    return self.emit(Phase::AwaitHeader, Effect::WriteHeader);
+                }
+            }
+            Phase::AwaitHeader => match self.take_result() {
+                // After a failed WAL fsync, a header fsync does not prove
+                // that the header is on disk. The shell also refuses the
+                // fsync, but the core does not depend on the shell for this.
+                EffectResult::Ok if sh.sync_failed() => {
+                    self.phase = Phase::Failed(CommitError::HeaderSync(IoError::SyncFailed));
+                }
+                EffectResult::Ok => {
+                    return self.emit(Phase::AwaitHeaderSync, Effect::SyncHeader);
+                }
+                EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Header(e)),
+                _ => panic!("unexpected effect result"),
+            },
+            Phase::AwaitHeaderSync => match self.take_result() {
+                EffectResult::Ok => {
+                    sh.mark_initialized();
+                    self.phase = self.after_header();
+                }
+                EffectResult::Err(e) => {
+                    sh.mark_sync_failed();
+                    self.phase = Phase::Failed(CommitError::HeaderSync(e));
+                }
+                _ => panic!("unexpected effect result"),
+            },
+            Phase::GetDbSize => return self.emit(Phase::AwaitDbSize, Effect::ReadDbSize),
+            Phase::AwaitDbSize => match self.take_result() {
+                EffectResult::DbSize(db_size) => {
+                    return self.emit(Phase::AwaitPages { db_size }, Effect::LoadDirtyPages);
+                }
+                _ => panic!("unexpected effect result"),
+            },
+            Phase::AwaitPages { db_size } => match self.take_result() {
+                EffectResult::Pages(0) => {
+                    self.phase = match self.cfg.mode {
+                        // No dirty pages, but frames written through
+                        // `write_frame_raw` can still owe an fsync.
+                        Mode::Commit => Phase::CheckSync,
+                        Mode::Append => Phase::Done(Outcome::Appended),
+                    }
+                }
+                EffectResult::Pages(pages) => {
+                    self.phase = match self.cfg.mode {
+                        Mode::Commit => Phase::ReserveRange { db_size, pages },
+                        Mode::Append => {
+                            self.pages = pages;
+                            Phase::CheckHeader
+                        }
+                    }
+                }
+                EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Load(e)),
+                _ => panic!("unexpected effect result"),
+            },
+            Phase::ReserveRange { db_size, pages } => {
+                let FrameNo(local) = sh.local_max_frame();
+                let range = FrameRange {
+                    first: FrameNo(local + 1),
+                    last: FrameNo(local + u64::from(pages)),
+                };
+                self.range = Some(range);
+                return self.emit(Phase::AwaitWrites, Effect::WriteFrames { range, db_size });
+            }
+            Phase::AwaitWrites => match self.take_result() {
+                EffectResult::Ok => {
+                    self.phase = match self.cfg.mode {
+                        Mode::Commit => Phase::CheckSync,
+                        // An append does not fsync: the next commit does.
+                        Mode::Append => Phase::PublishFrames,
+                    }
+                }
+                EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::Write(e)),
+                _ => panic!("unexpected effect result"),
+            },
+            // All writes finished before this phase: an fsync submitted
+            // before a partial write is resubmitted does not make the
+            // write durable.
+            Phase::CheckSync => {
+                let owes_sync = self.range.is_some() || sh.is_dirty();
+                if self.cfg.sync_full && owes_sync {
+                    // A failed fsync can drop the dirty pages and mark
+                    // them clean. Then a later fsync succeeds, but it
+                    // does not prove that the frames are on disk.
+                    if sh.sync_failed() {
+                        self.phase = self.sync_error(IoError::SyncFailed);
+                        return None;
+                    }
+                    return self.emit(Phase::AwaitSync, Effect::SyncWal);
+                }
+                self.phase = self.after_sync();
+            }
+            Phase::AwaitSync => match self.take_result() {
+                EffectResult::Ok => {
+                    sh.clear_dirty();
+                    self.phase = self.after_sync();
+                }
+                EffectResult::Err(e) => {
+                    sh.mark_sync_failed();
+                    self.phase = self.sync_error(e);
+                }
+                _ => panic!("unexpected effect result"),
+            },
+            Phase::PublishFrames => {
+                let range = self.committed_range();
+                sh.publish_frames(range);
+                match self.cfg.mode {
+                    Mode::Commit => self.phase = Phase::PublishCommit,
+                    Mode::Append => {
+                        return self
+                            .emit(Phase::AwaitMarkSpilled, Effect::MarkPagesSpilled { range });
+                    }
+                }
+            }
+            Phase::PublishCommit => {
+                sh.publish_commit();
+                let range = self.committed_range();
+                return self.emit(Phase::ReleaseLocks, Effect::MarkPagesClean { range });
+            }
+            Phase::AwaitMarkSpilled => match self.take_result() {
+                EffectResult::Ok => self.phase = Phase::Done(Outcome::Appended),
+                _ => panic!("unexpected effect result"),
+            },
+            Phase::ReleaseLocks => {
+                // A commit without frames comes here from the sync
+                // phases, with no effect result.
+                match self.result.take() {
+                    None | Some(EffectResult::Ok) => {}
+                    Some(_) => panic!("unexpected effect result"),
+                }
+                if self.cfg.release_locks {
+                    sh.release_locks();
+                }
+                self.phase = if self.range.is_some() {
+                    Phase::CheckCheckpoint
+                } else {
+                    Phase::Done(Outcome::Committed)
+                };
+            }
+            Phase::CheckCheckpoint => {
+                if self.cfg.auto_ckpt && sh.should_checkpoint(self.cfg.ckpt_threshold) {
+                    return self.emit(Phase::AwaitCheckpoint, Effect::Checkpoint);
+                }
+                self.phase = Phase::Done(Outcome::Committed);
+            }
+            Phase::AwaitCheckpoint => match self.take_result() {
+                // A failed checkpoint does not fail the commit: the commit
+                // is already durable.
+                EffectResult::Ok | EffectResult::Err(_) => {
+                    self.phase = Phase::Done(Outcome::CommittedNeedsCheckpoint);
+                }
+                _ => panic!("unexpected effect result"),
+            },
+            Phase::Done(outcome) => return Some(Step::Done(outcome)),
+            Phase::Failed(e) => return Some(Step::Failed(e)),
+        }
+        None
     }
 
     /// Stores the result of the effect that the last `step` emitted.
@@ -389,9 +406,9 @@ impl CommitCore {
         }
     }
 
-    fn emit(&mut self, next: Phase, effect: Effect) -> Step {
+    fn emit(&mut self, next: Phase, effect: Effect) -> Option<Step> {
         self.phase = next;
-        Step::Emit(effect)
+        Some(Step::Emit(effect))
     }
 
     fn take_result(&mut self) -> EffectResult {
@@ -400,15 +417,11 @@ impl CommitCore {
             .expect("the shell calls complete before it steps an awaiting phase")
     }
 
-    fn unexpected(&self, r: EffectResult) -> ! {
-        panic!("unexpected effect result {r:?} in phase {:?}", self.phase)
-    }
-
     /// The phase after a failed WAL fsync. Without data_sync_retry, a failed
     /// fsync stops the process.
     fn sync_error(&self, e: IoError) -> Phase {
         if !self.cfg.data_sync_retry {
-            panic!("fsync error (data_sync_retry=off): {e:?}");
+            panic!("fsync error (data_sync_retry=off)");
         }
         Phase::Failed(CommitError::Sync(e))
     }
