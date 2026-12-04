@@ -308,7 +308,26 @@ def dumpInv (path : String) (idx : Nat) : IO Unit := do
   let p ← IO.ofExcept (Decode.program nregs kinds ds)
   let c := Decider.buildCtx p
   IO.println s!"guards {repr c.guards}"
-  match ((let t := Decider.tiers.getLastD (1, false, false); Decider.search Decider.defaultFuel t.1 c p t.2.1 t.2.2).map (·.1) |>.mapError (·.1)) with
+  for h : g in [0:c.dom.size] do
+    IO.println s!"dom g{g}: {repr c.dom[g]}"
+  -- `VDBE_TIER=k` selects tier `k`, and `VDBE_ROUNDS=n` runs `n` rounds of the
+  -- `haltCert` loop and prints the split and the cycle of each round.
+  let tk := ((← IO.getEnv "VDBE_TIER").bind String.toNat?).getD (Decider.tiers.length - 1)
+  let rounds := ((← IO.getEnv "VDBE_ROUNDS").bind String.toNat?).getD 1
+  let t := Decider.tiers.getD tk (1, false, false)
+  let mut split := 0
+  let mut res : Except String Decider.Inv := .error "no rounds"
+  for _ in [0:rounds] do
+    res := (Decider.search Decider.defaultFuel t.1 c p t.2.1 t.2.2 split).map (·.1) |>.mapError (·.1)
+    let .ok inv := res | break
+    match Decider.rankSearch Branch.fuelOut c p inv with
+    | .ok _ => IO.println s!"round split {showBits split}: rank ok, cert {Decider.checkCert p c inv}"; break
+    | .error cy =>
+      IO.println s!"round split {showBits split}: cycle {cy}"
+      let s := split ||| Decider.cycleGuards c p cy
+      if s == split then break
+      split := s
+  match res with
   | .error e => IO.println s!"search: {e}"
   | .ok inv =>
     for h : pc in [0:inv.size] do
