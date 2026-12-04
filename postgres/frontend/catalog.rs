@@ -684,7 +684,13 @@ impl DialectChecks for PostgresDialect {
         crate::cast_planning::check_column_default(column_name, source, column_type)
     }
 
-    fn check_foreign_key_target(&self, problem: ForeignKeyTargetProblem<'_>) -> Result<()> {
+    fn check_foreign_key_target<'a>(
+        &self,
+        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        let Some(problem) = problem() else {
+            return Ok(());
+        };
         Err(match problem {
             ForeignKeyTargetProblem::MissingRelation { relation } => sqlstate_error(
                 SQLSTATE_UNDEFINED_TABLE,

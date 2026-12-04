@@ -82,9 +82,12 @@ impl DialectChecks for SqliteDialect {
         Ok(())
     }
 
-    /// SQLite accepts every foreign key target. A write with foreign keys on
-    /// then fails with "foreign key mismatch".
-    fn check_foreign_key_target(&self, _problem: ForeignKeyTargetProblem<'_>) -> Result<()> {
+    /// SQLite accepts every foreign key target, without looking it up. A
+    /// write with foreign keys on then fails with "foreign key mismatch".
+    fn check_foreign_key_target<'a>(
+        &self,
+        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
         Ok(())
     }
 }

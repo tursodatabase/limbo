@@ -72,7 +72,10 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_foreign_key_target(&self, _problem: ForeignKeyTargetProblem<'_>) -> Result<()> {
+    fn check_foreign_key_target<'a>(
+        &self,
+        _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
         Ok(())
     }
 }

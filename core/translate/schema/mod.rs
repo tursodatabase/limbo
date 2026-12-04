@@ -830,12 +830,9 @@ fn check_foreign_key_targets(
     resolver: &CatalogContext,
 ) -> Result<()> {
     for fk in &table.foreign_keys {
-        if let Some(problem) = foreign_key_target_problem(fk, table, namespace, resolver.schema()) {
-            resolver
-                .dialect
-                .checks()
-                .check_foreign_key_target(problem)?;
-        }
+        resolver.dialect.checks().check_foreign_key_target(&|| {
+            foreign_key_target_problem(fk, table, namespace, resolver.schema())
+        })?;
     }
     Ok(())
 }

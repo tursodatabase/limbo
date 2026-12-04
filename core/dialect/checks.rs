@@ -55,11 +55,17 @@ pub trait DialectChecks {
         column_type: &TypeRef,
     ) -> Result<()>;
 
-    /// Refuses a foreign key of a new table that has `problem` with the
-    /// table or columns it references.
+    /// Refuses a foreign key of a new table whose target cannot be its
+    /// parent key. `problem` finds what is wrong with the table or columns
+    /// that the foreign key references, or None when nothing is. It looks
+    /// the target up in the schema, so a dialect that accepts every target
+    /// does not call it.
     ///
     /// PostgreSQL refuses such a foreign key. SQLite accepts it and reports
     /// "foreign key mismatch" when a statement that writes the table runs
     /// with foreign keys on.
-    fn check_foreign_key_target(&self, problem: ForeignKeyTargetProblem<'_>) -> Result<()>;
+    fn check_foreign_key_target<'a>(
+        &self,
+        problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()>;
 }
