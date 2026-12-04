@@ -37,15 +37,14 @@ def program (nregs : Nat) (kinds : Array String) (insns : Array ByteArray) :
     match Debug.parse insns[pc] with
       | .ok t => ts := ts.push t
       | .error e => throw s!"?: parse error at pc {pc}: {e}"
-  let tr := tracked ts
-  let tr := { tr with unpos := unposCursors tr kinds ts }
+  let tr := tracked kinds ts
+  let tr := { tr with unpos := unposCursors tr ts }
   let hi := hashInfo ts
-  let noRowid := noRowidCursors kinds ts
   let pseudo := pseudoRegs ts
   let mut code := Array.mkEmpty insns.size
   for h : pc in [0:ts.size] do
     let t := ts[pc]
-    let bs ← curFlags tr pc t (← insn hi noRowid pseudo pc t)
+    let bs ← curFlags tr pc t (← insn hi pseudo pc t)
     for b in bs do
       for r in branchRegs b do
         if r ≥ nregs then throw s!"!reg: register {r} at pc {pc} is not below nregs {nregs}"

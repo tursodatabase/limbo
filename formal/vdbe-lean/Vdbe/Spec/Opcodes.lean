@@ -182,9 +182,8 @@ def haltReads (fs : Fields) (errCode : Nat) : Except String (List Op) := do
   else pure ((← violationRegs fs).map read)
 
 /-- Decodes one instruction at `pc`. The error text starts with the opcode name.
-`noRowid` holds the cursors on a WITHOUT ROWID table (see `noRowidCursors`).
 `pseudo` holds the content register of each pseudo cursor (see `pseudoRegs`). -/
-def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)) (pc : Nat) (t : Tree) :
+def insn (hi : HashInfo) (pseudo : List (Nat × Nat × Nat)) (pc : Nat) (t : Tree) :
     Except String (Array Branch) := do
   let (name, fs) ← match t with
     | .struct n fs => pure (n, fs)
@@ -521,13 +520,14 @@ def insn (hi : HashInfo) (noRowid : List Nat) (pseudo : List (Nat × Nat × Nat)
   | "SeekEnd" | "FinishSeek" | "ResetSorter" | "VBegin" | "DeferredSeek" => ff f
   -- execute.rs op_insert reads record_reg. It reads
   -- key_reg only when the cursor has a rowid: in the seek, the capture, the
-  -- no-op check, the insert and the last rowid steps. A cursor in `noRowid`
-  -- has no rowid.
+  -- no-op check, the insert and the last rowid steps. A cursor with the
+  -- `noRowid` flag has no rowid.
   | "Insert" => do
     let c ← nat fs "cursor"
     let k ← nat fs "key_reg"
     let g := f.r (← nat fs "record_reg")
-    ff (if noRowid.contains c then g else g.r k)
+    let on (cd : Cond) (x : Foot) : Array Branch := (x.branches pc).map fun b => { b with cond := cd }
+    pure (on (.flagSet (.cur .noRowid c)) g ++ on (.flagUnset (.cur .noRowid c)) (g.r k))
   -- IdxInsert: r(record_reg), rn(unpacked_start, unpacked_count) when both are set.
   | "IdxInsert" => do
     let g := f.r (← nat fs "record_reg")

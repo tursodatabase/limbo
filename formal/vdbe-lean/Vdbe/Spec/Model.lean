@@ -120,6 +120,18 @@ inductive CurFlag where
   find a row, or `Rewind` found an empty b-tree. A write through another cursor
   does not change it (btree.rs try_save_position_for_external_balance). -/
   | eof
+  /-- Slot `c` can hold a cursor that is not a `NullRow` placeholder. Each open
+  opcode sets the flag, and `Close` clears it (execute.rs op_close sets the slot
+  to `None`). So a clear flag means an empty slot or a placeholder. -/
+  | slot
+  /-- The cursor in slot `c` reaches an ephemeral b-tree, which has its own
+  pager (execute.rs op_open_ephemeral). `OpenEphemeral` and `OpenAutoindex` on
+  a slot with no cursor make such a b-tree, and `OpenDup` gives the b-tree of
+  its original cursor to the new cursor (execute.rs op_open_dup). -/
+  | eph
+  /-- The cursor in slot `c` has no rowid: `has_rowid` is false, so
+  execute.rs op_insert does not read `key_reg`. -/
+  | noRowid
   deriving DecidableEq, Hashable, Repr, Inhabited
 
 inductive Loc where
