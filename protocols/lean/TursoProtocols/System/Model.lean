@@ -126,9 +126,12 @@ structure Opts where
   /-- The kernel error check and the completion callback are separate steps
   (two threads, or io_uring). With false, they are one atomic step. -/
   splitCheck : Bool := true
-  /-- Candidate fix: a process-wide WAL fsync gate. WAL fsyncs wait in FIFO
-  order; only the head runs. The head checks `sync_failed` when it starts, and
-  its completion runs before the next one starts. -/
+  /-- The fix: a process-wide WAL fsync gate. One WAL fsync (commit or
+  checkpoint) holds the gate at a time; waiters take it in any order. The fsync
+  checks `sync_failed` when it takes the gate and is refused (Err) when it is
+  set. A failed fsync sets `sync_failed`. The completion releases the gate.
+  Taking the gate and the kernel check are one step: between the two, no other
+  WAL fsync can run and nothing sets `sync_failed`. -/
   serialSync : Bool := false
   deriving BEq, Hashable, Repr
 
@@ -330,7 +333,9 @@ def succs (o : Opts) (s : Sys) : List (Label × Sys) :=
       let errS := { s with dbVol := s.dbVol.map fun _ => none, errs := s.errs - 1 }
       [(.ckDb i true, ckptEnd okS i ret true)] ++
         (if s.errs > 0 then [(.ckDb i false, ckptEnd errS i ret false)] else [])
-  let perOp := (List.range (if o.serialSync then min 1 s.ops.length else s.ops.length)).flatMap fun j =>
+  -- With the gate, an op with `res = some _` holds the gate until its completion.
+  let gateFree := s.ops.all (·.res.isNone)
+  let perOp := (List.range s.ops.length).flatMap fun j =>
     let op := s.ops.getD j ⟨0, 0, none⟩
     let deliver (s : Sys) (ok : Bool) : Sys :=
       let s := { s with ops := s.ops.eraseIdx j }
@@ -348,13 +353,16 @@ def succs (o : Opts) (s : Sys) : List (Label × Sys) :=
       else (true, { s with wal := makeDurable s.wal op.upto })
     match op.res with
     | none =>
-      if o.serialSync && s.syncFailed then [(.deliver j, deliver s false)] else
       let fail := if s.errs > 0 then
         [(.kfail j, { s with wal := dropVolatile s.wal, errPending := true, errs := s.errs - 1 })]
         else []
       let (b, s2) := check s
-      fail ++ (if o.splitCheck && !o.serialSync then [(.kcheck j, { s2 with ops := s2.ops.set j { op with res := some b } })]
-               else [(.deliver j, deliver s2 b)])
+      let run := if o.splitCheck then [(.kcheck j, { s2 with ops := s2.ops.set j { op with res := some b } })]
+                 else [(.deliver j, deliver s2 b)]
+      fail ++ (if !o.serialSync then run
+               else if !gateFree then []
+               else if s.syncFailed then [(.deliver j, deliver s false)]
+               else run)
     | some b => [(.deliver j, deliver s b)]
   perConn ++ perOp
 
