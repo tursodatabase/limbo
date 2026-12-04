@@ -107,8 +107,7 @@ impl AvailableIndexes {
         let indexes_by_table_id: HashMap<TableInternalId, VecDeque<Arc<Index>>> = table_references
             .joined_tables()
             .iter()
-            .filter(|jt| matches!(jt.table, Table::BTree(_) | Table::Virtual(_))) // only b-tree tables can have indexes
-            .filter(|jt| jt.btree().is_none_or(|btree| btree.has_rowid))
+            .filter(|jt| Self::table_can_have_indexes(jt))
             .filter_map(|jt| {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
@@ -127,6 +126,13 @@ impl AvailableIndexes {
         Self {
             indexes_by_table_id,
         }
+    }
+
+    /// Whether the planner uses the indexes of `table`. Only b-tree tables and
+    /// virtual tables can have indexes, and not a b-tree table without rowid.
+    fn table_can_have_indexes(table: &JoinedTable) -> bool {
+        matches!(table.table, Table::BTree(_) | Table::Virtual(_))
+            && table.btree().is_none_or(|btree| btree.has_rowid)
     }
 
     pub(crate) fn indexes_for_table(
@@ -255,18 +261,26 @@ pub(crate) fn plan_index_method_predicate<'a>(
     table_references: &'a TableReferences,
     resolver: &Resolver,
 ) -> Option<(&'a JoinedTable, IndexMethodQuery)> {
-    let available_indexes = AvailableIndexes::for_table_references(resolver, table_references);
+    // The condition emitter asks this for each WHERE term, and most tables
+    // have no index method. So this reads only the index methods of each
+    // table, and not all the indexes of all the tables as
+    // [AvailableIndexes::for_table_references] does.
     for table in table_references.joined_tables() {
-        let Some(indexes) = available_indexes.indexes_for_table(table.internal_id) else {
+        if !AvailableIndexes::table_can_have_indexes(table) {
             continue;
-        };
-        for index in indexes {
+        }
+        let indexes: Vec<Arc<Index>> =
+            resolver.with_schema(table.namespace.database_id, |schema| {
+                schema
+                    .indices_including_backing(table.namespace.id, &table.table.legacy_name())
+                    .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
+                    .cloned()
+                    .collect()
+            });
+        for index in &indexes {
             let Some(module) = &index.index_method else {
-                continue;
+                unreachable!("the filter keeps only the indexes with an index method");
             };
-            if index.is_backing_btree_index() {
-                continue;
-            }
             for (pattern_idx, pattern) in module.definition().patterns.iter().enumerate() {
                 let Some(matched) = try_match_index_method_pattern(
                     pattern,
