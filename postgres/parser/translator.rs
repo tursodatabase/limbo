@@ -3913,8 +3913,7 @@ impl PostgreSQLTranslator {
                         },
                     );
                 }
-                // CURRENT_TIME and LOCALTIME are refused if tursopg does not
-                // support the type each returns in PostgreSQL.
+                // CURRENT_TIME returns a timetz, which tursopg refuses.
                 match SqlValueFunctionOp::try_from(svf.op) {
                     // CURRENT_DATE is the date of now(), the time the
                     // transaction started, in the session time zone (UTC).
@@ -3935,10 +3934,14 @@ impl PostgreSQLTranslator {
                     }
                     Ok(
                         SqlValueFunctionOp::SvfopLocaltime | SqlValueFunctionOp::SvfopLocaltimeN,
-                    ) => {
-                        check_type_is_supported("time", 0)?;
-                        Ok(ast::Expr::Literal(ast::Literal::CurrentTime))
-                    }
+                    ) => Ok(ast::Expr::Cast {
+                        expr: Box::new(function_call("now", vec![])),
+                        type_name: Some(ast::Type {
+                            name: "time".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    }),
                     // CURRENT_TIMESTAMP is now(), the time the transaction
                     // started, and LOCALTIMESTAMP is that time as a timestamp
                     // in the session's time zone, which is always UTC.
@@ -8366,7 +8369,7 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
         "interval",
     ];
     // The date and time types tursopg supports, as scalars only.
-    const SUPPORTED_DATETIME_TYPES: &[&str] = &["date", "timestamp", "timestamptz"];
+    const SUPPORTED_DATETIME_TYPES: &[&str] = &["date", "time", "timestamp", "timestamptz"];
     let (element, is_array) = match name.strip_prefix('_') {
         Some(element) => (element, true),
         None => (name, array_dimensions > 0),
@@ -14749,7 +14752,7 @@ mod tests {
     #[test]
     fn fail_closed_column_type_modifiers() {
         assert_not_supported("CREATE TABLE t (a timestamp(3))", "a type modifier");
-        assert_not_supported("CREATE TABLE t (a time(0))", "type \"time\"");
+        assert_not_supported("CREATE TABLE t (a time(0))", "a type modifier");
         assert_not_supported("CREATE TABLE t (a bit(8))", "a type modifier");
         assert_not_supported(
             "ALTER TABLE t ADD COLUMN a timestamptz(0)",

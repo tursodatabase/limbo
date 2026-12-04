@@ -438,6 +438,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "oidvector" => OidVector,
         "bytea" => Bytea,
         "date" => Date,
+        "time" => Time,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
         "json" => Json,

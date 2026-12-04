@@ -395,16 +395,11 @@ expect {
 
 # tursopg has no time type: pg_type has no row for it. A type of PostgreSQL
 # that tursopg does not have is refused as not supported.
-@compat-gap "type:time"
 test pg-input-is-valid-reads-time {
     SELECT pg_input_is_valid('9:30', 'time');
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 @compat-gap "type:interval"
