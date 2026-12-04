@@ -385,7 +385,7 @@ expect {
 expect @tursopg error {}
 
 # C-29: char(3) 'ab': raw value, inside json_build_object
-@compat-gap "type:bpchar"
+@compat-gap "function:json_build_object"
 test char-3-ab-raw-value-inside-json-build-object {
     CREATE TABLE t (v char(3));
     INSERT INTO t VALUES ('ab');
@@ -394,7 +394,7 @@ test char-3-ab-raw-value-inside-json-build-object {
 expect {
     ab |{"v" : "ab "}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-30: real 'NaN': raw value, inside json_build_object

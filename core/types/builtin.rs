@@ -20,7 +20,6 @@ pub(crate) fn builtin_types() -> Vec<Box<dyn Type>> {
         Box::new(Json),
         #[cfg(feature = "json")]
         Box::new(Jsonb),
-        Box::new(Varchar),
         Box::new(Smallint),
         Box::new(Bigint),
         Box::new(Bytea),
@@ -210,53 +209,6 @@ fn json_text(value: &Value, _params: &[Value]) -> Result<Value> {
 #[cfg(feature = "json")]
 fn jsonb_encode(value: &Value, _params: &[Value]) -> Result<Value> {
     crate::json::jsonb(value, &crate::json::JsonCacheCell::new())
-}
-
-/// Text of at most `maxlen` characters. A column declared `varchar`, without
-/// a length, has no limit.
-#[derive(Debug)]
-struct Varchar;
-
-impl Type for Varchar {
-    fn name(&self) -> &str {
-        "varchar"
-    }
-
-    fn params(&self) -> Vec<ast::TypeParam> {
-        vec![value_param("text"), param("maxlen", "integer")]
-    }
-
-    fn base(&self) -> &str {
-        "text"
-    }
-
-    fn coerce(&self) -> Option<Conversion> {
-        Some(Conversion::Function(varchar_coerce))
-    }
-
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        less_than()
-    }
-
-    /// In PostgreSQL only text types take a COLLATE, so of the built-in
-    /// types only varchar does.
-    fn accepts_collate(&self) -> bool {
-        true
-    }
-}
-
-fn varchar_coerce(value: &Value, params: &[Value]) -> Result<Value> {
-    // Compares as the SQL `length(value) <= maxlen` does. A NULL `maxlen`
-    // sorts before every length, so no value fits it.
-    if value.exec_length() <= params[0] {
-        Ok(value.clone())
-    } else {
-        Err(raise_abort("value too long for varchar"))
-    }
 }
 
 /// An integer from -32768 to 32767.

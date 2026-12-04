@@ -353,7 +353,7 @@ impl Dialect for PostgresDialect {
             .map(|name| {
                 pg_type_oid(name).map_or_else(
                     || name.clone(),
-                    |oid| crate::functions::format_type(oid, -1),
+                    |oid| crate::functions::format_type(oid, None),
                 )
             })
             .collect();
@@ -874,7 +874,7 @@ fn sqlite_type_to_pg_oid(ty_str: &str) -> i64 {
     pg_type_oid(ty_str).unwrap_or(25) // default to text
 }
 
-/// FIXME(pg-catalog): This maps type names to pg_type oids by hand, and a type it does not list reads as text elsewhere. It maps CHAR to varchar (1043), where PostgreSQL's char is bpchar (1042). A lookup in a pg_type table replaces this.
+/// FIXME(pg-catalog): This maps type names to pg_type oids by hand, and a type it does not list reads as text elsewhere. A lookup in a pg_type table replaces this.
 /// The oid of the PostgreSQL type of a column declared as `ty_str`, or None
 /// for a type name tursopg does not know.
 pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
@@ -888,7 +888,8 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         "BIGINT" | "INT8" => 20,
         "TINYINT" | "MEDIUMINT" => 23,
         "TEXT" => 25,
-        "VARCHAR" | "CHAR" | "CLOB" | "NCHAR" | "NVARCHAR" | "CHARACTER VARYING" => 1043,
+        "VARCHAR" | "CLOB" | "NVARCHAR" | "CHARACTER VARYING" => 1043,
+        "BPCHAR" | "CHAR" | "NCHAR" => 1042,
         "REAL" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT" | "FLOAT8" => 701,
         "FLOAT4" => 700,
         "BLOB" | "BYTEA" => 17,
@@ -1608,9 +1609,9 @@ fn column_type(
         |row: &[Value], column: usize| row[column].as_int().expect("pg_type holds integers");
     let Some(row) = types.get(&type_oid) else {
         return ColumnType {
-            data_type: crate::functions::format_type(type_oid, -1),
+            data_type: crate::functions::format_type(type_oid, None),
             udt_schema: "pg_catalog".to_string(),
-            udt_name: crate::functions::format_type(type_oid, -1),
+            udt_name: crate::functions::format_type(type_oid, None),
             true_type_oid: type_oid,
             domain: None,
             domain_is_not_null: false,
@@ -1629,7 +1630,7 @@ fn column_type(
     let data_type = if is_array {
         "ARRAY".to_string()
     } else if schema_of(namespace) == "pg_catalog" {
-        crate::functions::format_type(integer(resolved, columns.oid), -1)
+        crate::functions::format_type(integer(resolved, columns.oid), None)
     } else {
         "USER-DEFINED".to_string()
     };
@@ -2078,7 +2079,7 @@ fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
         .map(|parameter| type_parameter_value(parameter))
         .collect();
     match (sqlite_type_to_pg_oid(&column.ty_str), parameters.as_deref()) {
-        (1043, Some(&[length])) => length + VARHDRSZ,
+        (1042 | 1043, Some(&[length])) => length + VARHDRSZ,
         (1700, Some(&[precision, scale])) => {
             ((precision << 16) | (scale & NUMERIC_SCALE_MASK)) + VARHDRSZ
         }

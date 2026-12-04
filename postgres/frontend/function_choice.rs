@@ -425,7 +425,7 @@ fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
     };
     let type_name = crate::functions::format_type(
         crate::catalog::pg_type_oid(time_type).expect("a time type has a pg_type oid"),
-        -1,
+        None,
     );
     Err(crate::functions::undefined_function(name, &[&type_name]))
 }

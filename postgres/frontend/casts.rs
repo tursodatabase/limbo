@@ -43,6 +43,8 @@ pub(crate) enum CastType {
     Float8,
     Numeric,
     Text,
+    Varchar,
+    BpChar,
     Name,
     Bool,
     Oid,
@@ -66,8 +68,8 @@ pub(crate) enum CastType {
 impl CastType {
     /// Whether the type is one of the string types, which a value of any type
     /// casts to through its text.
-    fn is_string(self) -> bool {
-        matches!(self, Self::Text | Self::Name)
+    pub(crate) fn is_string(self) -> bool {
+        matches!(self, Self::Text | Self::Varchar | Self::BpChar | Self::Name)
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -79,6 +81,8 @@ impl CastType {
             Self::Float8 => "float8",
             Self::Numeric => "numeric",
             Self::Text => "text",
+            Self::Varchar => "varchar",
+            Self::BpChar => "bpchar",
             Self::Name => "name",
             Self::Bool => "bool",
             Self::Oid => "oid",
@@ -103,7 +107,7 @@ impl CastType {
     /// The name of the type as PostgreSQL's format_type() writes it in an
     /// error, such as `integer` for int4.
     fn formatted_name(self) -> String {
-        format_type(self.oid(), -1)
+        format_type(self.oid(), None)
     }
 
     pub(crate) fn oid(self) -> i64 {
@@ -120,6 +124,8 @@ impl CastType {
             "float8" => Self::Float8,
             "numeric" => Self::Numeric,
             "text" => Self::Text,
+            "varchar" => Self::Varchar,
+            "bpchar" => Self::BpChar,
             "name" => Self::Name,
             "bool" => Self::Bool,
             "oid" => Self::Oid,
@@ -199,6 +205,17 @@ use CastType::*;
 const CASTS: &[Cast] = &[
     cast(Name, Text, I),
     cast(Text, Name, I),
+    cast(Name, BpChar, A),
+    cast(Name, Varchar, A),
+    cast(BpChar, Name, I),
+    cast(Varchar, Name, I),
+    cast(Text, BpChar, I),
+    cast(Text, Varchar, I),
+    cast(BpChar, Text, I),
+    cast(BpChar, Varchar, I),
+    cast(Varchar, Text, I),
+    cast(Varchar, BpChar, I),
+    cast(Varchar, RegClass, I),
     cast(Int2, Int4, I),
     cast(Int2, Int8, I),
     cast(Int4, Int8, I),
@@ -303,6 +320,7 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
         let method = match (cast.source, cast.target) {
             (Json, Jsonb) | (Jsonb, Json) => "i",
             (Cidr, Inet) => "b",
+            (Text | Varchar, Text | Varchar | BpChar) => "b",
             _ => "f",
         };
         CastRow {
@@ -374,11 +392,15 @@ pub(crate) fn convert(
     source: CastType,
     target: CastType,
 ) -> Result<Value> {
-    let stored_numeric_text;
+    let converted_text;
     let value = match (source, value) {
         (CastType::Numeric, Value::Blob(stored)) => {
-            stored_numeric_text = Value::build_text(turso_core::stored_numeric_text(stored)?);
-            &stored_numeric_text
+            converted_text = Value::build_text(turso_core::stored_numeric_text(stored)?);
+            &converted_text
+        }
+        (CastType::BpChar, Value::Text(text)) if target.is_string() && target != BpChar => {
+            converted_text = Value::build_text(text.as_str().trim_end_matches(' ').to_string());
+            &converted_text
         }
         _ => value,
     };
@@ -422,7 +444,7 @@ pub(crate) fn convert(
         return to_oid(value, source);
     }
     match target {
-        Text => to_text(connection, value, source),
+        Text | Varchar | BpChar => to_text(connection, value, source),
         Name => to_name(connection, value, source),
         Bool => to_bool(value),
         Numeric => to_numeric(value, source),

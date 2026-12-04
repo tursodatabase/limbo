@@ -1,6 +1,6 @@
 //! PostgreSQL's numeric.
 
-use super::{FormatName, RegisteredType};
+use super::{type_param, FormatName, RegisteredType};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature, RangeOffsets};
 use turso_core::type_ordering::TypeOrdering;
@@ -29,9 +29,9 @@ impl Type for NumericType {
 
     fn params(&self) -> Vec<ast::TypeParam> {
         vec![
-            param("value", "any"),
-            param("precision", "integer"),
-            param("scale", "integer"),
+            type_param("value", "any"),
+            type_param("precision", "integer"),
+            type_param("scale", "integer"),
         ]
     }
 
@@ -120,12 +120,5 @@ fn call(op: &'static str, args: &[OperatorArg], func: &str) -> OperatorSignature
         args: args.to_vec(),
         func: Some(func.to_string()),
         result: Some("numeric"),
-    }
-}
-
-fn param(name: &str, ty: &str) -> ast::TypeParam {
-    ast::TypeParam {
-        name: name.to_string(),
-        ty: Some(ty.to_string()),
     }
 }

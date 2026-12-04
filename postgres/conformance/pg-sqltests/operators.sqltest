@@ -799,9 +799,6 @@ expect error {
     operator does not exist: numeric % double precision
 }
 
-# tursopg gives the type text to a jsonb value that a cast returns. That type
-# has a `-`, so tursopg does not refuse the arithmetic of text.
-@compat-gap "operator:text + int4"
 @setup operands
 test text-plus-integer-errors {
     SELECT s + 1 FROM operands;
@@ -809,9 +806,6 @@ test text-plus-integer-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: text \+ integer
-}
-expect @tursopg {
-    2
 }
 
 @setup operands

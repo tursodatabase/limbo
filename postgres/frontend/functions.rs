@@ -366,7 +366,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             exec_jsonb_exists_keys(args[0].get_value(), args[1].get_value(), true)?
         },
         "format_type"(FunctionArity::OneOf(&[1, 2]), true) => oid_arg(args, 0)?
-            .map(|type_oid| format_type_in(connection, type_oid, int_arg(args, 1, -1))),
+            .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
             .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
         "pg_get_indexdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
@@ -775,6 +775,15 @@ fn int_arg(args: &[Register], i: usize, default: i64) -> i64 {
     args.get(i)
         .and_then(|arg| arg.get_value().as_int())
         .unwrap_or(default)
+}
+
+/// The type modifier that `format_type` is given: `None` when the call leaves
+/// it out or gives NULL, as PostgreSQL treats a modifier that is not given.
+fn typmod_arg(args: &[Register], i: usize) -> Option<i64> {
+    match args.get(i).map(Register::get_value) {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(int_arg(args, i, -1)),
+    }
 }
 
 fn oid_arg(args: &[Register], i: usize) -> Result<Option<i64>> {
@@ -1943,7 +1952,7 @@ fn json_array_layout(
         .find(|ty| ty.name == element_type)
         .and_then(|ty| match &ty.support {
             crate::pg_type::Support::Registered(ty) => ty.array_element(),
-            crate::pg_type::Support::NotRegistered(_) | crate::pg_type::Support::Pseudo(_) => None,
+            crate::pg_type::Support::Pseudo(_) => None,
         });
     let (element, dimensions) = match element_of_values {
         Some(element) => (JsonElement::of_type(element), dimensions + 1),
@@ -2591,7 +2600,7 @@ fn exec_pg_encoding_to_char(encoding: i64) -> &'static str {
 
 /// The name of a type as `format_type` prints it, where the connection also
 /// knows the types made by CREATE TYPE and CREATE DOMAIN.
-fn format_type_in(connection: &Connection, type_oid: i64, typemod: i64) -> String {
+fn format_type_in(connection: &Connection, type_oid: i64, typemod: Option<i64>) -> String {
     if crate::pg_type::type_format_name(type_oid, typemod).is_none() {
         if let Some(name) = crate::catalog::custom_type_name(connection, type_oid) {
             return name;
@@ -2603,7 +2612,7 @@ fn format_type_in(connection: &Connection, type_oid: i64, typemod: i64) -> Strin
 /// FIXME(pg-catalog): The name of each type comes from the type that tursopg registers, or from its row in `BUILT_IN_TYPES`, because pg_type does not say how `format_type` prints a type. A rule in pg_type for that replaces both.
 /// The name of a type as `format_type` prints it: `-` for the oid 0 and `???`
 /// for an oid that no type of tursopg has.
-pub(crate) fn format_type(type_oid: i64, typemod: i64) -> String {
+pub(crate) fn format_type(type_oid: i64, typemod: Option<i64>) -> String {
     if type_oid == 0 {
         return "-".to_string();
     }
@@ -2766,13 +2775,18 @@ pub(crate) fn validate_pg_input(
     if ty.array_dimensions > 0 {
         return Err(not_supported());
     }
-    if let Some(read) = type_input(oid) {
-        return Ok(input_error_of(read(Some(conn), input)));
-    }
     let modifier = ty
         .modifiers
         .first()
         .and_then(|modifier| usize::try_from(*modifier).ok());
+    if let Some(read) = type_input(oid) {
+        let error = input_error_of(read(Some(conn), input));
+        // FIXME(pg-catalog): An INPUT takes no type modifier, where PostgreSQL's input function takes the typmod, so the length of a varchar or bpchar is checked here, after the INPUT. An INPUT that takes the modifier replaces this.
+        if error.is_none() && (typname == "varchar" || typname == "bpchar") {
+            return Ok(hand_written_input_error(typname, modifier, input).flatten());
+        }
+        return Ok(error);
+    }
     hand_written_input_error(typname, modifier, input).ok_or_else(not_supported)
 }
 

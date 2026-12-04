@@ -73,7 +73,8 @@ fn check_enum_cast(
     let same_enum = matches!((source_enum, target_enum),
         (Some(source), Some(target)) if source.name.eq_ignore_ascii_case(&target.name));
     let is_string = |ty: &TypeRef, place| -> Result<bool> {
-        Ok(ty.array_dimensions == 0 && matches!(cast_rule(ty, place)?, CastRule::Table(Text)))
+        Ok(ty.array_dimensions == 0
+            && matches!(cast_rule(ty, place)?, CastRule::Table(ty) if ty.is_string()))
     };
     let allowed = same_enum
         || match (source_enum, target_enum) {
@@ -122,7 +123,7 @@ fn type_in_message(ty: &TypeRef) -> String {
             turso_pg_parser::quote_identifier(&type_def.name)
         }
         _ => crate::catalog::pg_type_oid(ty.name())
-            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, -1)),
+            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
     }
 }
 
@@ -181,8 +182,8 @@ pub(crate) fn check_column_default(
         code: SQLSTATE_DATATYPE_MISMATCH,
         message: format!(
             "column \"{column_name}\" is of type {} but default expression is of type {}",
-            format_type(type_oid(column_type.name()), -1),
-            format_type(type_oid(cast.source.name()), -1),
+            format_type(type_oid(column_type.name()), None),
+            format_type(type_oid(cast.source.name()), None),
         ),
         detail: None,
         hint: Some("You will need to rewrite or cast the expression.".to_string()),
@@ -266,7 +267,7 @@ fn table_cast(
 /// PostgreSQL has no cast from an array to int2vector or oidvector.
 fn array_to_vector_error(source: &TypeRef, target: CastType) -> LimboError {
     let element = crate::catalog::pg_type_oid(source.name())
-        .map_or_else(|| source.name().to_string(), |oid| format_type(oid, -1));
+        .map_or_else(|| source.name().to_string(), |oid| format_type(oid, None));
     sqlstate_error(
         SQLSTATE_CANNOT_COERCE,
         format!("cannot cast type {element}[] to {}", target.name()),
@@ -434,6 +435,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "regclass" => RegClass,
         "uuid" => Uuid,
         "name" => Name,
+        "text" => Text,
         "regtype" => RegType,
         "int2vector" => Int2Vector,
         "oidvector" => OidVector,
@@ -450,8 +452,8 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "inet" => Inet,
         "cidr" => Cidr,
         "numeric" => Numeric,
-        // FIXME(pg-catalog): varchar with a length is cast as text, and its length is checked when the value is stored. A pg_cast row for varchar, with the length coercion function, replaces this.
-        "varchar" => Text,
+        "varchar" => Varchar,
+        "bpchar" => BpChar,
         _ => return None,
     })
 }
@@ -469,7 +471,7 @@ enum NamePlace {
     Value,
 }
 
-/// FIXME(pg-catalog): This guesses a PostgreSQL type from the name of a type that is not registered. The translator lowers varchar without a length to TEXT, and core gives an expression the SQLite name of its type, so the same name is a different type in a different place. Once text is a registered type, as the integer types and floats are, they are read by `registered_cast_type`, and this function and `NamePlace` go away.
+/// FIXME(pg-catalog): This guesses a PostgreSQL type from the name of a type that is not registered. Core gives an expression the SQLite name of its type, so the same name is a different type in a different place. Once text is a registered type, as the integer types and floats are, they are read by `registered_cast_type`, and this function and `NamePlace` go away.
 /// The type of `CASTS` that the lowercase name `name` of a type that is not
 /// registered stands for.
 fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
@@ -482,7 +484,7 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
-        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, json, jsonb and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
+        // FIXME(pg-catalog): The translator lowers a CAST to xml, bit, varbit, tsvector and tsquery to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
         ("text", _) => Text,
         (_, Column | CastTarget | Value) => return None,
     })

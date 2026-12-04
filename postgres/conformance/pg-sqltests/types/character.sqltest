@@ -1,0 +1,180 @@
+# varchar and bpchar (char(n)) hold text with a length. varchar(n) refuses a
+# longer text, bpchar(n) pads a shorter one with spaces. Both take a longer
+# text when only spaces are cut.
+
+@database :memory:
+
+test varchar-column-has-the-length-in-its-modifier {
+    CREATE TABLE t (v varchar(5), w varchar, c char(3), b bpchar);
+    SELECT a.attname, a.atttypid, a.atttypmod FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 't' AND a.attnum > 0 ORDER BY a.attnum;
+}
+expect {
+    v|1043|9
+    w|1043|-1
+    c|1042|7
+    b|1042|-1
+}
+
+test varchar-without-a-length-has-no-limit {
+    CREATE TABLE t (v varchar);
+    INSERT INTO t VALUES (repeat('a', 1000));
+    SELECT length(v) FROM t;
+}
+expect {
+    1000
+}
+
+test cast-to-varchar-without-a-length-keeps-the-text {
+    SELECT 'abc'::varchar, 12::varchar, true::varchar;
+}
+expect {
+    abc|12|true
+}
+
+test varchar-takes-the-operators-of-text {
+    SELECT 'a'::varchar = 'a'::text, 'a'::text < 'b'::varchar, 'a'::varchar || 'b'::text, 'a'::varchar || 'b'::varchar;
+}
+expect {
+    t|t|ab|ab
+}
+
+test varchar-orders-as-text {
+    CREATE TABLE t (v varchar(5));
+    INSERT INTO t VALUES ('b'), ('a'), ('c');
+    SELECT v FROM t ORDER BY v;
+}
+expect {
+    a
+    b
+    c
+}
+
+test bpchar-without-a-length-keeps-the-spaces {
+    CREATE TABLE t (b bpchar);
+    INSERT INTO t VALUES ('ab  ');
+    SELECT octet_length(b) FROM t;
+}
+expect {
+    4
+}
+
+test bpchar-casts-to-text-without-the-trailing-spaces {
+    CREATE TABLE t (c char(4));
+    INSERT INTO t VALUES ('ab');
+    SELECT c::text, length(c::text), c::varchar = 'ab' FROM t;
+}
+expect {
+    ab|2|t
+}
+
+test bpchar-takes-the-operators-of-text {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('b'), ('a');
+    SELECT c::text FROM t WHERE c = 'a  ' OR c > 'a  ' ORDER BY c;
+}
+expect {
+    a
+    b
+}
+
+test pg-cast-has-the-rows-between-text-varchar-and-bpchar {
+    SELECT castsource, casttarget, castcontext FROM pg_cast
+    WHERE castsource IN (25, 1042, 1043) AND casttarget IN (25, 1042, 1043) AND castsource <> casttarget
+    ORDER BY castsource, casttarget;
+}
+expect {
+    25|1042|i
+    25|1043|i
+    1042|25|i
+    1042|1043|i
+    1043|25|i
+    1043|1042|i
+}
+
+test varchar-and-bpchar-cast-to-name-and-back {
+    CREATE TABLE t (v varchar(5), c char(5));
+    INSERT INTO t VALUES ('abc', 'abc');
+    SELECT v::name, v::name::varchar, c::name, c::name::bpchar::text FROM t;
+}
+expect {
+    abc|abc|abc|abc
+}
+
+test bpchar-comparison-ignores-the-trailing-spaces {
+    CREATE TABLE t (c char(4), d char(2));
+    INSERT INTO t VALUES ('ab', 'ab');
+    SELECT c = 'ab', c = d, c <> 'ab', c < 'abc', c > 'aa', c = 'ab'::text, c = 'abc' FROM t;
+}
+expect {
+    t|t|f|t|t|t|f
+}
+
+test bpchar-groups-and-counts-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (b bpchar);
+    INSERT INTO t VALUES ('ab'), ('ab '), ('ab  '), ('cd');
+    SELECT count(DISTINCT b), (SELECT count(*) FROM (SELECT b FROM t GROUP BY b) g) FROM t;
+}
+expect {
+    2|2
+}
+
+test bpchar-orders-by-the-text-without-trailing-spaces {
+    CREATE TABLE t (b bpchar, n int);
+    INSERT INTO t VALUES ('b', 1), ('a   ', 2), ('ab', 3), ('a', 4);
+    SELECT n FROM t ORDER BY b, n;
+}
+expect {
+    2
+    4
+    3
+    1
+}
+
+test bpchar-min-and-max {
+    CREATE TABLE t (b bpchar);
+    INSERT INTO t VALUES ('b '), ('a   '), ('ab');
+    SELECT min(b)::text, max(b)::text FROM t;
+}
+expect {
+    a|b
+}
+
+test bpchar-index-finds-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (b bpchar, n int);
+    CREATE INDEX t_b ON t (b);
+    INSERT INTO t VALUES ('ab', 1), ('ab ', 2), ('ab  ', 3), ('cd', 4);
+    SELECT count(*) FROM t WHERE b = 'ab';
+    SELECT count(*) FROM t WHERE b IN ('ab', 'cd');
+}
+expect {
+    3
+    4
+}
+
+test bpchar-unique-refuses-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (b bpchar UNIQUE);
+    INSERT INTO t VALUES ('ab');
+    INSERT INTO t VALUES ('ab  ');
+}
+@sqlstate 23505
+expect error {
+}
+
+test bpchar-joins-values-that-differ-in-trailing-spaces {
+    CREATE TABLE t (c char(4));
+    CREATE TABLE u (d char(2));
+    INSERT INTO t VALUES ('ab'), ('cd');
+    INSERT INTO u VALUES ('ab'), ('xy');
+    SELECT count(*) FROM t JOIN u ON t.c = u.d;
+}
+expect {
+    1
+}
+
+test format-type-tells-a-modifier-that-is-not-given-from-minus-one {
+    SELECT format_type(1042, -1), format_type(1042, NULL), format_type(1042, 7), format_type(1043, -1), format_type(1043, 9);
+}
+expect {
+    bpchar|character|character(3)|character varying|character varying(5)
+}

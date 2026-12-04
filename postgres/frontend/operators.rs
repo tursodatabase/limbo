@@ -91,7 +91,10 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if has_json && !COMPARISONS.contains(&op) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
-    if !is_run_by_core(op, &types) {
+    // `bytea_operator_choice` decides `||` with a bytea, and refuses it with
+    // 42883 when the other operand does not cast to text implicitly.
+    let is_bytea_concatenation = op == "||" && has_bytea(&types);
+    if !is_run_by_core(op, &types) && !is_bytea_concatenation {
         let oids: Vec<Option<i64>> = types
             .iter()
             .map(|ty| ty.as_ref().map(|ty| ty.oid))
@@ -397,11 +400,11 @@ pub(crate) fn operand_type_name(operand: &OperandType) -> String {
             array_dimensions,
         } => (
             engine_type_oid(*ty)
-                .map_or_else(|| ty.sql_name().to_string(), |oid| format_type(oid, -1)),
+                .map_or_else(|| ty.sql_name().to_string(), |oid| format_type(oid, None)),
             *array_dimensions,
         ),
         OperandType::Registered(ty) => (
-            pg_type_oid(&ty.name).map_or_else(|| ty.name.clone(), |oid| format_type(oid, -1)),
+            pg_type_oid(&ty.name).map_or_else(|| ty.name.clone(), |oid| format_type(oid, None)),
             ty.array_dimensions,
         ),
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
@@ -444,7 +447,7 @@ fn bytea_operator_choice(op: &str, types: &[Option<Checked>]) -> Option<Result<O
         let names: Vec<String> = oids
             .iter()
             .map(|oid| match oid {
-                Some(oid) => format_type(*oid, -1),
+                Some(oid) => format_type(*oid, None),
                 None => "unknown".to_string(),
             })
             .collect();
@@ -508,7 +511,7 @@ fn concatenation_with_output(types: &[Option<Checked>]) -> Result<OperatorChoice
         let names: Vec<String> = types
             .iter()
             .map(|ty| match ty {
-                Some(ty) => format_type(ty.oid, -1),
+                Some(ty) => format_type(ty.oid, None),
                 None => "unknown".to_string(),
             })
             .collect();
@@ -614,7 +617,7 @@ fn mac_address_operator_choice(
         let names: Vec<String> = [left, right]
             .into_iter()
             .map(|operand| match operand {
-                Some(operand) => format_type(operand.oid, -1),
+                Some(operand) => format_type(operand.oid, None),
                 None => "unknown".to_string(),
             })
             .collect();
@@ -667,7 +670,7 @@ fn network_operator_choice(op: &str, types: &[Option<Checked>]) -> Result<Operat
         let names: Vec<String> = types
             .iter()
             .map(|operand| match operand {
-                Some(operand) => format_type(operand.oid, -1),
+                Some(operand) => format_type(operand.oid, None),
                 None => "unknown".to_string(),
             })
             .collect();
@@ -1385,7 +1388,7 @@ fn check_operator(op: &str, types: &[Option<i64>]) -> Result<()> {
     let names: Vec<String> = types
         .iter()
         .map(|ty| match ty {
-            Some(oid) => format_type(*oid, -1),
+            Some(oid) => format_type(*oid, None),
             None => "unknown".to_string(),
         })
         .collect();
