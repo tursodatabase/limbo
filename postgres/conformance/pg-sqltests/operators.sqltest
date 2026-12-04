@@ -1109,7 +1109,6 @@ expect @tursopg error {
     cannot compare type oid with type int4
 }
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-coalesce-with-integer-column {
     SELECT count(*) FROM t WHERE COALESCE(o, i) = -1;
@@ -1117,12 +1116,7 @@ test oid-coalesce-with-integer-column {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type oid with type int4
-}
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-union-with-integer-column {
     SELECT count(*) FROM (SELECT o FROM t UNION SELECT i FROM t) s;
@@ -1130,12 +1124,7 @@ test oid-union-with-integer-column {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type oid with type int4
-}
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-intersect-with-integer-column {
     SELECT count(*) FROM (SELECT o FROM t INTERSECT SELECT i FROM t) s;
@@ -1143,22 +1132,13 @@ test oid-intersect-with-integer-column {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type oid with type int4
-}
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-except-with-integer-column {
     SELECT count(*) FROM (SELECT o FROM t EXCEPT SELECT i FROM t) s;
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type oid with type int4
 }
 
 @compat-gap "operator:oid = int4"
