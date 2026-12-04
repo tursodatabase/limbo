@@ -12,6 +12,7 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
+    expand::CteScope,
     expr::{
         build_between_terms, expr_contains_function_that_changes_within_statement,
         expr_contains_nondeterministic_scalar_function, expr_contains_subquery, expr_vector_size,
@@ -23,7 +24,11 @@ use crate::translate::{
 use crate::{
     ast::Limit,
     function::Func,
-    util::{exprs_are_equivalent, normalize_ident},
+    schema::Table,
+    util::{
+        exprs_are_equivalent, normalize_ident, visit_expr_with_subqueries,
+        walk_expr_with_subqueries, AstVisitor,
+    },
     Result,
 };
 use crate::{
@@ -706,7 +711,8 @@ fn rewrite_between_exprs_with_aliases(
             end,
         } = e
         {
-            if !between_lhs_can_be_copied(lhs, resolver, aliases)?
+            let literal_bounds = is_literal_between_bound(start) && is_literal_between_bound(end);
+            if !between_lhs_can_be_copied(lhs, literal_bounds, resolver, aliases)?
                 && between_may_stay_whole(start, end, resolver)
             {
                 return Ok(WalkControl::Continue);
@@ -726,25 +732,50 @@ fn rewrite_between_exprs_with_aliases(
 }
 
 /// A range can use two index constraints when it can evaluate its left side twice.
+/// That is the case unless the left side can give another value the second time:
+/// it calls `random()`, in the left side or in a subquery of it, or it is an alias
+/// of such an expression. The date and time functions give the same value for the
+/// whole statement, so they do not count. The text of the left side does not show every
+/// call. A subquery of it can read a view, a CTE or a virtual table, or name an alias of
+/// an enclosing query, and the body of each can call `random()`. Such a left side stays
+/// whole too.
+///
+/// With literal bounds no index range can use the comparisons, so a split gains
+/// nothing. There the left side also stays whole when it holds a subquery or calls
+/// any nondeterministic function, as it did before.
 fn between_lhs_can_be_copied(
     lhs: &Expr,
+    literal_bounds: bool,
     resolver: Option<&Resolver<'_>>,
     aliases: Option<(&TableReferences, &BindScope<'_>)>,
 ) -> Result<bool> {
-    if expr_contains_subquery(lhs) {
+    if literal_bounds && expr_contains_subquery(lhs) {
         return Ok(false);
     }
     let Some(resolver) = resolver else {
         return Ok(true);
     };
     // The binder checks calls in SQLite's error order, including calls with the wrong arity.
+    // A call that does not resolve here counts as one that can differ.
     let is_stable = |expr: &Expr| {
         matches!(
-            expr_contains_nondeterministic_scalar_function(expr, resolver),
+            expr_contains_function_that_changes_within_statement(expr, resolver),
             Ok(false)
         )
     };
+    if literal_bounds
+        && !matches!(
+            expr_contains_nondeterministic_scalar_function(lhs, resolver),
+            Ok(false)
+        )
+    {
+        return Ok(false);
+    }
     if !is_stable(lhs) {
+        return Ok(false);
+    }
+    let ctes = aliases.and_then(|(_, scope)| scope.ctes);
+    if !subqueries_read_only_plain_tables(lhs, resolver, ctes) {
         return Ok(false);
     }
     let Some((tables, scope)) = aliases else {
@@ -753,6 +784,28 @@ fn between_lhs_can_be_copied(
     let scopes = std::iter::successors(Some(scope), |scope| scope.parent);
     if !scopes.clone().any(|scope| !scope.aliases.is_empty()) {
         return Ok(true);
+    }
+    // A subquery that is written in the left side needs a query to hold it, and the bind
+    // below has none. A name in the subquery can still be an alias of an enclosing
+    // query, and the alias can hold a call that gives another value each time.
+    if expr_contains_subquery(lhs) {
+        let mut names_alias_with_call = false;
+        walk_expr_with_subqueries(lhs, &mut |expr| {
+            if let Expr::Id(id) = expr {
+                let name = normalize_ident(id.as_str());
+                names_alias_with_call |= scopes.clone().any(|scope| {
+                    find_result_column_by_alias(scope.aliases, &name).is_some_and(|column| {
+                        expr_contains_subquery(&column.expr) || !is_stable(&column.expr)
+                    })
+                });
+            }
+            Ok(if names_alias_with_call {
+                WalkControl::SkipChildren
+            } else {
+                WalkControl::Continue
+            })
+        })?;
+        return Ok(!names_alias_with_call);
     }
     let mut has_alias = false;
     walk_expr(lhs, &mut |expr| {
@@ -792,7 +845,79 @@ fn between_lhs_can_be_copied(
     {
         return Ok(false);
     }
+    // An alias of a subquery stays whole: the bound copy only holds its result.
     Ok(!expr_contains_subquery(&lhs) && is_stable(&lhs))
+}
+
+/// Whether every table that a subquery in `expr` reads is a plain table. A CTE, a view or a
+/// virtual table can hold a call that gives another value each time, and the check for such
+/// calls reads only the text of `expr`.
+fn subqueries_read_only_plain_tables(
+    expr: &Expr,
+    resolver: &Resolver<'_>,
+    ctes: Option<&CteScope<'_>>,
+) -> bool {
+    struct PlainTables<'r, 'a, 'c> {
+        resolver: &'r Resolver<'a>,
+        ctes: Option<&'c CteScope<'c>>,
+        plain: bool,
+    }
+
+    impl PlainTables<'_, '_, '_> {
+        /// Looks the name up as `parse_table` does: a CTE first, then a table.
+        fn reads_plain_table(&self, name: &ast::QualifiedName) -> bool {
+            let reads_cte = name.namespace.is_none()
+                && self
+                    .ctes
+                    .is_some_and(|ctes| ctes.defines(&normalize_ident(name.name.as_str())));
+            if reads_cte {
+                return false;
+            }
+            let Ok(namespace) = self.resolver.resolve_queried_table(name) else {
+                return false;
+            };
+            let is_stored_table = self.resolver.with_schema(namespace.database_id, |schema| {
+                matches!(
+                    schema
+                        .get_table(namespace.id, name.name.as_str())
+                        .as_deref(),
+                    Some(Table::BTree(_))
+                )
+            });
+            // A stored table that has an overlay is read as a virtual table.
+            is_stored_table
+                && self
+                    .resolver
+                    .table_overlay(namespace, name.name.as_str())
+                    .is_none()
+        }
+    }
+
+    impl AstVisitor for PlainTables<'_, '_, '_> {
+        fn expr(&mut self, expr: &Expr) -> Result<WalkControl> {
+            if let Expr::InTable { rhs, args, .. } = expr {
+                self.plain &= args.is_empty() && self.reads_plain_table(rhs);
+            }
+            Ok(WalkControl::Continue)
+        }
+
+        fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+            self.plain &= self.reads_plain_table(name);
+            Ok(())
+        }
+
+        fn table_function(&mut self, _name: &ast::QualifiedName) -> Result<()> {
+            self.plain = false;
+            Ok(())
+        }
+    }
+
+    let mut visitor = PlainTables {
+        resolver,
+        ctes,
+        plain: true,
+    };
+    visit_expr_with_subqueries(expr, &mut visitor).is_ok() && visitor.plain
 }
 
 /// In a dialect with custom types, such as PostgreSQL, the pass that reads literals as the
