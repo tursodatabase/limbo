@@ -1,0 +1,752 @@
+# Which row of pg_proc a call of the mathematical functions runs, as the values show it.
+
+@database :memory:
+
+test sqrt-argument-types {
+    SELECT sqrt(NULL);
+    SELECT sqrt(4);
+    SELECT sqrt(4.0);
+    SELECT sqrt(4::int8);
+    SELECT sqrt('4');
+    SELECT sqrt('4'::float4);
+    SELECT sqrt(4.5::float8);
+    SELECT sqrt(NULL);
+    SELECT sqrt(4);
+    SELECT sqrt(4.0);
+    SELECT sqrt(4::int8);
+    SELECT sqrt('4');
+    SELECT sqrt('4'::float4);
+    SELECT sqrt(4.5::float8);
+}
+expect {
+    
+    2
+    2.000000000000000
+    2
+    2
+    2
+    2.1213203435596424
+    
+    2
+    2.000000000000000
+    2
+    2
+    2
+    2.1213203435596424
+}
+
+test cbrt-argument-types {
+    SELECT cbrt(NULL);
+    SELECT cbrt(4);
+    SELECT cbrt(4.0);
+    SELECT cbrt(4::int8);
+    SELECT cbrt('4');
+    SELECT cbrt('4'::float4);
+    SELECT cbrt(4.5::float8);
+}
+expect {
+    
+    1.5874010519681996
+    1.5874010519681996
+    1.5874010519681996
+    1.5874010519681996
+    1.5874010519681996
+    1.6509636244473134
+}
+
+test exp-argument-types {
+    SELECT exp(NULL);
+    SELECT exp(4);
+    SELECT exp(4.0);
+    SELECT exp(4::int8);
+    SELECT exp('4');
+    SELECT exp('4'::float4);
+    SELECT exp(4.5::float8);
+    SELECT exp(NULL);
+    SELECT exp(4);
+    SELECT exp(4.0);
+    SELECT exp(4::int8);
+    SELECT exp('4');
+    SELECT exp('4'::float4);
+    SELECT exp(4.5::float8);
+}
+expect {
+    
+    54.598150033144236
+    54.598150033144239
+    54.598150033144236
+    54.598150033144236
+    54.598150033144236
+    90.01713130052181
+    
+    54.598150033144236
+    54.598150033144239
+    54.598150033144236
+    54.598150033144236
+    54.598150033144236
+    90.01713130052181
+}
+
+test ln-argument-types {
+    SELECT ln(NULL);
+    SELECT ln(4);
+    SELECT ln(4.0);
+    SELECT ln(4::int8);
+    SELECT ln('4');
+    SELECT ln('4'::float4);
+    SELECT ln(4.5::float8);
+    SELECT ln(NULL);
+    SELECT ln(4);
+    SELECT ln(4.0);
+    SELECT ln(4::int8);
+    SELECT ln('4');
+    SELECT ln('4'::float4);
+    SELECT ln(4.5::float8);
+}
+expect {
+    
+    1.3862943611198906
+    1.3862943611198906
+    1.3862943611198906
+    1.3862943611198906
+    1.3862943611198906
+    1.5040773967762742
+    
+    1.3862943611198906
+    1.3862943611198906
+    1.3862943611198906
+    1.3862943611198906
+    1.3862943611198906
+    1.5040773967762742
+}
+
+test log10-argument-types {
+    SELECT log10(NULL);
+    SELECT log10(4);
+    SELECT log10(4.0);
+    SELECT log10(4::int8);
+    SELECT log10('4');
+    SELECT log10('4'::float4);
+    SELECT log10(4.5::float8);
+    SELECT log10(NULL);
+    SELECT log10(4);
+    SELECT log10(4.0);
+    SELECT log10(4::int8);
+    SELECT log10('4');
+    SELECT log10('4'::float4);
+    SELECT log10(4.5::float8);
+}
+expect {
+    
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6532125137753437
+    
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6532125137753437
+}
+
+test log-argument-types {
+    SELECT log(NULL);
+    SELECT log(4);
+    SELECT log(4.0);
+    SELECT log(4::int8);
+    SELECT log('4');
+    SELECT log('4'::float4);
+    SELECT log(4.5::float8);
+    SELECT log(2, 3);
+    SELECT log(2.0, 3);
+    SELECT log('2', '3');
+    SELECT log('2', 3.0);
+    SELECT log(NULL, 2.0);
+}
+expect {
+    
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6020599913279624
+    0.6532125137753437
+    1.5849625007211562
+    1.5849625007211562
+    1.5849625007211562
+    1.5849625007211562
+    
+}
+
+test sin-argument-types {
+    SELECT sin(NULL);
+    SELECT (sin(4))::numeric;
+    SELECT (sin(4.0))::numeric;
+    SELECT (sin(4::int8))::numeric;
+    SELECT (sin('4'))::numeric;
+    SELECT (sin('4'::float4))::numeric;
+    SELECT (sin(4.5::float8))::numeric;
+}
+expect {
+    
+    -0.756802495307928
+    -0.756802495307928
+    -0.756802495307928
+    -0.756802495307928
+    -0.756802495307928
+    -0.977530117665097
+}
+
+test cos-argument-types {
+    SELECT cos(NULL);
+    SELECT cos(4);
+    SELECT cos(4.0);
+    SELECT cos(4::int8);
+    SELECT cos('4');
+    SELECT cos('4'::float4);
+    SELECT cos(4.5::float8);
+}
+expect {
+    
+    -0.6536436208636119
+    -0.6536436208636119
+    -0.6536436208636119
+    -0.6536436208636119
+    -0.6536436208636119
+    -0.2107957994307797
+}
+
+test tan-argument-types {
+    SELECT tan(NULL);
+    SELECT (tan(4))::numeric;
+    SELECT (tan(4.0))::numeric;
+    SELECT (tan(4::int8))::numeric;
+    SELECT (tan('4'))::numeric;
+    SELECT (tan('4'::float4))::numeric;
+    SELECT (tan(4.5::float8))::numeric;
+}
+expect {
+    
+    1.15782128234958
+    1.15782128234958
+    1.15782128234958
+    1.15782128234958
+    1.15782128234958
+    4.63733205455118
+}
+
+test cot-argument-types {
+    SELECT cot(NULL);
+    SELECT (cot(4))::numeric;
+    SELECT (cot(4.0))::numeric;
+    SELECT (cot(4::int8))::numeric;
+    SELECT (cot('4'))::numeric;
+    SELECT (cot('4'::float4))::numeric;
+    SELECT (cot(4.5::float8))::numeric;
+}
+expect {
+    
+    0.863691154450617
+    0.863691154450617
+    0.863691154450617
+    0.863691154450617
+    0.863691154450617
+    0.215641232552794
+}
+
+test asin-argument-types {
+    SELECT asin(NULL);
+}
+expect {
+    
+}
+
+test acos-argument-types {
+    SELECT acos(NULL);
+}
+expect {
+    
+}
+
+test atan-argument-types {
+    SELECT atan(NULL);
+    SELECT atan(4);
+    SELECT atan(4.0);
+    SELECT atan(4::int8);
+    SELECT atan('4');
+    SELECT atan('4'::float4);
+    SELECT atan(4.5::float8);
+}
+expect {
+    
+    1.3258176636680326
+    1.3258176636680326
+    1.3258176636680326
+    1.3258176636680326
+    1.3258176636680326
+    1.3521273809209546
+}
+
+test sinh-argument-types {
+    SELECT sinh(NULL);
+    SELECT (sinh(4))::numeric;
+    SELECT (sinh(4.0))::numeric;
+    SELECT (sinh(4::int8))::numeric;
+    SELECT (sinh('4'))::numeric;
+    SELECT (sinh('4'::float4))::numeric;
+    SELECT (sinh(4.5::float8))::numeric;
+}
+expect {
+    
+    27.2899171971278
+    27.2899171971278
+    27.2899171971278
+    27.2899171971278
+    27.2899171971278
+    45.0030111519918
+}
+
+test cosh-argument-types {
+    SELECT cosh(NULL);
+    SELECT cosh(4);
+    SELECT cosh(4.0);
+    SELECT cosh(4::int8);
+    SELECT cosh('4');
+    SELECT cosh('4'::float4);
+    SELECT cosh(4.5::float8);
+}
+expect {
+    
+    27.308232836016487
+    27.308232836016487
+    27.308232836016487
+    27.308232836016487
+    27.308232836016487
+    45.014120148530026
+}
+
+test tanh-argument-types {
+    SELECT tanh(NULL);
+    SELECT tanh(4);
+    SELECT tanh(4.0);
+    SELECT tanh(4::int8);
+    SELECT tanh('4');
+    SELECT tanh('4'::float4);
+    SELECT tanh(4.5::float8);
+}
+expect {
+    
+    0.999329299739067
+    0.999329299739067
+    0.999329299739067
+    0.999329299739067
+    0.999329299739067
+    0.9997532108480275
+}
+
+test asinh-argument-types {
+    SELECT asinh(NULL);
+    SELECT asinh(4);
+    SELECT asinh(4.0);
+    SELECT asinh(4::int8);
+    SELECT asinh('4');
+    SELECT asinh('4'::float4);
+    SELECT asinh(4.5::float8);
+}
+expect {
+    
+    2.0947125472611012
+    2.0947125472611012
+    2.0947125472611012
+    2.0947125472611012
+    2.0947125472611012
+    2.209347708615334
+}
+
+test acosh-argument-types {
+    SELECT acosh(NULL);
+    SELECT acosh(4);
+    SELECT acosh(4.0);
+    SELECT acosh(4::int8);
+    SELECT acosh('4');
+    SELECT acosh('4'::float4);
+    SELECT acosh(4.5::float8);
+}
+expect {
+    
+    2.0634370688955608
+    2.0634370688955608
+    2.0634370688955608
+    2.0634370688955608
+    2.0634370688955608
+    2.1846437916051085
+}
+
+test atanh-argument-types {
+    SELECT atanh(NULL);
+}
+expect {
+    
+}
+
+test sind-argument-types {
+    SELECT sind(NULL);
+    SELECT sind(4);
+    SELECT sind(4.0);
+    SELECT sind(4::int8);
+    SELECT sind('4');
+    SELECT sind('4'::float4);
+    SELECT sind(4.5::float8);
+}
+expect {
+    
+    0.06975647374412532
+    0.06975647374412532
+    0.06975647374412532
+    0.06975647374412532
+    0.06975647374412532
+    0.07845909572784496
+}
+
+test cosd-argument-types {
+    SELECT cosd(NULL);
+    SELECT cosd(4);
+    SELECT cosd(4.0);
+    SELECT cosd(4::int8);
+    SELECT cosd('4');
+    SELECT cosd('4'::float4);
+    SELECT cosd(4.5::float8);
+}
+expect {
+    
+    0.9975640502598242
+    0.9975640502598242
+    0.9975640502598242
+    0.9975640502598242
+    0.9975640502598242
+    0.996917333733128
+}
+
+test tand-argument-types {
+    SELECT tand(NULL);
+    SELECT tand(4);
+    SELECT tand(4.0);
+    SELECT tand(4::int8);
+    SELECT tand('4');
+    SELECT tand('4'::float4);
+    SELECT tand(4.5::float8);
+}
+expect {
+    
+    0.06992681194351043
+    0.06992681194351043
+    0.06992681194351043
+    0.06992681194351043
+    0.06992681194351043
+    0.07870170682461847
+}
+
+test cotd-argument-types {
+    SELECT cotd(NULL);
+    SELECT cotd(4);
+    SELECT cotd(4.0);
+    SELECT cotd(4::int8);
+    SELECT cotd('4');
+    SELECT cotd('4'::float4);
+    SELECT cotd(4.5::float8);
+}
+expect {
+    
+    14.300666256711924
+    14.300666256711924
+    14.300666256711924
+    14.300666256711924
+    14.300666256711924
+    12.706204736174703
+}
+
+test asind-argument-types {
+    SELECT asind(NULL);
+}
+expect {
+    
+}
+
+test acosd-argument-types {
+    SELECT acosd(NULL);
+}
+expect {
+    
+}
+
+test atand-argument-types {
+    SELECT atand(NULL);
+    SELECT atand(4);
+    SELECT atand(4.0);
+    SELECT atand(4::int8);
+    SELECT atand('4');
+    SELECT atand('4'::float4);
+    SELECT atand(4.5::float8);
+}
+expect {
+    
+    75.96375653207353
+    75.96375653207353
+    75.96375653207353
+    75.96375653207353
+    75.96375653207353
+    77.47119229084849
+}
+
+test degrees-argument-types {
+    SELECT degrees(NULL);
+    SELECT degrees(4);
+    SELECT degrees(4.0);
+    SELECT degrees(4::int8);
+    SELECT degrees('4');
+    SELECT degrees('4'::float4);
+    SELECT degrees(4.5::float8);
+}
+expect {
+    
+    229.1831180523293
+    229.1831180523293
+    229.1831180523293
+    229.1831180523293
+    229.1831180523293
+    257.8310078088704
+}
+
+test radians-argument-types {
+    SELECT radians(NULL);
+    SELECT radians(4);
+    SELECT radians(4.0);
+    SELECT radians(4::int8);
+    SELECT radians('4');
+    SELECT radians('4'::float4);
+    SELECT radians(4.5::float8);
+}
+expect {
+    
+    0.06981317007977318
+    0.06981317007977318
+    0.06981317007977318
+    0.06981317007977318
+    0.06981317007977318
+    0.07853981633974483
+}
+
+test pow-argument-types {
+    SELECT pow(2, 3);
+    SELECT pow(2.0, 3);
+    SELECT pow(2::float8, 3.0);
+    SELECT pow(2.0, 3::float8);
+    SELECT pow(2::float4, 3);
+    SELECT pow('2', '3');
+    SELECT pow('2', 3.0);
+    SELECT pow(NULL, 2.0);
+    SELECT pow(2::float8, 3::float8);
+}
+expect {
+    8
+    8.0000000000000000
+    8
+    8
+    8
+    8
+    8.0000000000000000
+    
+    8
+}
+
+test power-argument-types {
+    SELECT power(2, 3);
+    SELECT power(2.0, 3);
+    SELECT power(2::float8, 3.0);
+    SELECT power(2.0, 3::float8);
+    SELECT power(2::float4, 3);
+    SELECT power('2', '3');
+    SELECT power('2', 3.0);
+    SELECT power(NULL, 2.0);
+    SELECT power(2::float8, 3::float8);
+}
+expect {
+    8
+    8.0000000000000000
+    8
+    8
+    8
+    8
+    8.0000000000000000
+    
+    8
+}
+
+test atan2-argument-types {
+    SELECT atan2(2, 3);
+    SELECT atan2(2.0, 3);
+    SELECT atan2(2::float8, 3.0);
+    SELECT atan2(2.0, 3::float8);
+    SELECT atan2(2::float4, 3);
+    SELECT atan2('2', '3');
+    SELECT atan2('2', 3.0);
+    SELECT atan2(NULL, 2.0);
+    SELECT atan2(2::float8, 3::float8);
+}
+expect {
+    0.5880026035475675
+    0.5880026035475675
+    0.5880026035475675
+    0.5880026035475675
+    0.5880026035475675
+    0.5880026035475675
+    0.5880026035475675
+    
+    0.5880026035475675
+}
+
+test atan2d-argument-types {
+    SELECT atan2d(2, 3);
+    SELECT atan2d(2.0, 3);
+    SELECT atan2d(2::float8, 3.0);
+    SELECT atan2d(2.0, 3::float8);
+    SELECT atan2d(2::float4, 3);
+    SELECT atan2d('2', '3');
+    SELECT atan2d('2', 3.0);
+    SELECT atan2d(NULL, 2.0);
+    SELECT atan2d(2::float8, 3::float8);
+}
+expect {
+    33.690067525979785
+    33.690067525979785
+    33.690067525979785
+    33.690067525979785
+    33.690067525979785
+    33.690067525979785
+    33.690067525979785
+    
+    33.690067525979785
+}
+
+test pi-type {
+    SELECT pi();
+}
+expect {
+    3.141592653589793
+}
+
+test asin-argument-types-error-1 {
+    SELECT asin(4);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test asin-argument-types-error-2 {
+    SELECT asin(4.0);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acos-argument-types-error-1 {
+    SELECT acos(4);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acos-argument-types-error-2 {
+    SELECT acos(4.0);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test atanh-argument-types-error-1 {
+    SELECT atanh(4);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test atanh-argument-types-error-2 {
+    SELECT atanh(4.0);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test asind-argument-types-error-1 {
+    SELECT asind(4);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test asind-argument-types-error-2 {
+    SELECT asind(4.0);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acosd-argument-types-error-1 {
+    SELECT acosd(4);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acosd-argument-types-error-2 {
+    SELECT acosd(4.0);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test log-argument-types-error-1 {
+    SELECT log(2::float8, 3.0);
+}
+@sqlstate 42883
+expect error {
+    function log\(double precision, numeric\) does not exist
+}
+
+test log-argument-types-error-2 {
+    SELECT log(2.0, 3::float8);
+}
+@sqlstate 42883
+expect error {
+    function log\(numeric, double precision\) does not exist
+}
+
+test log-argument-types-error-3 {
+    SELECT log(2::float4, 3);
+}
+@sqlstate 42883
+expect error {
+    function log\(real, integer\) does not exist
+}
+
+test log-argument-types-error-4 {
+    SELECT log(2::float8, 3::float8);
+}
+@sqlstate 42883
+expect error {
+    function log\(double precision, double precision\) does not exist
+}

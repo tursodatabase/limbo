@@ -65,6 +65,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
     let options = crate::pg_type::register_network_functions(options);
+    let options = crate::pg_type::register_math_functions(options);
     options
         .extension_function(
             pg_scalar_function(

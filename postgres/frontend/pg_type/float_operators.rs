@@ -178,7 +178,7 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $mul(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $mul(val1: $float, val2: $float) -> Result<$float> {
             let result = val1 * val2;
             if result.is_infinite() && !val1.is_infinite() && !val2.is_infinite() {
                 return Err(float_overflow_error());
@@ -189,7 +189,7 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $div(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $div(val1: $float, val2: $float) -> Result<$float> {
             if val2 == 0.0 && !val1.is_nan() {
                 return Err(float_zero_divide_error());
             }
@@ -208,7 +208,7 @@ macro_rules! float_arithmetic {
 float_arithmetic!(f32, float4_pl, float4_mi, float4_mul, float4_div);
 float_arithmetic!(f64, float8_pl, float8_mi, float8_mul, float8_div);
 
-fn float_overflow_error() -> LimboError {
+pub(super) fn float_overflow_error() -> LimboError {
     sqlstate_error(
         SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
         "value out of range: overflow",
@@ -216,7 +216,7 @@ fn float_overflow_error() -> LimboError {
     )
 }
 
-fn float_underflow_error() -> LimboError {
+pub(super) fn float_underflow_error() -> LimboError {
     sqlstate_error(
         SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
         "value out of range: underflow",

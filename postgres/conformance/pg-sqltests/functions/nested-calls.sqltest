@@ -1,0 +1,31 @@
+# A call is chosen after the calls in its arguments, from their result types.
+
+@database :memory:
+
+test sqrt-of-the-result-of-a-numeric-function {
+    SELECT sqrt(sqrt(16.0::numeric));
+}
+expect {
+    2.000000000000000
+}
+
+test power-of-the-result-of-a-numeric-function {
+    SELECT power(abs(2.5::numeric), 2);
+}
+expect {
+    6.2500000000000000
+}
+
+test sqrt-of-a-numeric-sum {
+    SELECT sqrt(sum(x)) FROM (SELECT 4.0::numeric AS x) s;
+}
+expect {
+    2.000000000000000
+}
+
+test an-operator-takes-the-result-type-of-a-call {
+    SELECT abs(-2.5::numeric) = '2.5', length(btrim(' ab ')) = '2';
+}
+expect {
+    t|t
+}

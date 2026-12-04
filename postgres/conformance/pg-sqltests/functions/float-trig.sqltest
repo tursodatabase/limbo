@@ -1,0 +1,658 @@
+# The trigonometric and hyperbolic functions of float8. A result of the math library is cast to numeric, which keeps 15 digits.
+
+@database :memory:
+
+test sin {
+    SELECT (sin('0'::float8))::numeric;
+    SELECT (sin('-0'::float8))::numeric;
+    SELECT (sin('1'::float8))::numeric;
+    SELECT (sin('-1'::float8))::numeric;
+    SELECT (sin('0.5'::float8))::numeric;
+    SELECT (sin('-0.5'::float8))::numeric;
+    SELECT (sin('2'::float8))::numeric;
+    SELECT (sin('NaN'::float8))::numeric;
+    SELECT (sin('0.9999999999999999'::float8))::numeric;
+    SELECT (sin('1.5707963267948966'::float8))::numeric;
+    SELECT (sin('3.141592653589793'::float8))::numeric;
+    SELECT (sin('100'::float8))::numeric;
+    SELECT (sin('1e300'::float8))::numeric;
+    SELECT (sin('709.78'::float8))::numeric;
+    SELECT (sin('-746'::float8))::numeric;
+    SELECT (sin('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    0.841470984807897
+    -0.841470984807897
+    0.479425538604203
+    -0.479425538604203
+    0.909297426825682
+    NaN
+    0.841470984807896
+    1
+    0.000000000000000122464679914735
+    -0.506365641109759
+    -0.817881912115909
+    -0.21817078708921
+    0.991786566406044
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test cos {
+    SELECT (cos('0'::float8))::numeric;
+    SELECT (cos('-0'::float8))::numeric;
+    SELECT (cos('1'::float8))::numeric;
+    SELECT (cos('-1'::float8))::numeric;
+    SELECT (cos('0.5'::float8))::numeric;
+    SELECT (cos('-0.5'::float8))::numeric;
+    SELECT (cos('2'::float8))::numeric;
+    SELECT (cos('NaN'::float8))::numeric;
+    SELECT (cos('0.9999999999999999'::float8))::numeric;
+    SELECT (cos('1.5707963267948966'::float8))::numeric;
+    SELECT (cos('3.141592653589793'::float8))::numeric;
+    SELECT (cos('100'::float8))::numeric;
+    SELECT (cos('1e300'::float8))::numeric;
+    SELECT (cos('709.78'::float8))::numeric;
+    SELECT (cos('-746'::float8))::numeric;
+    SELECT (cos('1e-300'::float8))::numeric;
+}
+expect {
+    1
+    1
+    0.54030230586814
+    0.54030230586814
+    0.877582561890373
+    0.877582561890373
+    -0.416146836547142
+    NaN
+    0.54030230586814
+    0.0000000000000000612323399573677
+    -1
+    0.862318872287684
+    -0.575386111957549
+    0.975910604338776
+    -0.12790389633045
+    1
+}
+
+test tan {
+    SELECT (tan('0'::float8))::numeric;
+    SELECT (tan('-0'::float8))::numeric;
+    SELECT (tan('1'::float8))::numeric;
+    SELECT (tan('-1'::float8))::numeric;
+    SELECT (tan('0.5'::float8))::numeric;
+    SELECT (tan('-0.5'::float8))::numeric;
+    SELECT (tan('2'::float8))::numeric;
+    SELECT (tan('NaN'::float8))::numeric;
+    SELECT (tan('0.9999999999999999'::float8))::numeric;
+    SELECT (tan('1.5707963267948966'::float8))::numeric;
+    SELECT (tan('3.141592653589793'::float8))::numeric;
+    SELECT (tan('100'::float8))::numeric;
+    SELECT (tan('1e300'::float8))::numeric;
+    SELECT (tan('709.78'::float8))::numeric;
+    SELECT (tan('-746'::float8))::numeric;
+    SELECT (tan('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    1.5574077246549
+    -1.5574077246549
+    0.54630248984379
+    -0.54630248984379
+    -2.18503986326152
+    NaN
+    1.5574077246549
+    16331239353195400
+    -0.000000000000000122464679914735
+    -0.587213915156929
+    1.42144882387472
+    -0.223556118889629
+    -7.75415444611385
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test cot {
+    SELECT (cot('0'::float8))::numeric;
+    SELECT (cot('-0'::float8))::numeric;
+    SELECT (cot('1'::float8))::numeric;
+    SELECT (cot('-1'::float8))::numeric;
+    SELECT (cot('0.5'::float8))::numeric;
+    SELECT (cot('-0.5'::float8))::numeric;
+    SELECT (cot('2'::float8))::numeric;
+    SELECT (cot('NaN'::float8))::numeric;
+    SELECT (cot('0.9999999999999999'::float8))::numeric;
+    SELECT (cot('1.5707963267948966'::float8))::numeric;
+    SELECT (cot('3.141592653589793'::float8))::numeric;
+    SELECT (cot('100'::float8))::numeric;
+    SELECT (cot('1e300'::float8))::numeric;
+    SELECT (cot('709.78'::float8))::numeric;
+    SELECT (cot('-746'::float8))::numeric;
+    SELECT (cot('1e-300'::float8))::numeric;
+}
+expect {
+    Infinity
+    -Infinity
+    0.642092615934331
+    -0.642092615934331
+    1.83048772171245
+    -1.83048772171245
+    -0.457657554360286
+    NaN
+    0.642092615934331
+    0.0000000000000000612323399573677
+    -8165619676597680
+    -1.70295691942647
+    0.703507564397642
+    -4.47314976197857
+    -0.128963126405248
+    1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+}
+
+test asin {
+    SELECT (asin('0'::float8))::numeric;
+    SELECT (asin('-0'::float8))::numeric;
+    SELECT (asin('1'::float8))::numeric;
+    SELECT (asin('-1'::float8))::numeric;
+    SELECT (asin('0.5'::float8))::numeric;
+    SELECT (asin('-0.5'::float8))::numeric;
+    SELECT (asin('NaN'::float8))::numeric;
+    SELECT (asin('0.9999999999999999'::float8))::numeric;
+    SELECT (asin('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    1.5707963267949
+    -1.5707963267949
+    0.523598775598299
+    -0.523598775598299
+    NaN
+    1.57079631189374
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test acos {
+    SELECT (acos('0'::float8))::numeric;
+    SELECT (acos('-0'::float8))::numeric;
+    SELECT (acos('1'::float8))::numeric;
+    SELECT (acos('-1'::float8))::numeric;
+    SELECT (acos('0.5'::float8))::numeric;
+    SELECT (acos('-0.5'::float8))::numeric;
+    SELECT (acos('NaN'::float8))::numeric;
+    SELECT (acos('0.9999999999999999'::float8))::numeric;
+    SELECT (acos('1e-300'::float8))::numeric;
+}
+expect {
+    1.5707963267949
+    1.5707963267949
+    0
+    3.14159265358979
+    1.0471975511966
+    2.0943951023932
+    NaN
+    0.0000000149011611938477
+    1.5707963267949
+}
+
+test atan {
+    SELECT (atan('0'::float8))::numeric;
+    SELECT (atan('-0'::float8))::numeric;
+    SELECT (atan('1'::float8))::numeric;
+    SELECT (atan('-1'::float8))::numeric;
+    SELECT (atan('0.5'::float8))::numeric;
+    SELECT (atan('-0.5'::float8))::numeric;
+    SELECT (atan('2'::float8))::numeric;
+    SELECT (atan('NaN'::float8))::numeric;
+    SELECT (atan('Infinity'::float8))::numeric;
+    SELECT (atan('-Infinity'::float8))::numeric;
+    SELECT (atan('0.9999999999999999'::float8))::numeric;
+    SELECT (atan('1.5707963267948966'::float8))::numeric;
+    SELECT (atan('3.141592653589793'::float8))::numeric;
+    SELECT (atan('100'::float8))::numeric;
+    SELECT (atan('1e300'::float8))::numeric;
+    SELECT (atan('709.78'::float8))::numeric;
+    SELECT (atan('-746'::float8))::numeric;
+    SELECT (atan('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    0.785398163397448
+    -0.785398163397448
+    0.463647609000806
+    -0.463647609000806
+    1.10714871779409
+    NaN
+    1.5707963267949
+    -1.5707963267949
+    0.785398163397448
+    1.00388482185389
+    1.26262725567891
+    1.56079666010823
+    1.5707963267949
+    1.56938744046625
+    -1.56945584502407
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test sinh {
+    SELECT (sinh('0'::float8))::numeric;
+    SELECT (sinh('-0'::float8))::numeric;
+    SELECT (sinh('1'::float8))::numeric;
+    SELECT (sinh('-1'::float8))::numeric;
+    SELECT (sinh('0.5'::float8))::numeric;
+    SELECT (sinh('-0.5'::float8))::numeric;
+    SELECT (sinh('2'::float8))::numeric;
+    SELECT (sinh('NaN'::float8))::numeric;
+    SELECT (sinh('Infinity'::float8))::numeric;
+    SELECT (sinh('-Infinity'::float8))::numeric;
+    SELECT (sinh('0.9999999999999999'::float8))::numeric;
+    SELECT (sinh('1.5707963267948966'::float8))::numeric;
+    SELECT (sinh('3.141592653589793'::float8))::numeric;
+    SELECT (sinh('100'::float8))::numeric;
+    SELECT (sinh('1e300'::float8))::numeric;
+    SELECT (sinh('709.78'::float8))::numeric;
+    SELECT (sinh('-746'::float8))::numeric;
+    SELECT (sinh('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    1.1752011936438
+    -1.1752011936438
+    0.521095305493747
+    -0.521095305493747
+    3.62686040784702
+    NaN
+    Infinity
+    -Infinity
+    1.1752011936438
+    2.30129890230729
+    11.5487393572577
+    13440585709080700000000000000000000000000000
+    Infinity
+    89641139719725800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    -Infinity
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test cosh {
+    SELECT (cosh('0'::float8))::numeric;
+    SELECT (cosh('-0'::float8))::numeric;
+    SELECT (cosh('1'::float8))::numeric;
+    SELECT (cosh('-1'::float8))::numeric;
+    SELECT (cosh('0.5'::float8))::numeric;
+    SELECT (cosh('-0.5'::float8))::numeric;
+    SELECT (cosh('2'::float8))::numeric;
+    SELECT (cosh('NaN'::float8))::numeric;
+    SELECT (cosh('Infinity'::float8))::numeric;
+    SELECT (cosh('-Infinity'::float8))::numeric;
+    SELECT (cosh('0.9999999999999999'::float8))::numeric;
+    SELECT (cosh('1.5707963267948966'::float8))::numeric;
+    SELECT (cosh('3.141592653589793'::float8))::numeric;
+    SELECT (cosh('100'::float8))::numeric;
+    SELECT (cosh('1e300'::float8))::numeric;
+    SELECT (cosh('709.78'::float8))::numeric;
+    SELECT (cosh('-746'::float8))::numeric;
+    SELECT (cosh('1e-300'::float8))::numeric;
+}
+expect {
+    1
+    1
+    1.54308063481524
+    1.54308063481524
+    1.12762596520638
+    1.12762596520638
+    3.76219569108363
+    NaN
+    Infinity
+    Infinity
+    1.54308063481524
+    2.50917847865806
+    11.5919532755215
+    13440585709080700000000000000000000000000000
+    Infinity
+    89641139719725800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    Infinity
+    1
+}
+
+test tanh {
+    SELECT (tanh('0'::float8))::numeric;
+    SELECT (tanh('-0'::float8))::numeric;
+    SELECT (tanh('1'::float8))::numeric;
+    SELECT (tanh('-1'::float8))::numeric;
+    SELECT (tanh('0.5'::float8))::numeric;
+    SELECT (tanh('-0.5'::float8))::numeric;
+    SELECT (tanh('2'::float8))::numeric;
+    SELECT (tanh('NaN'::float8))::numeric;
+    SELECT (tanh('Infinity'::float8))::numeric;
+    SELECT (tanh('-Infinity'::float8))::numeric;
+    SELECT (tanh('0.9999999999999999'::float8))::numeric;
+    SELECT (tanh('1.5707963267948966'::float8))::numeric;
+    SELECT (tanh('3.141592653589793'::float8))::numeric;
+    SELECT (tanh('100'::float8))::numeric;
+    SELECT (tanh('1e300'::float8))::numeric;
+    SELECT (tanh('709.78'::float8))::numeric;
+    SELECT (tanh('-746'::float8))::numeric;
+    SELECT (tanh('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    0.761594155955765
+    -0.761594155955765
+    0.46211715726001
+    -0.46211715726001
+    0.964027580075817
+    NaN
+    1
+    -1
+    0.761594155955765
+    0.917152335667274
+    0.99627207622075
+    1
+    1
+    1
+    -1
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test asinh {
+    SELECT (asinh('0'::float8))::numeric;
+    SELECT (asinh('-0'::float8))::numeric;
+    SELECT (asinh('1'::float8))::numeric;
+    SELECT (asinh('-1'::float8))::numeric;
+    SELECT (asinh('0.5'::float8))::numeric;
+    SELECT (asinh('-0.5'::float8))::numeric;
+    SELECT (asinh('2'::float8))::numeric;
+    SELECT (asinh('NaN'::float8))::numeric;
+    SELECT (asinh('Infinity'::float8))::numeric;
+    SELECT (asinh('-Infinity'::float8))::numeric;
+    SELECT (asinh('0.9999999999999999'::float8))::numeric;
+    SELECT (asinh('1.5707963267948966'::float8))::numeric;
+    SELECT (asinh('3.141592653589793'::float8))::numeric;
+    SELECT (asinh('100'::float8))::numeric;
+    SELECT (asinh('1e300'::float8))::numeric;
+    SELECT (asinh('709.78'::float8))::numeric;
+    SELECT (asinh('-746'::float8))::numeric;
+    SELECT (asinh('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    0.881373587019543
+    -0.881373587019543
+    0.481211825059603
+    -0.481211825059603
+    1.44363547517881
+    NaN
+    Infinity
+    -Infinity
+    0.881373587019543
+    1.23340311751122
+    1.86229574331085
+    5.29834236561059
+    691.468675078774
+    7.25810273966457
+    -7.30787322998679
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test acosh {
+    SELECT (acosh('1'::float8))::numeric;
+    SELECT (acosh('2'::float8))::numeric;
+    SELECT (acosh('NaN'::float8))::numeric;
+    SELECT (acosh('Infinity'::float8))::numeric;
+    SELECT (acosh('1.5707963267948966'::float8))::numeric;
+    SELECT (acosh('3.141592653589793'::float8))::numeric;
+    SELECT (acosh('100'::float8))::numeric;
+    SELECT (acosh('1e300'::float8))::numeric;
+    SELECT (acosh('709.78'::float8))::numeric;
+}
+expect {
+    0
+    1.31695789692482
+    NaN
+    Infinity
+    1.02322747854755
+    1.81152627246085
+    5.29829236561048
+    691.468675078774
+    7.25810174718291
+}
+
+test atanh {
+    SELECT (atanh('0'::float8))::numeric;
+    SELECT (atanh('-0'::float8))::numeric;
+    SELECT (atanh('1'::float8))::numeric;
+    SELECT (atanh('-1'::float8))::numeric;
+    SELECT (atanh('0.5'::float8))::numeric;
+    SELECT (atanh('-0.5'::float8))::numeric;
+    SELECT (atanh('NaN'::float8))::numeric;
+    SELECT (atanh('0.9999999999999999'::float8))::numeric;
+    SELECT (atanh('1e-300'::float8))::numeric;
+}
+expect {
+    0
+    0
+    Infinity
+    -Infinity
+    0.549306144334055
+    -0.549306144334055
+    NaN
+    18.7149738751185
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+}
+
+test atan2-1 {
+    SELECT (atan2('0'::float8, '0'::float8))::numeric;
+    SELECT (atan2('0'::float8, '-1'::float8))::numeric;
+    SELECT (atan2('0'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2('0'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2('0'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2('0'::float8, '-0'::float8))::numeric;
+    SELECT (atan2('1'::float8, '0'::float8))::numeric;
+    SELECT (atan2('1'::float8, '-1'::float8))::numeric;
+    SELECT (atan2('1'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2('1'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2('1'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2('1'::float8, '-0'::float8))::numeric;
+    SELECT (atan2('-1'::float8, '0'::float8))::numeric;
+    SELECT (atan2('-1'::float8, '-1'::float8))::numeric;
+    SELECT (atan2('-1'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2('-1'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2('-1'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2('-1'::float8, '-0'::float8))::numeric;
+    SELECT (atan2('Infinity'::float8, '0'::float8))::numeric;
+    SELECT (atan2('Infinity'::float8, '-1'::float8))::numeric;
+    SELECT (atan2('Infinity'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2('Infinity'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2('Infinity'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2('Infinity'::float8, '-0'::float8))::numeric;
+    SELECT (atan2('NaN'::float8, '0'::float8))::numeric;
+    SELECT (atan2('NaN'::float8, '-1'::float8))::numeric;
+    SELECT (atan2('NaN'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2('NaN'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2('NaN'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2('NaN'::float8, '-0'::float8))::numeric;
+}
+expect {
+    0
+    3.14159265358979
+    0
+    3.14159265358979
+    NaN
+    3.14159265358979
+    1.5707963267949
+    2.35619449019234
+    0
+    3.14159265358979
+    NaN
+    1.5707963267949
+    -1.5707963267949
+    -2.35619449019234
+    0
+    -3.14159265358979
+    NaN
+    -1.5707963267949
+    1.5707963267949
+    1.5707963267949
+    0.785398163397448
+    2.35619449019234
+    NaN
+    1.5707963267949
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+}
+
+test atan2-2 {
+    SELECT (atan2('-0'::float8, '0'::float8))::numeric;
+    SELECT (atan2('-0'::float8, '-1'::float8))::numeric;
+    SELECT (atan2('-0'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2('-0'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2('-0'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2('-0'::float8, '-0'::float8))::numeric;
+}
+expect {
+    0
+    -3.14159265358979
+    0
+    -3.14159265358979
+    NaN
+    -3.14159265358979
+}
+
+test sin-error-1 {
+    SELECT (sin('Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test sin-error-2 {
+    SELECT (sin('-Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cos-error-1 {
+    SELECT (cos('Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cos-error-2 {
+    SELECT (cos('-Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test tan-error-1 {
+    SELECT (tan('Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test tan-error-2 {
+    SELECT (tan('-Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cot-error-1 {
+    SELECT (cot('Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cot-error-2 {
+    SELECT (cot('-Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test asin-error-1 {
+    SELECT (asin('2'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test asin-error-2 {
+    SELECT (asin('Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acos-error-1 {
+    SELECT (acos('2'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acos-error-2 {
+    SELECT (acos('Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acosh-error-1 {
+    SELECT (acosh('0'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acosh-error-2 {
+    SELECT (acosh('-0'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test atanh-error-1 {
+    SELECT (atanh('2'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test atanh-error-2 {
+    SELECT (atanh('Infinity'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}

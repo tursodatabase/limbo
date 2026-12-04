@@ -25,42 +25,63 @@ pub(crate) struct Proc {
 /// function has a row here when the frontend implements it, and not when
 /// it only runs through the engine.
 const NATIVE: &[u32] = &[
-    384,  // array_to_string
-    395,  // array_to_string
-    598,  // abbrev
-    599,  // abbrev
-    605,  // set_masklen
-    635,  // set_masklen
-    668,  // bpchar
-    669,  // varchar
-    683,  // network
-    696,  // netmask
-    697,  // masklen
-    698,  // broadcast
-    699,  // host
-    711,  // family
-    730,  // text
-    753,  // trunc
-    927,  // network_sub
-    928,  // network_subeq
-    929,  // network_sup
-    930,  // network_supeq
-    940,  // mod
-    941,  // mod
-    947,  // mod
+    320, // width_bucket
+    384, // array_to_string
+    395, // array_to_string
+    598, // abbrev
+    599, // abbrev
+    605, // set_masklen
+    635, // set_masklen
+    668, // bpchar
+    669, // varchar
+    683, // network
+    696, // netmask
+    697, // masklen
+    698, // broadcast
+    699, // host
+    711, // family
+    730, // text
+    753, // trunc
+    927, // network_sub
+    928, // network_subeq
+    929, // network_sup
+    930, // network_supeq
+    940, // mod
+    941, // mod
+    947, // mod
     1081, // format_type
+    1194, // log10
     1282, // quote_ident
     1299, // now
+    1340, // log
+    1341, // ln
     1342, // round
     1343, // trunc
+    1344, // sqrt
+    1345, // cbrt
+    1346, // pow
+    1347, // exp
     1362, // hostmask
+    1368, // power
     1387, // pg_get_constraintdef
     1394, // abs
     1395, // abs
     1396, // abs
     1397, // abs
     1398, // abs
+    1481, // log10
     1598, // random
+    1600, // asin
+    1601, // acos
+    1602, // atan
+    1603, // atan2
+    1604, // sin
+    1605, // cos
+    1606, // tan
+    1607, // cot
+    1608, // degrees
+    1609, // radians
+    1610, // pi
     1703, // numeric
     1705, // abs
     1706, // sign
@@ -72,15 +93,29 @@ const NATIVE: &[u32] = &[
     1712, // floor
     1715, // cidr
     1728, // mod
+    1730, // sqrt
+    1732, // exp
+    1734, // ln
+    1736, // log
+    1738, // pow
+    1741, // log
     1973, // div
     2005, // bytealike
     2006, // byteanlike
     2011, // byteacat
     2167, // ceiling
+    2169, // power
+    2170, // width_bucket
     2308, // ceil
     2309, // floor
     2310, // sign
     2320, // ceiling
+    2462, // sinh
+    2463, // cosh
+    2464, // tanh
+    2465, // asinh
+    2466, // acosh
+    2467, // atanh
     2508, // pg_get_constraintdef
     2627, // inetnot
     2628, // inetand
@@ -88,6 +123,14 @@ const NATIVE: &[u32] = &[
     2630, // inetpl
     2632, // inetmi_int8
     2633, // inetmi
+    2731, // asind
+    2732, // acosd
+    2733, // atand
+    2734, // atan2d
+    2735, // sind
+    2736, // cosd
+    2737, // tand
+    2738, // cotd
     3058, // concat
     3059, // concat_ws
     3539, // format

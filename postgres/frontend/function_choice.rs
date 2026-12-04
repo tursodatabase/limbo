@@ -29,7 +29,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 44] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 30] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -58,20 +58,6 @@ const NUMERIC_ROWS: [(&str, NumericRow); 44] = [
     ("quote_literal", NumericRow::CastToText),
     ("sum", NumericRow::Aggregate),
     ("avg", NumericRow::Aggregate),
-    ("sqrt", NumericRow::CastToFloat8),
-    ("cbrt", NumericRow::CastToFloat8),
-    ("power", NumericRow::CastToFloat8),
-    ("pow", NumericRow::CastToFloat8),
-    ("exp", NumericRow::CastToFloat8),
-    ("ln", NumericRow::CastToFloat8),
-    ("log", NumericRow::CastToFloat8),
-    ("log10", NumericRow::CastToFloat8),
-    ("sin", NumericRow::CastToFloat8),
-    ("cos", NumericRow::CastToFloat8),
-    ("tan", NumericRow::CastToFloat8),
-    ("asin", NumericRow::CastToFloat8),
-    ("acos", NumericRow::CastToFloat8),
-    ("atan", NumericRow::CastToFloat8),
     ("to_char", NumericRow::CastToFloat8),
     ("pg_timestamp_plus_interval", NumericRow::CastToFloat8),
 ];
@@ -121,6 +107,9 @@ pub(crate) fn choose_function(
         return Ok(cast_result("numeric"));
     }
     let args = args();
+    if let Some(choice) = crate::pg_type::choose_math_function(&name, &args)? {
+        return Ok(choice);
+    }
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
     }
