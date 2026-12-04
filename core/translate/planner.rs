@@ -706,7 +706,9 @@ fn rewrite_between_exprs_with_aliases(
             end,
         } = e
         {
-            if !between_lhs_can_be_copied(lhs, resolver, aliases)? {
+            if !between_lhs_can_be_copied(lhs, resolver, aliases)?
+                && between_may_stay_whole(start, end, resolver)
+            {
                 return Ok(WalkControl::Continue);
             }
 
@@ -802,6 +804,28 @@ fn between_lhs_can_be_copied(
         return Ok(false);
     }
     Ok(!expr_has_any_subquery(&lhs) && is_stable(&lhs))
+}
+
+/// In a dialect with custom types, such as PostgreSQL, the pass that reads literals as the
+/// type of the chosen operator casts the left side of a BETWEEN once for both comparisons,
+/// but each comparison can need another cast (`date >= timestamp AND date <= date`).
+/// Two split comparisons have no such limit. There a BETWEEN stays whole only with
+/// literal bounds.
+fn between_may_stay_whole(start: &Expr, end: &Expr, resolver: Option<&Resolver<'_>>) -> bool {
+    let Some(resolver) = resolver else {
+        return true;
+    };
+    resolver.schema().type_registry.is_empty()
+        || (is_literal_between_bound(start) && is_literal_between_bound(end))
+}
+
+fn is_literal_between_bound(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Unary(_, inner) => is_literal_between_bound(inner),
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => is_literal_between_bound(&exprs[0]),
+        _ => false,
+    }
 }
 
 /**
