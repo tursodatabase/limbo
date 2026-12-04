@@ -5,7 +5,7 @@
 //! SQLite parser.
 
 use std::{ops::Range, sync::Arc};
-use turso_core::dialect::{CastSource, TypeRef};
+use turso_core::dialect::{CastSource, ForeignKeyTargetProblem, TypeRef};
 use turso_core::{ast, Dialect, DialectChecks, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
@@ -78,6 +78,12 @@ impl DialectChecks for SqliteDialect {
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    /// SQLite accepts every foreign key target. A write with foreign keys on
+    /// then fails with "foreign key mismatch".
+    fn check_foreign_key_target(&self, _problem: ForeignKeyTargetProblem<'_>) -> Result<()> {
         Ok(())
     }
 }

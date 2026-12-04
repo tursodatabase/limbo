@@ -1198,6 +1198,38 @@ pub enum DropColumnInTableForeignKey {
     DropConstraint,
 }
 
+/// What is wrong with the table or columns that a foreign key references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyTargetProblem<'a> {
+    /// No relation has the referenced name.
+    MissingTable(&'a str),
+    /// The referenced relation is a view, a materialized view or a
+    /// sequence, not a table.
+    NotATable(&'a str),
+    /// The referenced relation is an index.
+    Index(&'a str),
+    /// The referenced table is a virtual table, which has no B-tree to
+    /// find parent rows in. The system catalogs of the PostgreSQL frontend
+    /// are virtual tables.
+    VirtualTable(&'a str),
+    /// The foreign key names no referenced columns, and the referenced
+    /// table has no primary key.
+    NoPrimaryKey(&'a str),
+    /// A referenced column does not exist.
+    MissingColumn(&'a str),
+    /// The foreign key names a referenced column more than once.
+    RepeatedColumn,
+    /// The foreign key has a different number of columns than it references.
+    ColumnCountMismatch,
+    /// No primary key or unique constraint of the referenced table has
+    /// exactly the referenced columns.
+    NoUniqueConstraint(&'a str),
+    /// A primary key or unique constraint of the referenced table has the
+    /// referenced columns, but only in another order, which foreign key
+    /// enforcement cannot use.
+    ColumnsInOtherOrder(&'a str),
+}
+
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that
 /// marks it is valid SQLite syntax, so without this check the SQLite parser
 /// would accept the PostgreSQL DDL with SQLite column semantics.

@@ -128,10 +128,7 @@ impl PostgreSQLTranslator {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
         let is_information_schema_view = range_var.schemaname == "information_schema"
-            && matches!(
-                range_var.relname.as_str(),
-                "schemata" | "tables" | "columns"
-            );
+            && is_information_schema_view(&range_var.relname);
         let mapped_name = if is_information_schema_view {
             format!("pg_information_schema_{}", range_var.relname)
         } else {
@@ -7123,6 +7120,31 @@ pub fn is_catalog_table_name(name: &str) -> bool {
             | "pg_indexes"
             | "pg_policies"
     )
+}
+
+/// Whether `name` is a view of information_schema that tursopg has.
+///
+/// FIXME(pg-catalog): This hand-codes the information_schema views that
+/// tursopg implements. A lookup of the name in pg_class, in the
+/// information_schema namespace, would replace it.
+pub fn is_information_schema_view(name: &str) -> bool {
+    matches!(name, "schemata" | "tables" | "columns")
+}
+
+/// Whether `name` is a table or view of pg_catalog: a catalog table name
+/// that is not a table function. `name` is compared as PostgreSQL compares
+/// names, with its case, so the quoted name "PG_CLASS" is not pg_class.
+///
+/// FIXME(pg-catalog): This hand-codes which names are relations of
+/// pg_catalog, from the names that a FROM clause reads from the main
+/// database. A lookup of the name in pg_class, in the pg_catalog
+/// namespace, would replace it.
+pub fn is_catalog_relation_name(name: &str) -> bool {
+    // Every catalog name is in lowercase.
+    !name.bytes().any(|byte| byte.is_ascii_uppercase())
+        && is_catalog_table_name(name)
+        && !POSTGRES_TABLE_FUNCTIONS.contains(&name)
+        && rewritten_function(name).is_none()
 }
 
 /// Whether the catalog relation `name` is a view in PostgreSQL. PostgreSQL

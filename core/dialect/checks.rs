@@ -1,6 +1,6 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, TypeRef};
+use super::{CastSource, ForeignKeyTargetProblem, TypeRef};
 use crate::Result;
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
@@ -53,4 +53,12 @@ pub trait DialectChecks {
         source: &dyn Fn() -> CastSource,
         column_type: &TypeRef,
     ) -> Result<()>;
+
+    /// Refuses a foreign key of a new table that has `problem` with the
+    /// table or columns it references.
+    ///
+    /// PostgreSQL refuses such a foreign key. SQLite accepts it and reports
+    /// "foreign key mismatch" when a statement that writes the table runs
+    /// with foreign keys on.
+    fn check_foreign_key_target(&self, problem: ForeignKeyTargetProblem<'_>) -> Result<()>;
 }

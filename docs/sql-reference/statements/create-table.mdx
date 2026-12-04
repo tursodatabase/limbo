@@ -322,6 +322,8 @@ Foreign key constraints enforce referential integrity between tables. They ensur
 Foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys = ON;` before performing operations that should be checked.
 </Info>
 
+The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that references a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, or columns that have no PRIMARY KEY or UNIQUE constraint, as PostgreSQL does.
+
 #### Syntax
 
 ```sql

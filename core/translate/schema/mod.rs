@@ -10,7 +10,8 @@ pub(crate) use sqlite_schema_rows::{
 
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
-    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange, TableText,
+    CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange, ForeignKeyTargetProblem,
+    TableText,
 };
 use crate::sync::Arc;
 use crate::LimboError;
@@ -22,8 +23,9 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
-    BTreeTable, ColDef, Column, ConstraintPlacement, Schema, SchemaObjectType, StructDef, Table,
-    Type, TypeDef, TypeDefKind, UnionDef, SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
+    BTreeTable, ColDef, Column, ConstraintPlacement, ForeignKey, RelationKind, Schema,
+    SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
+    SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -804,11 +806,160 @@ fn validate(
             }
             table.resolve_custom_types(resolver.schema())?;
             table.check_collates_are_allowed(resolver.schema())?;
+            check_foreign_key_targets(&table, namespace.id, resolver)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
         table.check_stored_columns_have_no_composite_types(resolver.schema())?;
     }
     Ok(())
+}
+
+/// Lets the dialect refuse a foreign key of the new table `table` that
+/// references a table or columns that cannot be its parent key.
+fn check_foreign_key_targets(
+    table: &BTreeTable,
+    namespace: NamespaceId,
+    resolver: &CatalogContext,
+) -> Result<()> {
+    for fk in &table.foreign_keys {
+        if let Some(problem) = foreign_key_target_problem(fk, table, namespace, resolver.schema()) {
+            resolver
+                .dialect
+                .checks()
+                .check_foreign_key_target(problem)?;
+        }
+    }
+    Ok(())
+}
+
+/// What is wrong with the table or columns that `fk`, a foreign key of the
+/// new table `table`, references. A foreign key may reference `table` itself.
+fn foreign_key_target_problem<'a>(
+    fk: &'a ForeignKey,
+    table: &BTreeTable,
+    namespace: NamespaceId,
+    schema: &Schema,
+) -> Option<ForeignKeyTargetProblem<'a>> {
+    use ForeignKeyTargetProblem::*;
+    let parent_table = fk.parent_table.as_str();
+    let references_itself = fk.parent_namespace == namespace
+        && fk.parent_table.eq_ignore_ascii_case(table.name.as_str());
+    let existing_parent;
+    let parent = if references_itself {
+        table
+    } else {
+        // relation_kind tells a materialized view from its B-tree table.
+        match schema.relation_kind(fk.parent_namespace, parent_table) {
+            Some(RelationKind::Table) => {
+                let Some(found) = schema.get_btree_table(fk.parent_namespace, parent_table) else {
+                    return Some(VirtualTable(parent_table));
+                };
+                existing_parent = found;
+                existing_parent.as_ref()
+            }
+            Some(RelationKind::Index) => return Some(Index(parent_table)),
+            Some(RelationKind::View | RelationKind::MaterializedView | RelationKind::Sequence) => {
+                return Some(NotATable(parent_table));
+            }
+            None => return Some(MissingTable(parent_table)),
+        }
+    };
+    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
+        if parent.primary_key_columns.is_empty() {
+            return Some(NoPrimaryKey(parent_table));
+        }
+        parent
+            .primary_key_columns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect()
+    } else {
+        if let Some(missing) = fk
+            .parent_columns
+            .iter()
+            .find(|name| parent.get_column(name).is_none())
+        {
+            return Some(MissingColumn(missing));
+        }
+        let repeats_a_column = fk.parent_columns.iter().enumerate().any(|(i, name)| {
+            fk.parent_columns[..i]
+                .iter()
+                .any(|earlier| earlier.eq_ignore_ascii_case(name))
+        });
+        if repeats_a_column {
+            return Some(RepeatedColumn);
+        }
+        fk.parent_columns.iter().map(String::as_str).collect()
+    };
+    if parent_columns.len() != fk.child_columns.len() {
+        return Some(ColumnCountMismatch);
+    }
+    let unique_column_sets =
+        parent_unique_column_sets(parent, references_itself, schema, fk.parent_namespace);
+    if !unique_column_sets
+        .iter()
+        .any(|columns| same_column_set(columns, &parent_columns))
+    {
+        return Some(NoUniqueConstraint(parent_table));
+    }
+    if !unique_column_sets
+        .iter()
+        .any(|columns| same_columns_in_same_order(columns, &parent_columns))
+    {
+        return Some(ColumnsInOtherOrder(parent_table));
+    }
+    None
+}
+
+/// The column sets of `table` that are unique on every row: its primary key
+/// and its unique constraints, and for a table that exists already, its
+/// unique indexes. A partial index or an index on an expression is not one.
+fn parent_unique_column_sets<'a>(
+    table: &'a BTreeTable,
+    is_new_table: bool,
+    schema: &'a Schema,
+    namespace: NamespaceId,
+) -> Vec<Vec<&'a str>> {
+    let mut sets = vec![];
+    if !table.primary_key_columns.is_empty() {
+        sets.push(
+            table
+                .primary_key_columns
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect(),
+        );
+    }
+    if is_new_table {
+        sets.extend(
+            table
+                .unique_sets
+                .iter()
+                .map(|set| set.columns.iter().map(|c| c.name.as_str()).collect()),
+        );
+    } else {
+        sets.extend(
+            schema
+                .get_indices(namespace, table.name.as_str())
+                .filter(|index| index.unique && index.where_clause.is_none())
+                .filter(|index| index.columns.iter().all(|c| c.expression().is_none()))
+                .map(|index| index.columns.iter().map(|c| c.name.as_str()).collect()),
+        );
+    }
+    sets
+}
+
+/// Whether `a` and `b` name the same columns, in any order.
+fn same_column_set(a: &[&str], b: &[&str]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|x| b.iter().any(|y| x.eq_ignore_ascii_case(y)))
+        && b.iter()
+            .all(|y| a.iter().any(|x| x.eq_ignore_ascii_case(y)))
+}
+
+fn same_columns_in_same_order(a: &[&str], b: &[&str]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 /// Refuses a column type that a table cannot have. CREATE TABLE, ADD COLUMN

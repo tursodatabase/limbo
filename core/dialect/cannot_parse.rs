@@ -5,7 +5,7 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
+use crate::dialect::{CastSource, Dialect, DialectChecks, ForeignKeyTargetProblem, TypeRef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
 use std::ops::Range;
@@ -68,6 +68,10 @@ impl DialectChecks for DialectThatCannotParse {
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_foreign_key_target(&self, _problem: ForeignKeyTargetProblem<'_>) -> Result<()> {
         Ok(())
     }
 }
