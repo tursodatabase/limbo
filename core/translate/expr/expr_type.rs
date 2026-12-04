@@ -7,7 +7,7 @@
 
 use crate::ast;
 
-use super::custom_type_operators::find_operator_call;
+use super::custom_type_operators::{chosen_operator_result, find_operator_call};
 use super::get_expr_affinity;
 use crate::dialect::{CastSource, Dialect, EngineType, OperandType, TypeIdentity, TypeRef};
 use crate::function::Func;
@@ -433,6 +433,16 @@ impl ExprTyper<'_, '_> {
     /// The type that the SQLite affinity of `expr` gives it.
     pub fn affinity_type(&self, expr: &ast::Expr) -> ExprType {
         affinity_type(expr, self.env)
+    }
+
+    /// The type of the value that the operator the dialect chooses for `expr`
+    /// gives, when the dialect knows it.
+    pub fn chosen_operator_result(
+        &self,
+        expr: &ast::Expr,
+        types: &[ExprType],
+    ) -> Result<Option<ast::Type>> {
+        chosen_operator_result(expr, types, self.env)
     }
 
     /// The type that the function of a custom type's operator returns for the

@@ -711,6 +711,41 @@ pub(super) fn find_operator_call(
     call_for(signature, ty, env)
 }
 
+/// The type of the value that the operator the dialect chooses for `expr`
+/// gives, or `None` when `expr` is not an operator, the dialect chooses none,
+/// or it does not know the type.
+pub(super) fn chosen_operator_result(
+    expr: &ast::Expr,
+    types: &[ExprType],
+    env: &TypeEnv,
+) -> Result<Option<ast::Type>> {
+    let Some((op, operands)) = decided_operator(expr, env) else {
+        return Ok(None);
+    };
+    assert_eq!(operands.len(), types.len(), "one type per operand");
+    let Some(resolver) = env.resolver() else {
+        return Ok(None);
+    };
+    if types.iter().any(|ty| matches!(ty, ExprType::Null)) {
+        return Ok(None);
+    }
+    let operand_types = || {
+        operands
+            .iter()
+            .zip(types)
+            .map(|(operand, ty)| dialect_operand_type(operand, ty.clone(), env))
+            .collect()
+    };
+    match resolver
+        .catalog
+        .dialect
+        .choose_operator(op, &operand_types)?
+    {
+        OperatorChoice::Chosen(chosen) => Ok(Some(chosen.result)),
+        OperatorChoice::LeftToTheEngine => Ok(None),
+    }
+}
+
 /// The call of the function that the dialect names for `op` on `operands`,
 /// or `None` when the dialect names none.
 fn call_the_dialect_chose(

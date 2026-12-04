@@ -994,6 +994,7 @@ impl Dialect for NoMinusForTextDialect {
         Ok(if has_integer {
             OperatorChoice::Chosen(ChosenOperator {
                 id: 0,
+                result: integer.clone(),
                 operands: vec![integer; operands.len()],
                 cast_operands: vec![],
                 function: None,
