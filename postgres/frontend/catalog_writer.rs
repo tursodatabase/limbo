@@ -163,7 +163,13 @@ impl CatalogWriter {
         for index in &self.indexes {
             self.insert_key(program, index, row, Duplicates::Refuse);
         }
-        self.write_row(program, row, InsertFlags::new().skip_all_change_counts());
+        // The caller can take the rowid from a place that does not move the
+        // table cursor, such as the oid counter, so the insert seeks.
+        self.write_row(
+            program,
+            row,
+            InsertFlags::new().require_seek().skip_all_change_counts(),
+        );
     }
 
     /// Runs `body` for each row of the table, with the table cursor on the
