@@ -3803,6 +3803,8 @@ impl BTreeCursor {
             0,
             BtreePageAllocMode::Any
         ));
+        self.stack
+            .check_allocated_page_not_on_stack(&new_rightmost_leaf)?;
         self.pager.add_dirty(&new_rightmost_leaf)?;
 
         let usable_space = self.usable_space();
@@ -4189,6 +4191,18 @@ impl BTreeCursor {
                         .take(balance_info.sibling_count)
                     {
                         let page = page.as_ref().unwrap();
+                        // A read of a sibling can fail, for example for a page number after
+                        // the end of the file. The page then has no contents.
+                        if unlikely(!page.is_loaded()) {
+                            crate::bail_corrupt_error!(
+                                "sibling page {} of parent page {} could not be read",
+                                page.get().id(),
+                                self.stack.top_ref().get().id()
+                            );
+                        }
+                        // The balance reads the cells of each sibling with the page accessors,
+                        // which trust the header. A cursor did not check the siblings.
+                        check_btree_page(page, usable_space)?;
                         let page_type = page.get_contents().page_type()?;
                         let is_index =
                             matches!(page_type, PageType::IndexLeaf | PageType::IndexInterior);
@@ -4787,6 +4801,17 @@ impl BTreeCursor {
                             0,
                             BtreePageAllocMode::Any
                         ));
+                        self.stack.check_allocated_page_not_on_stack(&page)?;
+                        let id = page.get().id();
+                        let is_sibling = pages_to_balance_new[..*i]
+                            .iter()
+                            .flatten()
+                            .any(|sibling| sibling.to_page().get().id() == id);
+                        if unlikely(is_sibling) {
+                            crate::bail_corrupt_error!(
+                                "the freelist gave page {id}, which is a sibling in the balance"
+                            );
+                        }
                         pages_to_balance_new[*i].replace(PinGuard::new(page));
                         // Since this page didn't exist before, we can set it to cells length as it
                         // marks them as empty since it is a prefix sum of cells.
@@ -5761,6 +5786,7 @@ impl BTreeCursor {
             0,
             BtreePageAllocMode::Any
         ));
+        self.stack.check_allocated_page_not_on_stack(&child)?;
 
         let is_page_1 = root.get().id() == 1;
         let offset = if is_page_1 { DatabaseHeader::SIZE } else { 0 };
@@ -9768,6 +9794,24 @@ impl PageStack {
         } else {
             None
         }
+    }
+
+    /// Returns a corruption error if `page`, which the pager allocated, is on the stack. The
+    /// pages on the stack are in use, so the freelist that gave the page is corrupt. SQLite
+    /// makes a similar check in btreeGetUnusedPage. The pager has already formatted the page,
+    /// so the caller must stop the write.
+    fn check_allocated_page_not_on_stack(&self, page: &PageRef) -> Result<()> {
+        let id = page.get().id();
+        let on_stack = self.stack[..=self.current()]
+            .iter()
+            .flatten()
+            .any(|p| p.get().id() == id);
+        if unlikely(on_stack) {
+            crate::bail_corrupt_error!(
+                "the freelist gave page {id}, which is in use by the b-tree"
+            );
+        }
+        Ok(())
     }
 
     fn get_page_contents_at_level(&self, level: usize) -> Option<&mut PageContent> {
