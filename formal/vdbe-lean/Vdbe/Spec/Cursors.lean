@@ -213,16 +213,19 @@ def tracked (ts : Array Tree) : Tracked := Id.run do
   let closed := ts.toList.flatMap fun t =>
     if opName t == "Close" then (cursorIds t).toList else []
   let oneTree (d : Nat) := opened.count d == 1 && !closed.contains d
+  -- The cursors of a window buffer: an own b-tree that `OpenDup` shares and that
+  -- a `Delete` names.
+  let ord := own.filter fun c =>
+    let cls := dupClass tr c
+    cls.length ≥ 2 && cls.all (fun d => own.contains d && oneTree d) &&
+      cls.any dels.contains
+  -- A window buffer gets the flag: its order flags need the `Rewind` after an
+  -- `Insert` to have no jump.
   return { tr with
     nonEmpty := em.eraseDups.filter fun c =>
-      (dupClass tr c).all fun d => own.contains d && !dels.contains d,
+      ord.contains c || (dupClass tr c).all fun d => own.contains d && !dels.contains d,
     hashes := (ids "HashClear").eraseDups.filter (ids "HashDistinct").contains
-    -- The cursors of a window buffer: an own b-tree that `OpenDup` shares and that
-    -- a `Delete` names.
-    ord := own.filter fun c =>
-      let cls := dupClass tr c
-      cls.length ≥ 2 && cls.all (fun d => own.contains d && oneTree d) &&
-        cls.any dels.contains }
+    ord }
 
 /-- The cursors on a WITHOUT ROWID table. The dump gives the `CursorType` of
 each cursor (diff_trace.rs cursor_kind). `OpenRead` (execute.rs) and
@@ -317,6 +320,13 @@ def curFlags0 (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
       pure #[br (if isNE c then .flagUnset (.cur .nonEmpty c) else .always) onEmpty (.pc j),
              row (br (if isE c then .flagUnset (.cur .empty c) else .always) (clrN c ++ clrU c)
                (.pc (pc + 1)))]
+    -- When the jump goes to the next opcode, only the fall-through consumes a row.
+    else if isE c || isNE c then
+      pure (bs.map fun b => if b.fuel
+        then { b with cond := if isE c then .flagUnset (.cur .empty c) else .always,
+                      ops := b.ops ++ clrN c ++ clrU c }
+        else { b with cond := if isNE c then .flagUnset (.cur .nonEmpty c) else .always,
+                      ops := b.ops ++ onEmpty })
     else if isU c && j != pc + 1 then
       pure (bs.map fun b => { b with ops := b.ops ++ if b.tgt == .pc j then onEmpty else clrN c ++ clrU c })
     else pure (add (clrN c ++ clrU c))
@@ -484,16 +494,19 @@ def ordFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
     else pure bs
   -- execute.rs op_rewind; btree.rs rewind: the jump means an empty b-tree and no
   -- record. Else the cursor is on the first row, which is not after a row of a
-  -- peer or its end.
+  -- peer or its end. When the jump goes to the next opcode, both branches have
+  -- the same target, and only the fall-through consumes a row (`row` in `insn`).
   | "Rewind" => do
     let c ← nat fs "cursor_id"
     if !isO c then return bs
     let j ← off fs "pc_if_empty"
-    if j == pc + 1 then return add (clrAll c)
-    pure (byTgt j (clrAll c ++ [st (F .noRow c) one, st (F .eof c) one])
-      (clrAll c ++ [st (F .hasRow c) one, st (F .first c) one] ++ (peers c).flatMap fun b =>
-        [.when [.flagSet (F .hasRow b)] (le c b) one, .when [.flagSet (F .noRow b)] (le c b) one,
-         .when [.flagSet (F .first b)] (le b c) one]))
+    let jo := clrAll c ++ [st (F .noRow c) one, st (F .eof c) one]
+    let fo := clrAll c ++ [st (F .hasRow c) one, st (F .first c) one] ++ (peers c).flatMap fun b =>
+      [.when [.flagSet (F .hasRow b)] (le c b) one, .when [.flagSet (F .noRow b)] (le c b) one,
+       .when [.flagSet (F .first b)] (le b c) one]
+    if j == pc + 1 then
+      return bs.map fun b => { b with ops := b.ops ++ if b.fuel then fo else jo }
+    pure (byTgt j jo fo)
   -- execute.rs op_next; btree.rs next_row. From a row, or from the gap of a
   -- deleted row, the jump goes to the next row and keeps the order to the
   -- peers on other rows, and the fall-through leaves no record. From any other
@@ -545,12 +558,14 @@ def ordFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
   -- execute.rs op_insert, op_idx_insert. A peer on a row keeps it: the write
   -- saves its rowid (btree.rs try_save_position_for_external_balance). A peer
   -- with no saved position keeps no record (`eof`), but it can miss the new
-  -- row, so it loses its relations.
+  -- row, so it loses its relations. Only `le y x` stays: the end of the b-tree
+  -- is after the new row too.
   | "Insert" | "IdxInsert" => do
     let p ← nat fs (if name == "Insert" then "cursor" else "cursor_id")
     if !isO p then return bs
     let ops := (peers p).flatMap (fun x =>
-        (rels x).map (.when [.flagUnset (F .hasRow x)] · none) ++
+        ((peers x).flatMap fun b => [le x b, neL x b]).map (.when [.flagUnset (F .hasRow x)] · none) ++
+        (peers x).map (fun b => .when [.flagUnset (F .hasRow x), .flagUnset (F .eof x)] (le b x) none) ++
         [.when [.flagUnset (F .eof x)] (F .noRow x) none, st (F .gap x) none]) ++
       (cls p).map (fun y => st (F .first y) none) ++ clrAll p
     pure (add ops)
