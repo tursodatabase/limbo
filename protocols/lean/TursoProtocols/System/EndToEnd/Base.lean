@@ -301,13 +301,15 @@ inductive Post : CommitCore → Prop
 def ckBound : Ck → Nat
   | .syncWal b | .copy b | .syncDb b => b
 
-/-- The job of a connection that does not hold the write lock. -/
-def NJob (s : Sys) (P : List Tx) (i : Nat) : Prop :=
-  match (s.conn i).job with
+/-- A job that a connection without the write lock can have. -/
+def NJ (s : Sys) (P : List Tx) : Job → Prop
   | .idle => True
   | .core tx sp c w => tx ∈ P ∧ sp = false ∧ w = false ∧ Post c
   | .ckpt k ret => ckBound k ≤ mf s ∧ (ret = none ∨ ∃ tx rg pg, tx ∈ P ∧
       ret = some (tx, ⟨.AwaitCheckpoint, commitCfg, rg, pg, none⟩))
+
+/-- The job of a connection that does not hold the write lock. -/
+def NJob (s : Sys) (P : List Tx) (i : Nat) : Prop := NJ s P (s.conn i).job
 
 /-- Each in-flight fsync belongs to a different connection, which waits for it:
 the writer at `AwaitSync`, or a checkpoint at `syncWal`. -/
@@ -400,7 +402,7 @@ theorem G_init (sc : List (List Tx)) (pages errs ckpts : Nat) :
   · intro w hw; simp [init] at hw
   · intro i hi _
     rw [hl] at hi
-    simp only [NJob, init_conn sc pages errs ckpts i hi]
+    simp only [NJob, NJ, init_conn sc pages errs ckpts i hi]
   · exact ⟨by simp [init], by simp [init]⟩
 
 /-! ## The end-to-end theorem, given the step lemma -/
