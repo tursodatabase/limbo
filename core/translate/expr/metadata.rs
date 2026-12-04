@@ -143,73 +143,55 @@ fn emit_between_comparison(
         unreachable!("BETWEEN terms must be comparisons");
     };
     let bound_reg = program.alloc_registers(arity);
-    if let Some(call) = custom_operator_call(expr, &TypeEnv::new(referenced_tables, resolver))? {
-        translate_expr(program, referenced_tables, bound, bound_reg, resolver)?;
-        emit_operator_call_on_registers(
-            program,
-            &call,
-            &[lhs_reg, bound_reg],
-            result_reg,
-            resolver,
-        )?;
-    } else {
-        let lhs_reg = translate_in_lhs_for_element(
-            program,
-            referenced_tables,
-            lhs,
-            lhs_reg,
-            arity,
-            bound,
-            resolver,
-        )?;
-        // SQLite comparisons can change the affinity of the values in their registers.
-        let operand_reg = program.alloc_registers(arity);
-        program.emit_insn(Insn::Copy {
-            src_reg: lhs_reg,
-            dst_reg: operand_reg,
-            extra_amount: arity - 1,
-        });
-        translate_compared_operand(program, referenced_tables, bound, lhs, bound_reg, resolver)?;
-        if arity == 1 {
-            return match mode {
-                BinaryEmitMode::Value => emit_binary_insn(
-                    program,
-                    op,
-                    operand_reg,
-                    bound_reg,
-                    result_reg,
-                    lhs,
-                    bound,
-                    referenced_tables,
-                    resolver,
-                ),
-                BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
-                    program,
-                    op,
-                    operand_reg,
-                    bound_reg,
-                    result_reg,
-                    lhs,
-                    bound,
-                    referenced_tables,
-                    metadata,
-                    resolver,
-                ),
-            };
-        }
-        emit_binary_expr_row_valued(
-            program,
-            op,
-            operand_reg,
-            bound_reg,
-            arity,
-            result_reg,
-            lhs,
-            bound,
-            referenced_tables,
-            resolver,
-        )?;
+    let lhs_reg = translate_in_lhs_for_element(
+        program,
+        referenced_tables,
+        lhs,
+        lhs_reg,
+        arity,
+        bound,
+        resolver,
+    )?;
+    translate_compared_operand(program, referenced_tables, bound, lhs, bound_reg, resolver)?;
+    if arity == 1 {
+        return match mode {
+            BinaryEmitMode::Value => emit_binary_insn(
+                program,
+                op,
+                lhs_reg,
+                bound_reg,
+                result_reg,
+                lhs,
+                bound,
+                referenced_tables,
+                resolver,
+            ),
+            BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
+                program,
+                op,
+                lhs_reg,
+                bound_reg,
+                result_reg,
+                lhs,
+                bound,
+                referenced_tables,
+                metadata,
+                resolver,
+            ),
+        };
     }
+    emit_binary_expr_row_valued(
+        program,
+        op,
+        lhs_reg,
+        bound_reg,
+        arity,
+        result_reg,
+        lhs,
+        bound,
+        referenced_tables,
+        resolver,
+    )?;
     if let BinaryEmitMode::Condition(metadata) = mode {
         emit_cond_jump(program, metadata, result_reg);
     }

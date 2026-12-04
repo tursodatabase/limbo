@@ -872,3 +872,29 @@ expect {
     2|0|1
     3|0|0
 }
+
+# When both sides of a comparison have an explicit COLLATE, the left side decides.
+test between-explicit-collation-of-the-left-side-wins-over-the-bounds {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT COUNT(*) FROM t WHERE (SELECT 'B' || (t.a * 0)) COLLATE NOCASE BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY;
+    SELECT COUNT(*) FROM t WHERE (SELECT 'B' || (t.a * 0)) COLLATE NOCASE NOT BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY;
+    SELECT (SELECT 'B' || (t.a * 0)) COLLATE NOCASE BETWEEN 'a' COLLATE BINARY AND 'c' COLLATE BINARY FROM t;
+}
+expect {
+    2
+    0
+    1
+    1
+}
+
+test between-row-explicit-collation-of-the-left-side-wins-over-the-bounds {
+    CREATE TABLE t(a TEXT);
+    INSERT INTO t VALUES ('B'), ('c'), ('D');
+    SELECT COUNT(*) FROM t WHERE ((SELECT t.a) COLLATE NOCASE, 1) BETWEEN ('b' COLLATE BINARY, 0) AND ('d' COLLATE BINARY, 2);
+    SELECT COUNT(*) FROM t WHERE ((SELECT t.a) COLLATE NOCASE, 1) NOT BETWEEN ('b' COLLATE BINARY, 0) AND ('d' COLLATE BINARY, 2);
+}
+expect {
+    3
+    0
+}
