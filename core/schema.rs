@@ -6880,6 +6880,61 @@ impl BTreeTable {
         });
     }
 
+    /// Makes the `REFERENCES` clauses in `constraints` the column-level
+    /// foreign keys of the column `column_name`, for ALTER TABLE ADD COLUMN
+    /// and ALTER COLUMN, whose definition replaces the old one in the stored
+    /// SQL. The `FOREIGN KEY (...)` table constraints on the column stay.
+    pub fn replace_column_foreign_keys(
+        &mut self,
+        column_name: &str,
+        constraints: &[ast::NamedColumnConstraint],
+        supports_namespaces: bool,
+    ) -> Result<()> {
+        self.foreign_keys.retain(|fk| {
+            fk.placement == ConstraintPlacement::Table
+                || !fk.child_columns[0].eq_ignore_ascii_case(column_name)
+        });
+        let references = constraints
+            .iter()
+            .filter(|c| matches!(c.constraint, ast::ColumnConstraint::ForeignKey { .. }));
+        // This order only ranks the keys of this column among themselves.
+        // renumber_foreign_keys gives the final numbers.
+        for (order, constraint) in references.enumerate() {
+            let fk = ForeignKey::from_column_constraint(
+                column_name,
+                constraint,
+                order,
+                supports_namespaces,
+            )?;
+            self.foreign_keys.push(Arc::new(fk));
+        }
+        self.renumber_foreign_keys();
+        Ok(())
+    }
+
+    /// Numbers the foreign keys as CREATE TABLE does when it reads the stored
+    /// SQL: the `REFERENCES` clauses in column order, then the `FOREIGN KEY`
+    /// table constraints. So the ids of PRAGMA foreign_key_list do not change
+    /// when the database is opened again.
+    fn renumber_foreign_keys(&mut self) {
+        let mut foreign_keys = std::mem::take(&mut self.foreign_keys);
+        foreign_keys.sort_by_key(|fk| match fk.placement {
+            ConstraintPlacement::Column => {
+                let (column, _) = self
+                    .get_column(&fk.child_columns[0])
+                    .expect("a REFERENCES clause is in the definition of a column of its table");
+                (0, column, fk.decl_order)
+            }
+            ConstraintPlacement::Table => (1, 0, fk.decl_order),
+        });
+        for (order, fk) in foreign_keys.iter_mut().enumerate() {
+            if fk.decl_order != order {
+                Arc::make_mut(fk).decl_order = order;
+            }
+        }
+        self.foreign_keys = foreign_keys;
+    }
+
     pub fn shift_generated_column_indices_after_drop(
         &mut self,
         dropped_index: usize,

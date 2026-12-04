@@ -6653,3 +6653,17 @@ test fk-self-reference-update-or-replace-deletes-row-missing-its-parent {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+test fk-add-column-references-keeps-declaration-order {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE r (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p, b, FOREIGN KEY (b) REFERENCES q);
+    ALTER TABLE c ADD COLUMN d REFERENCES r;
+    SELECT id, "table", "from" FROM pragma_foreign_key_list('c');
+}
+expect {
+    0|q|b
+    1|r|d
+    2|p|a
+}
