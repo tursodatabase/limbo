@@ -114,7 +114,7 @@ fn vector64_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Vecto
             .parse::<f64>()
             .ok()
             .filter(|value| value.is_finite())
-            .ok_or_else(invalid_vector_value)?;
+            .ok_or_else(|| LimboError::ConversionError("Invalid vector value".to_string()))?;
         data.try_reserve(8)?;
         data.extend_from_slice(&value.to_le_bytes());
     }
@@ -193,9 +193,5 @@ fn parse_f32(token: &str) -> Result<f32> {
         .parse::<f32>()
         .ok()
         .filter(|value| value.is_finite())
-        .ok_or_else(invalid_vector_value)
-}
-
-fn invalid_vector_value() -> LimboError {
-    LimboError::ConversionError("Invalid vector value".to_string())
+        .ok_or_else(|| LimboError::ConversionError("Invalid vector value".to_string()))
 }
