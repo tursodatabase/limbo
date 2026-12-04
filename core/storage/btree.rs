@@ -10457,11 +10457,16 @@ fn page_insert_array(
             LimboError::Corrupt("page_insert_array: payload underflow".to_string())
         })?;
 
-    turso_assert!(
-        new_unallocated_start <= new_cell_content_area,
-        "page_insert_array: not enough space for pointers and payloads in unallocated region",
-        { "total_ptr_space": total_ptr_space, "total_payload_size": total_payload_size, "unallocated_start": unallocated_start, "cell_content_area": cell_content_area, "unallocated_region_size": cell_content_area - unallocated_start }
-    );
+    // The balance decides which cells go to a page from the free space of the page, and the
+    // free space counts the fragmented bytes of the page header. A corrupt fragmented byte
+    // count makes the balance put more cells on a page than fit. SQLite's editPage then falls
+    // back to rebuildPage, which returns SQLITE_CORRUPT when the cells do not fit.
+    if unlikely(new_unallocated_start > new_cell_content_area) {
+        crate::bail_corrupt_error!(
+            "page_insert_array: {count} cells of {total_payload_size} bytes do not fit in the {} free bytes of the page",
+            cell_content_area.saturating_sub(unallocated_start)
+        );
+    }
 
     let buf = page.as_ptr();
     let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
