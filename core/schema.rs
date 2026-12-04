@@ -140,7 +140,7 @@ use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::translate::collate::{key_collation, CollationSeq, TextCollation};
 use crate::translate::expr::expr_type::{
-    column_type, primitive_value_type, stored_value_type, BuiltinType, ExprType,
+    column_type, stored_value_type, stored_value_type_of, BuiltinType, ExprType,
 };
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{
@@ -708,11 +708,11 @@ impl TypeDef {
     /// The definition of the built-in type `ty`: a type that is written in
     /// Rust and that every database of the dialect has.
     pub fn builtin(ty: &dyn crate::types::Type) -> crate::Result<Self> {
-        let Some(stored) = primitive_value_type(ty.base()) else {
+        let Some(stored) = stored_value_type_of(ty.stored_as()) else {
             return Err(crate::LimboError::InternalError(format!(
-                "built-in type {} has BASE {}",
+                "built-in type {} is stored as {}",
                 ty.name(),
-                ty.base()
+                ty.stored_as().name()
             )));
         };
         if ty.can_be_rowid_alias() && !(stored == BuiltinType::Integer && ty.encode().is_none()) {
@@ -853,7 +853,7 @@ impl TypeDef {
             domain_checks: std::vec::Vec::new(),
             kind: TypeDefKind::Custom {
                 params: ty.params(),
-                base: ty.base().to_string(),
+                base: ty.stored_as().name().to_lowercase(),
                 encode: ty.encode(),
                 coerce: ty.coerce(),
                 cast: ty.cast(),
@@ -9474,8 +9474,8 @@ mod tests {
             }]
         }
 
-        fn base(&self) -> &str {
-            "text"
+        fn stored_as(&self) -> StrictType {
+            StrictType::TEXT
         }
 
         fn order(&self) -> crate::types::Order {
