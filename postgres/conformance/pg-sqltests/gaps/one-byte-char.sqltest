@@ -86,38 +86,3 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "type:char"
-test char-jsonb-concatenation {
-    select '{"a": 1}'::jsonb || 'a'::"char"
-}
-expect {
-    {"a": 1}a
-}
-expect @tursopg {
-    {"a": 1}97
-}
-
-@compat-gap "type:char"
-test char-array-concatenation {
-    select '{a}'::text[] || 'a'::"char"
-}
-@sqlstate 42883
-expect error {
-    operator does not exist: text\[\] \|\| "char"
-}
-expect @tursopg {
-    {a,97}
-}
-
-@compat-gap "type:char"
-test char-equals-an-int-array {
-    select 'a'::"char" = '{1}'::int[]
-}
-@sqlstate 42883
-expect error {
-    operator does not exist: "char" = integer\[\]
-}
-expect @tursopg {
-    f
-}
-
