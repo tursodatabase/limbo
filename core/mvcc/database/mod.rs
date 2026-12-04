@@ -6863,10 +6863,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // `finalized_tx_states` before it leaves `txs`. Other transactions'
             // commit validation (`check_version_conflicts`) and visibility
             // checks (`is_end_visible`) look a tombstone's TxID marker up in
-            // `txs` first and `finalized_tx_states` second; a writer absent
-            // from both is treated as "no conflict" / "visible", so reordering
-            // the insert above after this remove would let a conflicting
-            // commit through instead of returning WriteWriteConflict.
+            // `txs` first and `finalized_tx_states` second. Commit validation
+            // treats a writer absent from both as "no conflict", and the
+            // visibility checks fail on it, so reordering the insert above
+            // after this remove would let a conflicting commit through or
+            // crash a read.
             turso_assert!(
                 !matches!(tx.state.load(), TransactionState::Committed(_))
                     || tx.write_set.lock().is_empty()
