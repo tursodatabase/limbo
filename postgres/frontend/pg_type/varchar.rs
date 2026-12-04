@@ -14,6 +14,13 @@ impl RegisteredType for Varchar {
     fn format_name(&self) -> FormatName {
         FormatName::Length("character varying")
     }
+
+    fn type_modifier(&self, modifiers: &[i64]) -> Option<i64> {
+        match modifiers {
+            [length] => Some(length + super::VARHDRSZ),
+            _ => None,
+        }
+    }
 }
 
 impl Type for Varchar {

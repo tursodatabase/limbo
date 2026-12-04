@@ -2,7 +2,9 @@
 //!
 //! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once text is a registered type and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
 
-use crate::casts::{convert, resolve, CastType, CastType::*, Resolution};
+use crate::casts::{
+    convert, modifier_coercion_function, resolve, CastType, CastType::*, Resolution,
+};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
 use std::sync::Arc;
@@ -48,7 +50,62 @@ pub(crate) fn apply_cast(
         }
         _ => operand.clone(),
     };
-    Ok(CastDecision::Applied(operand))
+    Ok(CastDecision::Applied(coerce_to_modifier(
+        operand,
+        cast.target,
+        target,
+        context,
+    )))
+}
+
+/// `operand` cast to the type modifier of `target`, as the function that the
+/// `pg_cast` row of the type from itself names does: `varchar(operand, typmod,
+/// is_explicit)`, where the type modifier is the one that the modifiers of
+/// `target` make. An explicit cast cuts a longer text, and any other cast
+/// refuses it. `operand` as it is when the type has no such function or the
+/// target has no modifier.
+///
+/// FIXME(pg-catalog): PostgreSQL applies the function wherever a value is coerced to a type with a type modifier, and the type of an expression carries the modifier, so that a value of `varchar(3)` is not coerced to `varchar(3)` again. Core types an expression without it, so the function is applied for every target that has a modifier, which gives the same value. The type modifier in the type of an expression replaces this.
+fn coerce_to_modifier(
+    operand: ast::Expr,
+    ty: CastType,
+    target: &TypeRef,
+    context: CastContext,
+) -> ast::Expr {
+    if target.array_dimensions > 0 {
+        return operand;
+    }
+    let Some(function) = modifier_coercion_function(ty) else {
+        return operand;
+    };
+    let Some(modifiers) = target
+        .modifiers
+        .iter()
+        .map(crate::catalog::type_parameter_value)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return operand;
+    };
+    let Some(typmod) = crate::pg_type::type_modifier(ty.oid(), &modifiers) else {
+        return operand;
+    };
+    let number = |value: i64| ast::Expr::Literal(ast::Literal::Numeric(value.to_string()));
+    let mut args = vec![operand, number(typmod)];
+    if function.arg_types.len() == 3 {
+        args.push(number(i64::from(context == CastContext::Explicit)));
+    }
+    ast::Expr::FunctionCall {
+        name: ast::Name::exact(function.name.to_string()),
+        distinctness: None,
+        args: args.into_iter().map(Box::new).collect(),
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        schema_expr: Default::default(),
+    }
 }
 
 /// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum

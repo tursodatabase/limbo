@@ -2068,28 +2068,23 @@ fn simple_attribute_row(
     ]
 }
 
-/// FIXME(pg-catalog): This hand-codes how varchartypmodin and numerictypmodin pack a modifier, and which types have one. A lookup of the typmodin function in pg_type replaces it.
 /// The type modifier of a column, which is -1 when the type has none.
 fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
-    const VARHDRSZ: i64 = 4;
-    const NUMERIC_SCALE_MASK: i64 = 0x7ff;
     let parameters: Option<Vec<i64>> = column
         .ty_params
         .iter()
         .map(|parameter| type_parameter_value(parameter))
         .collect();
-    match (sqlite_type_to_pg_oid(&column.ty_str), parameters.as_deref()) {
-        (1042 | 1043, Some(&[length])) => length + VARHDRSZ,
-        (1700, Some(&[precision, scale])) => {
-            ((precision << 16) | (scale & NUMERIC_SCALE_MASK)) + VARHDRSZ
-        }
-        _ => -1,
-    }
+    parameters
+        .and_then(|parameters| {
+            crate::pg_type::type_modifier(sqlite_type_to_pg_oid(&column.ty_str), &parameters)
+        })
+        .unwrap_or(-1)
 }
 
 /// The value of a type parameter, which the schema holds as a number or, after
 /// the table SQL is read again, as a number with a sign.
-fn type_parameter_value(parameter: &ast::Expr) -> Option<i64> {
+pub(crate) fn type_parameter_value(parameter: &ast::Expr) -> Option<i64> {
     match parameter {
         ast::Expr::Literal(ast::Literal::Numeric(text)) => text.parse().ok(),
         ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {

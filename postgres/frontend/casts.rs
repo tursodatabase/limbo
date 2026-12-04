@@ -203,6 +203,8 @@ use CastContext::{Assignment as A, Explicit as E, Implicit as I};
 use CastType::*;
 
 const CASTS: &[Cast] = &[
+    cast_by(BpChar, BpChar, I, 668),
+    cast_by(Varchar, Varchar, I, 669),
     cast(Name, Text, I),
     cast(Text, Name, I),
     cast(Name, BpChar, A),
@@ -294,6 +296,19 @@ const CASTS: &[Cast] = &[
     cast_by(Inet, Cidr, A, 1715),
 ];
 
+/// The row of `pg_proc` of the function that the row of `pg_cast` from `ty` to
+/// `ty` names, such as `varchar(varchar, int4, bool)` for varchar: the function
+/// that casts a value to the type with a type modifier. `None` for a type
+/// without such a row, or whose function pg_proc does not have.
+pub(crate) fn modifier_coercion_function(ty: CastType) -> Option<&'static crate::procs::Proc> {
+    let row = CASTS
+        .iter()
+        .find(|cast| cast.source == ty && cast.target == ty && cast.function != 0)?;
+    crate::procs::PROCS
+        .iter()
+        .find(|proc| proc.oid == row.function)
+}
+
 /// The `oid` of the first row of `pg_cast`.
 pub(crate) const FIRST_CAST_OID: i64 = 10_000;
 
@@ -320,6 +335,7 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
         let method = match (cast.source, cast.target) {
             (Json, Jsonb) | (Jsonb, Json) => "i",
             (Cidr, Inet) => "b",
+            (Varchar, Varchar) | (BpChar, BpChar) => "f",
             (Text | Varchar, Text | Varchar | BpChar) => "b",
             _ => "f",
         };

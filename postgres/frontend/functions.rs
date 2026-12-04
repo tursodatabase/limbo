@@ -365,6 +365,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "jsonb_exists_all"(FunctionArity::Exact(2), true) => {
             exec_jsonb_exists_keys(args[0].get_value(), args[1].get_value(), true)?
         },
+        "varchar"(FunctionArity::Exact(3), true) => crate::pg_type::length_coercion_function(
+            crate::pg_type::varchar_length_coercion,
+            args,
+        )?,
+        "bpchar"(FunctionArity::Exact(3), true) => crate::pg_type::length_coercion_function(
+            crate::pg_type::bpchar_length_coercion,
+            args,
+        )?,
         "format_type"(FunctionArity::OneOf(&[1, 2]), true) => oid_arg(args, 0)?
             .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?

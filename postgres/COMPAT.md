@@ -290,9 +290,9 @@ implicit sequence named `<table>_<column>_seq`, or, when a relation of the
 schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
 that none has. A primary key of one smallint, integer or bigint column is the
 rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, timestamp[tz], bytea, json, jsonb, inet,
-cidr, macaddr, macaddr8 map to Turso custom types. varchar(n) and
+cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,
-including char(n), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
+including timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
 bit/varbit, geometric types degrade to TEXT; money to REAL; OID/reg* types to
 INTEGER. Unknown type names pass through as custom types.
 
@@ -428,7 +428,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | Phrase search | ❌ Not supported | tsvector/tsquery degrade to TEXT; no full-text search |
 | Range types | ❌ Not supported | |
 | smallserial type | ✅ Supported | serial2/serial4/serial8 aliases too; serial implies NOT NULL + implicit sequence, not PRIMARY KEY |
-| Type modifier support | 🟡 Partial | varchar(n) length enforced ("value too long for varchar"); numeric(p,s) scale applied; modifiers on other types and in casts (`x::varchar(3)`) rejected |
+| Type modifier support | 🟡 Partial | varchar(n) and char(n) lengths enforced (22001 "value too long for type character varying(n)"), char(n) padded with spaces; numeric(p,s) scale applied; modifiers on other types and in casts (`x::varchar(3)`) rejected |
 | UUIDv7 | ❌ Not supported | |
 | XML data type | ❌ Not supported | xml columns degrade to TEXT; no XML functions |
 

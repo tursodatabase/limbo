@@ -13,6 +13,7 @@ mod float_operators;
 mod integer;
 mod integer_operators;
 mod json;
+mod length;
 mod macaddr;
 mod name;
 mod network;
@@ -41,6 +42,9 @@ pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use length::{
+    bpchar_length_coercion, length_coercion_function, varchar_length_coercion,
+};
 pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
@@ -193,6 +197,28 @@ fn type_param(name: &str, ty: &str) -> turso_core::ast::TypeParam {
 /// name, because it is the one place that knows the type.
 pub(crate) trait RegisteredType: Type {
     fn format_name(&self) -> FormatName;
+
+    /// The type modifier that the modifiers written after the name of the type
+    /// make, as the `typmodin` function of its pg_type row does: the 5 of
+    /// `varchar(5)` make 9. `None` for a type that takes no modifier.
+    ///
+    /// FIXME(pg-catalog): The `typmodin` column of pg_type names a function for each type that takes a modifier (`varchartypmodin`, `numerictypmodin`), which tursopg does not have. This stands for them. The functions of pg_proc replace it.
+    fn type_modifier(&self, _modifiers: &[i64]) -> Option<i64> {
+        None
+    }
+}
+
+/// The size in bytes of the header of a value (`VARHDRSZ`), which the type
+/// modifier of a string type adds to its length.
+pub(crate) const VARHDRSZ: i64 = 4;
+
+/// The type modifier that the modifiers written after the type with the pg_type
+/// oid `oid` make, `None` when the type takes none.
+pub(crate) fn type_modifier(oid: i64, modifiers: &[i64]) -> Option<i64> {
+    match &built_in_type(oid)?.support {
+        Support::Registered(registered) => registered.type_modifier(modifiers),
+        Support::Pseudo(_) => None,
+    }
 }
 
 /// How tursopg has a built-in type.

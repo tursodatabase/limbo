@@ -178,3 +178,222 @@ test format-type-tells-a-modifier-that-is-not-given-from-minus-one {
 expect {
     bpchar|character|character(3)|character varying|character varying(5)
 }
+
+test varchar-refuses-a-longer-text {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES ('abcd');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test varchar-cuts-spaces-after-the-length {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES ('ab    ');
+    SELECT v, length(v) FROM t;
+}
+expect {
+    ab |3
+}
+
+test varchar-counts-characters-not-bytes {
+    CREATE TABLE t (v varchar(2));
+    INSERT INTO t VALUES ('éé');
+    INSERT INTO t VALUES ('ééé');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(2\)
+}
+
+test varchar-update-refuses-a-longer-text {
+    CREATE TABLE t (v varchar(3));
+    INSERT INTO t VALUES ('abc');
+    UPDATE t SET v = 'abcd';
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test bpchar-pads-to-the-length {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('ab');
+    SELECT octet_length(c), c::text, length(c::text) FROM t;
+}
+expect {
+    3|ab|2
+}
+
+test bpchar-refuses-a-longer-text {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('abcd');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(3\)
+}
+
+test bpchar-cuts-spaces-after-the-length {
+    CREATE TABLE t (c char(3));
+    INSERT INTO t VALUES ('abc   ');
+    SELECT octet_length(c), c::text FROM t;
+}
+expect {
+    3|abc
+}
+
+test char-without-a-length-is-one-character {
+    CREATE TABLE t (c char);
+    INSERT INTO t VALUES ('a');
+    INSERT INTO t VALUES ('ab');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(1\)
+}
+
+test pg-cast-names-the-length-coercion-functions {
+    SELECT castsource, casttarget, castfunc, castcontext, castmethod FROM pg_cast
+    WHERE castsource = casttarget AND castsource IN (1042, 1043) ORDER BY castsource;
+}
+expect {
+    1042|1042|668|i|f
+    1043|1043|669|i|f
+}
+
+test length-coercion-functions-cut-in-an-explicit-cast {
+    SELECT "varchar"('abcdef', 7, true), "varchar"('abc   ', 7, false), "varchar"('ab', 7, false), "varchar"('abcdef', -1, false);
+    SELECT octet_length(bpchar('ab', 7, true)), octet_length(bpchar('abcdef', 7, true)), octet_length(bpchar('abc   ', 7, false)), octet_length(bpchar('abcdef', -1, true));
+}
+expect {
+    abc|abc|ab|abcdef
+    3|3|3|6
+}
+
+test varchar-length-coercion-function-refuses-a-longer-text-when-not-explicit {
+    SELECT "varchar"('abcdef', 7, false);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+test bpchar-length-coercion-function-refuses-a-longer-text-when-not-explicit {
+    SELECT bpchar('abcdef', 7, false);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(3\)
+}
+
+setup lengths {
+    CREATE TABLE t (id int PRIMARY KEY, v varchar(3), d varchar(3) DEFAULT 'abcdef', a varchar(3)[], m varchar(3)[][]);
+}
+
+@setup lengths
+test varchar-length-is-checked-by-insert {
+    INSERT INTO t (id, v) VALUES (1, 'abcd');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-by-update {
+    INSERT INTO t (id, v, d) VALUES (1, 'ab', 'xy');
+    UPDATE t SET v = 'abcd' WHERE id = 1;
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-by-upsert {
+    INSERT INTO t (id, v, d) VALUES (1, 'ab', 'xy');
+    INSERT INTO t (id, v, d) VALUES (1, 'ab', 'xy') ON CONFLICT (id) DO UPDATE SET v = 'abcd';
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-on-a-default {
+    INSERT INTO t (id) VALUES (1);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-by-insert-select {
+    CREATE TABLE s (x text);
+    INSERT INTO s VALUES ('abcdef');
+    INSERT INTO t (id, v, d) SELECT 1, x, 'xy' FROM s;
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-on-the-default-of-a-new-column {
+    INSERT INTO t (id, d) VALUES (1, 'xy');
+    ALTER TABLE t ADD COLUMN z varchar(3) DEFAULT 'abcdef';
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-in-each-element-of-an-array {
+    INSERT INTO t (id, d, a) VALUES (1, 'xy', ARRAY['ab', 'abcdef']);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-in-an-array-written-as-text {
+    INSERT INTO t (id, d, a) VALUES (1, 'xy', '{12345}');
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-in-an-array-of-two-dimensions {
+    INSERT INTO t (id, d, m) VALUES (1, 'xy', ARRAY[['ab', 'cdefg']]);
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-length-is-checked-when-an-update-sets-an-array {
+    INSERT INTO t (id, d) VALUES (1, 'xy');
+    UPDATE t SET a = ARRAY['abcdef'] WHERE id = 1;
+}
+@sqlstate 22001
+expect error {
+    value too long for type character varying\(3\)
+}
+
+@setup lengths
+test varchar-array-takes-elements-that-fit-and-null {
+    INSERT INTO t (id, d, a) VALUES (1, 'xy', ARRAY['ab', NULL, 'abc']);
+    SELECT array_to_string(a, ','), array_length(a, 1) FROM t;
+}
+expect {
+    ab,abc|3
+}
+

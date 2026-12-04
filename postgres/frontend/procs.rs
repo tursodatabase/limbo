@@ -57,6 +57,8 @@ pub(crate) const PROCS: &[Proc] = procs![
     (635, "set_masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[650, 23], 650, "cidr_set_masklen"),
     (683, "network", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "network_network"),
     (696, "netmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_netmask"),
+    (668, "bpchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042, 23, 16], 1042, "bpchar"),
+    (669, "varchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1043, 23, 16], 1043, "varchar"),
     (697, "masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 23, "network_masklen"),
     (698, "broadcast", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_broadcast"),
     (699, "host", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_host"),

@@ -17,6 +17,13 @@ impl RegisteredType for BpChar {
     fn format_name(&self) -> FormatName {
         FormatName::BpChar
     }
+
+    fn type_modifier(&self, modifiers: &[i64]) -> Option<i64> {
+        match modifiers {
+            [length] => Some(length + super::VARHDRSZ),
+            _ => None,
+        }
+    }
 }
 
 impl Type for BpChar {

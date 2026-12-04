@@ -20,6 +20,17 @@ impl RegisteredType for NumericType {
     fn format_name(&self) -> FormatName {
         FormatName::Numeric
     }
+
+    fn type_modifier(&self, modifiers: &[i64]) -> Option<i64> {
+        const SCALE_MASK: i64 = 0x7ff;
+        match modifiers {
+            [precision] => Some((precision << 16) + super::VARHDRSZ),
+            [precision, scale] => {
+                Some(((precision << 16) | (scale & SCALE_MASK)) + super::VARHDRSZ)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Type for NumericType {
