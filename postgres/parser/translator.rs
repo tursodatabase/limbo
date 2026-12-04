@@ -4932,11 +4932,18 @@ impl PostgreSQLTranslator {
             });
         }
 
-        // Translate function arguments
+        // Translate function arguments. `t.*` is the row of table t. The
+        // engine makes a record of its columns.
         let mut args = func_call
             .args
             .iter()
-            .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
+            .map(|arg| match table_star(arg) {
+                Some(table) => Ok(Box::new(ast::Expr::Qualified(
+                    exact_name(table),
+                    exact_name("*"),
+                ))),
+                _ => Ok(Box::new(self.translate_expr(arg)?)),
+            })
             .collect::<Result<Vec<_>, ParseError>>()?;
         // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
         if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
@@ -11252,6 +11259,21 @@ fn is_text_pattern(node: &pg_query::protobuf::Node) -> bool {
     }
 }
 
+/// The table `t` of a column reference `t.*`, or None for any other node.
+fn table_star(node: &pg_query::protobuf::Node) -> Option<String> {
+    use pg_query::protobuf::node::Node;
+    let Some(Node::ColumnRef(column_ref)) = &node.node else {
+        return None;
+    };
+    match column_ref.fields.as_slice() {
+        [table, star] if matches!(star.node, Some(Node::AStar(_))) => match &table.node {
+            Some(Node::String(table)) => Some(table.sval.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The numbers of arguments that the function `name` takes, when its first
 /// parameter is polymorphic: PostgreSQL takes its type from the argument.
 // FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
@@ -15547,7 +15569,10 @@ mod tests {
 
     #[test]
     fn fail_closed_column_references() {
-        assert_not_supported("SELECT count(t.*) FROM t", "table.* inside an expression");
+        // `t.*` in a function argument is the row of t. The engine makes a
+        // record of it, or refuses it for a function that takes no record.
+        assert_translates("SELECT count(t.*) FROM t");
+        assert_not_supported("SELECT t.* IS NULL FROM t", "table.* inside an expression");
         assert_not_supported(
             "SELECT row_to_json(s.t.*) FROM s.t",
             "table.* inside an expression",
