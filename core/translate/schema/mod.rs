@@ -1899,22 +1899,22 @@ pub fn translate_create_schema(
     {
         bail_parse_error!("schema {normalized_name} already exists");
     }
-    let id = resolver.with_schema(MAIN_DB_ID, |s| s.next_namespace_id());
     let schema_version = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
     program.begin_write_on_database(MAIN_DB_ID, schema_version)?;
 
+    let id_reg = program.alloc_register();
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
         &CatalogCmd::CreateSchema(CreateSchema {
-            id,
+            id_reg,
             name: &normalized_name,
         }),
     )?;
     program.emit_insn(Insn::AddNamespace {
         db: MAIN_DB_ID,
-        namespace: id,
+        namespace_reg: id_reg,
         name: normalized_name,
     });
     program.emit_insn(Insn::SetCookie {
@@ -1942,6 +1942,17 @@ pub fn translate_drop_schema(
     let Some(id) = resolver.with_schema(MAIN_DB_ID, |s| s.namespace_named(&normalized_name)) else {
         bail_parse_error!("no such schema: {normalized_name}");
     };
+    // The catalog stores no row for a default namespace, so the namespace
+    // would be back when the schema is loaded again.
+    if resolver
+        .catalog
+        .dialect
+        .default_namespaces()
+        .iter()
+        .any(|(default, _)| *default == id)
+    {
+        bail_parse_error!("cannot drop schema {normalized_name}: every database has it");
+    }
     let schema_version = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
     program.begin_write_on_database(MAIN_DB_ID, schema_version)?;
 

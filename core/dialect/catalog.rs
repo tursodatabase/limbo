@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Index, Schema, TURSO_NAMESPACES_TABLE_NAME},
     translate::{
         emitter::Resolver,
         schema::{
@@ -74,6 +74,18 @@ pub trait Catalog: Send + Sync {
         Err(LimboError::InternalError(
             "this catalog does not store the labels of enum types".to_string(),
         ))
+    }
+
+    /// The query that reads the `(id, name)` row of each namespace that the
+    /// database of `schema` stores. The database has these namespaces and
+    /// the default namespaces of the dialect. None when the database stores
+    /// no namespaces.
+    ///
+    /// The default reads the namespaces table of the engine.
+    fn namespace_rows_query(&self, schema: &Schema) -> Option<String> {
+        schema
+            .has_table(NamespaceId::ROOT, TURSO_NAMESPACES_TABLE_NAME)
+            .then(|| format!("SELECT id, name FROM {TURSO_NAMESPACES_TABLE_NAME}"))
     }
 
     /// Steps that read this catalog's own tables while a schema is loaded.
@@ -545,10 +557,11 @@ pub struct DropType<'a> {
     pub name: &'a str,
 }
 
-/// A new namespace of the main database, with the id that it gets.
+/// A new namespace of the main database. The catalog stores the namespace
+/// and puts its id, which is not 0, into the register `id_reg`.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateSchema<'a> {
-    pub id: NamespaceId,
+    pub id_reg: usize,
     pub name: &'a str,
 }
 

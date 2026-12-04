@@ -1239,7 +1239,14 @@ fn emit_create_schema_row(
     schema: &CreateSchema<'_>,
 ) -> Result<()> {
     let cursor_id = open_namespaces_table_for_writing(program, ctx.resolver)?;
-    emit_namespace_row(program, cursor_id, schema.id, schema.name);
+    let id = ctx
+        .resolver
+        .with_schema(MAIN_DB_ID, |s| s.next_namespace_id());
+    emit_namespace_row(program, cursor_id, id, schema.name);
+    program.emit_insn(Insn::Integer {
+        dest: schema.id_reg,
+        value: i64::from(id.as_u32()),
+    });
     Ok(())
 }
 
