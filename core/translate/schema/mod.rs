@@ -910,16 +910,17 @@ fn foreign_key_target_problem<'a>(
     if !fk.parent_columns.is_empty() && parent_column_set.len() < parent_columns.len() {
         return Some(RepeatedColumn);
     }
-    let unique_keys = parent_unique_keys(parent, references_itself, schema, fk.parent_namespace);
-    // A key matches when it has the same columns. The length check keeps a
-    // key that repeats a column, such as (a, a), from matching (a).
-    let mut keys_with_the_same_columns = unique_keys
+    let candidates = parent_key_candidates(parent, references_itself, schema, fk.parent_namespace);
+    // A candidate matches when it has the same columns. The length check keeps
+    // a key that repeats a column, such as (a, a), from matching (a).
+    let mut candidates_with_the_same_columns = candidates
         .iter()
-        .filter(|key| {
-            key.columns.len() == parent_columns.len() && key.column_set == parent_column_set
+        .filter(|candidate| {
+            candidate.columns.len() == parent_columns.len()
+                && candidate.column_set == parent_column_set
         })
         .peekable();
-    if keys_with_the_same_columns.peek().is_none() {
+    if candidates_with_the_same_columns.peek().is_none() {
         return Some(NoMatchingUniqueKey {
             table: parent_table,
         });
@@ -929,7 +930,7 @@ fn foreign_key_target_problem<'a>(
     if parent_columns.len() != fk.child_columns.len() {
         return Some(ColumnCountMismatch);
     }
-    if !keys_with_the_same_columns.any(|key| key.columns == parent_columns) {
+    if !candidates_with_the_same_columns.any(|candidate| candidate.columns == parent_columns) {
         return Some(ColumnsInOtherOrder {
             table: parent_table,
         });
@@ -937,15 +938,17 @@ fn foreign_key_target_problem<'a>(
     None
 }
 
-/// A set of columns that is unique on every row of a table.
-struct UniqueKey {
-    /// The positions of the columns in the table, in the order of the key.
+/// A unique key of a parent table that can be the parent key of a foreign
+/// key: its primary key, a [crate::schema::UniqueSet], or a unique index. The
+/// foreign key check compares its columns by their positions in the table.
+struct ParentKeyCandidate {
+    /// The positions in the order of the key.
     columns: Vec<usize>,
     /// The same positions, as a set.
     column_set: BTreeSet<usize>,
 }
 
-impl UniqueKey {
+impl ParentKeyCandidate {
     fn new(columns: Vec<usize>) -> Self {
         let column_set = columns.iter().copied().collect();
         Self {
@@ -955,43 +958,44 @@ impl UniqueKey {
     }
 }
 
-/// The unique keys of `table`: its primary key and its unique constraints,
-/// and for a table that exists already, its unique indexes. A partial index
-/// or an index on an expression is not one. A key that names a column the
-/// table does not have is left out; a later check of the table reports it.
-fn parent_unique_keys(
+/// The parent key candidates of `table`: its primary key and its unique
+/// constraints, and for a table that exists already, its unique indexes. A
+/// partial index or an index on an expression is not one. A key that names a
+/// column the table does not have is left out; a later check of the table
+/// reports it.
+fn parent_key_candidates(
     table: &BTreeTable,
     is_new_table: bool,
     schema: &Schema,
     namespace: NamespaceId,
-) -> Vec<UniqueKey> {
-    let mut keys = vec![];
+) -> Vec<ParentKeyCandidate> {
+    let mut candidates = vec![];
     if !table.primary_key_columns.is_empty() {
-        keys.extend(
+        candidates.extend(
             key_column_positions(
                 table,
                 table.primary_key_columns.iter().map(|(name, _)| name),
             )
-            .map(UniqueKey::new),
+            .map(ParentKeyCandidate::new),
         );
     }
     if is_new_table {
-        keys.extend(table.unique_sets.iter().filter_map(|set| {
+        candidates.extend(table.unique_sets.iter().filter_map(|set| {
             key_column_positions(table, set.columns.iter().map(|column| &column.name))
-                .map(UniqueKey::new)
+                .map(ParentKeyCandidate::new)
         }));
     } else {
-        keys.extend(
+        candidates.extend(
             schema
                 .get_indices(namespace, table.name.as_str())
                 .filter(|index| index.unique && index.where_clause.is_none())
                 .filter(|index| index.columns.iter().all(|c| c.expression().is_none()))
                 .map(|index| {
-                    UniqueKey::new(index.columns.iter().map(|c| c.pos_in_table).collect())
+                    ParentKeyCandidate::new(index.columns.iter().map(|c| c.pos_in_table).collect())
                 }),
         );
     }
-    keys
+    candidates
 }
 
 /// The positions of the columns `names` of `table`, or None when `table` has
