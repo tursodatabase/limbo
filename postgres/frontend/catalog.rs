@@ -332,6 +332,7 @@ impl Dialect for PostgresDialect {
         crate::function_choice::is_network_function_name(name)
             || crate::pg_type::is_arithmetic_function_name(&name.to_ascii_lowercase())
             || crate::pg_type::is_math_function(name)
+            || crate::string_choice::is_string_function_name(name)
     }
 
     fn choose_function(

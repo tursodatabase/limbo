@@ -298,6 +298,8 @@ casts, typed parameters, literal checks, `pg_input_is_valid` and
 it does not round through float8 first. Integer casts to float4 also round
 directly to single precision. Float INPUT accepts hexadecimal significands
 and binary exponents, such as `0x1.8p2`.
+
+String functions run as native functions of the frontend, translated from `varlena.c`, `oracle_compat.c`, `encode.c` and `cryptohashfuncs.c`, with the rows of `pg_proc` and the answers and errors of PostgreSQL: `length`, `char_length`, `character_length`, `octet_length` and `bit_length`. They count characters, not bytes. `choose_function` picks the row of a call from the argument types, as `func_select_candidate` does: a char(n) argument is cast to text, which drops its spaces at the end, except in `octet_length`, which has a row for char(n) and counts them; a string literal or a parameter is read as the type of the row; `length`, `octet_length` and `bit_length` have rows for bytea; an argument that has no implicit cast to the type of any row, such as an integer given to `length`, fails with 42883. Gaps: `length(bytea, name)` and the functions of `bit` fail with 0A000; a call with an integer written with more digits than an integer holds fails with 42883 and names the type as integer instead of bigint.
 A column stores the float as a REAL of the engine, so NaN, the infinities
 and -0 are kept, and a float4 is rounded to single precision. NaN equals
 itself and sorts after every number, as in PostgreSQL. A value is written as PostgreSQL's float

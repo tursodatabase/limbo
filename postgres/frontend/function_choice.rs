@@ -121,6 +121,9 @@ pub(crate) fn choose_function(
     if name == "numeric" && args.len() == 2 {
         return Ok(cast_result("numeric"));
     }
+    if let Some(choice) = crate::string_choice::choose_string_function(&name, &args) {
+        return choice;
+    }
     if args.iter().any(is_bpchar) {
         if let Some(choice) = cast_bpchar_to_text(&name, &args) {
             return Ok(choice);
@@ -152,9 +155,7 @@ pub(crate) fn choose_function(
                 cast_result: None,
             })
         }
-        "sum" | "avg" | "abs" | "length"
-            if args.first().and_then(registered_time_type).is_some() =>
-        {
+        "sum" | "avg" | "abs" if args.first().and_then(registered_time_type).is_some() => {
             refuse_time_types(&name, &args)?;
             FunctionChoice::LeftToTheEngine
         }
@@ -216,17 +217,11 @@ fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoic
     }))
 }
 
-/// FIXME(pg-catalog): `length`, `char_length` and `character_length` of a bpchar are `bpcharlen`, which counts the characters without the spaces at the end. This takes it for the length of the text that the cast gives, because the functions of pg_proc are not run under their oids yet. The function of the row replaces the exception.
 /// Whether PostgreSQL has a function `name` of `arg_count` arguments that
-/// takes text at `index` and no bpchar there. `length`, `char_length` and
-/// `character_length` have a row for bpchar, but it counts the characters
-/// without the spaces at the end, as the length of the text does.
+/// takes text at `index` and no bpchar there.
 fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
     const TEXT: turso_pg_catalog::Oid = 25;
     const BPCHAR: turso_pg_catalog::Oid = 1042;
-    if matches!(name, "length" | "char_length" | "character_length") {
-        return true;
-    }
     let takes = |ty: turso_pg_catalog::Oid| {
         turso_pg_catalog::PG_PROC.iter().any(|row| {
             row.proname == name
@@ -451,7 +446,7 @@ fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
 /// Fails with 42883 for the function `name` of a date, timestamp or
 /// timestamptz, which PostgreSQL has no such function for.
 ///
-/// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg`, `abs` and `length` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
+/// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg` and `abs` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
 fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
     let Some(time_type) = args.first().and_then(registered_time_type) else {
         return Ok(());

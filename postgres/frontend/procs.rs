@@ -40,6 +40,7 @@ const NATIVE: &[u32] = &[
     698, // broadcast
     699, // host
     711, // family
+    720, // octet_length
     730, // text
     753, // trunc
     927, // network_sub
@@ -53,6 +54,8 @@ const NATIVE: &[u32] = &[
     1194, // log10
     1282, // quote_ident
     1299, // now
+    1317, // length
+    1318, // length
     1340, // log
     1341, // ln
     1342, // round
@@ -62,8 +65,14 @@ const NATIVE: &[u32] = &[
     1346, // pow
     1347, // exp
     1362, // hostmask
+    1367, // character_length
     1368, // power
+    1369, // character_length
+    1372, // char_length
+    1374, // octet_length
+    1375, // octet_length
     1376, // factorial
+    1381, // char_length
     1387, // pg_get_constraintdef
     1394, // abs
     1395, // abs
@@ -100,9 +109,12 @@ const NATIVE: &[u32] = &[
     1736, // log
     1738, // pow
     1741, // log
+    1810, // bit_length
+    1811, // bit_length
     1973, // div
     2005, // bytealike
     2006, // byteanlike
+    2010, // length
     2011, // byteacat
     2167, // ceiling
     2169, // power
