@@ -130,14 +130,14 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
                 .unwrap_or_else(|| typer.affinity_type(expr)),
         ),
         ast::Expr::RowId { .. } => Typed::Engine(BuiltinType::Integer),
-        ast::Expr::Register { .. } | ast::Expr::Parameter(_) => Typed::from_core(
-            match typer.column_custom_type(expr) {
+        ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
+            Typed::from_core(match typer.column_custom_type(expr) {
                 Some(ty) => ty,
                 None => typer
                     .register_column_type(expr)
                     .unwrap_or_else(|| typer.affinity_type(expr)),
-            },
-        ),
+            })
+        }
         ast::Expr::Cast {
             type_name: Some(type_name),
             ..
@@ -233,9 +233,10 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
         ast::Expr::Raise(..) => Typed::Null,
         // Expressions whose value is never a custom-type value. SQLite's affinity
         // gives their built-in type.
-        ast::Expr::FunctionCallStar { .. }
+        ast::Expr::FunctionCallStar { name, .. } => proc_result_type(name.as_str(), 0, typer)
+            .unwrap_or_else(|| Typed::from_core(typer.affinity_type(expr))),
         // `CAST(x AS)`, a SQLite cast with no type name.
-        | ast::Expr::Cast {
+        ast::Expr::Cast {
             type_name: None, ..
         } => Typed::from_core(typer.affinity_type(expr)),
         ast::Expr::Id(name) | ast::Expr::Name(name) => {
@@ -371,7 +372,26 @@ fn custom_operator_type(expr: &ast::Expr, types: &[Typed], typer: &ExprTyper) ->
     }
 }
 
+/// The type that every row of `pg_proc` named `name` with `arg_count` arguments
+/// returns, when they all return the same registered type.
+fn proc_result_type(name: &str, arg_count: usize, typer: &ExprTyper) -> Option<Typed> {
+    let mut rows = crate::procs::PROCS
+        .iter()
+        .filter(|row| row.name.eq_ignore_ascii_case(name))
+        .filter(|row| row.variadic_type != 0 || row.arg_types.len() == arg_count);
+    let result = rows.next()?.result;
+    if rows.any(|row| row.result != result) {
+        return None;
+    }
+    typer
+        .registered_type(crate::catalog::pg_type_name(result)?)
+        .map(Typed::from_core)
+}
+
 fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> Typed {
+    if let Some(ty) = proc_result_type(name.as_str(), args.len(), typer) {
+        return ty;
+    }
     let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
         return Typed::Engine(BuiltinType::Any);
     };

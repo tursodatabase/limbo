@@ -1737,8 +1737,8 @@ mod tests {
             // The column's type, not the stored value, picks the encoding.
             (
                 "SELECT count(*) FROM t",
-                Type::TEXT,
-                b"\0\0\0\x011",
+                Type::INT8,
+                b"\0\0\0\x08\0\0\0\0\0\0\0\x01",
                 b"\0\0\0\x011",
             ),
             // json_each() returns the text of a member, which is not a number.
