@@ -2655,12 +2655,19 @@ impl BTreeCursor {
         // On `IO(spill_c)` we MUST NOT mutate `cell_idx` (set or
         // retreat) — see the Done branch.
         {
-            let page = self.stack.get_page_at_level(old_top_idx).unwrap();
-            turso_assert!(
-                page.get().id() != left_child_page as usize,
-                "corrupt: current page and left child page are the same",
-                { "cell": leftmost_matching_cell, "page_id": page.get().id() }
-            );
+            // A corrupt file can have a cell whose left child is the page itself. Check it
+            // before the cursor changes, as push would only see it after.
+            let page_id = self
+                .stack
+                .get_page_at_level(old_top_idx)
+                .unwrap()
+                .get()
+                .id();
+            if unlikely(page_id == left_child_page as usize) {
+                crate::bail_corrupt_error!(
+                    "cell {leftmost_matching_cell} of index page {page_id} has the page itself as its left child"
+                );
+            }
         }
 
         match self.read_page(left_child_page as i64)? {

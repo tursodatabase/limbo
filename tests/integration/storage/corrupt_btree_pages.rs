@@ -63,3 +63,53 @@ fn scan_of_table_with_index_root_page_is_corrupt() {
         }
     }
 }
+
+/// An index interior cell whose left child is the page itself makes the
+/// b-tree a loop. A seek that goes to that child, and PRAGMA integrity_check,
+/// must not panic. Before the fix, an assertion in the index seek panicked.
+#[test]
+fn index_cell_whose_left_child_is_its_own_page_is_corrupt() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("index-self-child.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "page_size", PAGE_SIZE).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);
+             CREATE INDEX tb ON t(b);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+             INSERT INTO t SELECT i, printf('key-%04d-padding-padding', i) FROM n;",
+        )
+        .unwrap();
+    }
+    let index_root = root_page_of(&path, "tb");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let header = (index_root as usize - 1) * PAGE_SIZE;
+    assert_eq!(bytes[header], 2, "the index root must be an interior page");
+    // The first cell pointer is after the 12-byte interior page header. The cell starts with
+    // the 4-byte page number of its left child.
+    let cell_0 = u16::from_be_bytes([bytes[header + 12], bytes[header + 13]]) as usize;
+    bytes[header + cell_0..header + cell_0 + 4].copy_from_slice(&index_root.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    // The smallest key is in the subtree of cell 0, so the seek goes to its left child.
+    let err = limbo_exec_rows_fallible(
+        &db,
+        &conn,
+        "SELECT a FROM t WHERE b = 'key-0001-padding-padding'",
+    )
+    .expect_err("a seek into a loop of the b-tree must fail");
+    assert!(is_corrupt(&err), "expected Corrupt, got {err}");
+
+    // integrity_check reports the loop as rows or fails with a corruption error.
+    match limbo_exec_rows_fallible(&db, &conn, "PRAGMA integrity_check") {
+        Ok(rows) => assert_ne!(
+            rows,
+            vec![vec![rusqlite::types::Value::Text("ok".to_string())]],
+            "integrity_check must not say ok for a corrupt index"
+        ),
+        Err(err) => assert!(is_corrupt(&err), "expected Corrupt, got {err}"),
+    }
+}
