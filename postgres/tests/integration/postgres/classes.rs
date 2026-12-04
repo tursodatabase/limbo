@@ -67,6 +67,74 @@ fn postgres_async_open_starts_the_logical_log_as_version_3() {
     drop(db);
 }
 
+/// A sync replica replays a frame of the MVCC logical log from its portable
+/// logical changes, and it refuses a frame that has none. The caller cannot
+/// set up the connection that commits catalog initialization, so the open
+/// must write the portable changes itself.
+#[test]
+fn catalog_init_of_a_new_database_writes_portable_logical_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server-open.db");
+    let db = open_like_server(path.to_str().unwrap());
+    let sizes = log_extension_sizes(&dir.path().join("server-open.db-log"));
+    assert_eq!(sizes.len(), 1, "catalog init commits once: {sizes:?}");
+    assert!(sizes[0] > 0, "catalog init frame has no extension block");
+    drop(db);
+}
+
+/// A database that an older build wrote can lack a catalog table that the
+/// running build stores, and the open then creates the table. After a
+/// checkpoint emptied the log, that commit is the first frame of the log.
+#[test]
+fn catalog_init_that_adds_a_missing_catalog_table_writes_portable_logical_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server-open.db");
+    let log_path = dir.path().join("server-open.db-log");
+    {
+        let db = open_like_server(path.to_str().unwrap());
+        let conn = turso_pg::PgConnection::connect(&db).unwrap();
+        conn.inner()
+            .prepare_engine_schema_statement("DROP TABLE pg_description")
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+        conn.inner()
+            .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+    }
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+
+    let db = open_like_server(path.to_str().unwrap());
+    let sizes = log_extension_sizes(&log_path);
+    assert_eq!(sizes.len(), 1, "catalog init commits once: {sizes:?}");
+    assert!(sizes[0] > 0, "catalog init frame has no extension block");
+    let conn = turso_pg::PgConnection::connect(&db).unwrap();
+    assert!(conn
+        .inner()
+        .current_schema()
+        .get_btree_table(turso_core::NamespaceId::ROOT, "pg_description")
+        .is_some());
+}
+
+/// The size of the extension block of each frame of the MVCC logical log at
+/// `path`, in log order. A frame without an extension block has size 0.
+fn log_extension_sizes(path: &std::path::Path) -> Vec<usize> {
+    use turso_core::mvcc::persistent_storage::logical_log::{frame_codec, LOG_HDR_SIZE};
+    let log = std::fs::read(path).unwrap();
+    frame_codec::validate_log_header(&log[..LOG_HDR_SIZE]).unwrap();
+    let mut sizes = Vec::new();
+    let mut offset = LOG_HDR_SIZE;
+    while offset < log.len() {
+        let frame = frame_codec::inspect_frame_prefix(&log[offset..], None)
+            .unwrap()
+            .expect("the log ends inside a frame header");
+        sizes.push(frame.extension_size());
+        offset += frame.stored_size();
+    }
+    assert_eq!(offset, log.len(), "the log ends inside a frame");
+    sizes
+}
+
 #[cfg(feature = "io_memory_yield")]
 #[test]
 fn postgres_async_open_initializes_catalog_across_io_yields() {
