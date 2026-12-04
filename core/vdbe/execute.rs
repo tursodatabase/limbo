@@ -18365,7 +18365,6 @@ pub fn op_hash_build(
         state.hash_tables.entry(data.hash_table_id)
     {
         let config = HashTableConfig {
-            initial_buckets: 1024,
             mem_budget,
             num_keys: data.num_keys,
             collations: data.collations.try_to_vec()?,
@@ -18474,7 +18473,6 @@ pub fn op_hash_distinct(
         state.hash_tables.entry(data.hash_table_id)
     {
         let config = HashTableConfig {
-            initial_buckets: 1024,
             mem_budget,
             num_keys: data.num_keys,
             collations: data.collations.try_to_vec()?,
@@ -20488,7 +20486,6 @@ mod tests {
     fn make_spilled_hash_table() -> (HashTable, crate::alloc::Vec<Value>, usize) {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
