@@ -1184,9 +1184,38 @@ expect {
     {1,2}
 }
 
-@compat-gap "cast:_int4 -> text"
 test cast-int4-array-to-text {
     SELECT ARRAY[1,2]::text = '{1,2}';
+}
+expect {
+    t
+}
+
+test cast-int4-array-to-varchar-and-bpchar {
+    SELECT ARRAY[1,2]::varchar, length(ARRAY[1,2]::bpchar), ARRAY['a','b c']::text[]::text;
+}
+expect {
+    {1,2}|5|{a,"b c"}
+}
+
+# The engine casts the array to its text but does not apply the length of
+# the target, which PostgreSQL's I/O conversion cast does.
+@compat-gap "cast:_int4 -> varchar"
+test cast-int4-array-to-varchar-with-a-length {
+    SELECT length(ARRAY[1,2]::varchar(3));
+}
+expect {
+    3
+}
+expect @tursopg {
+    5
+}
+
+# The engine prints an array as text only before a cast to a type of text
+# affinity, and name is not one.
+@compat-gap "cast:_int4 -> name"
+test cast-int4-array-to-name {
+    SELECT ARRAY[1,2]::name = '{1,2}';
 }
 expect {
     t
