@@ -47,6 +47,11 @@ pub fn open_database_async(
                     state.phase = OpenPhase::Done;
                     return Ok(IOResult::Done(state.db.take().unwrap()));
                 }
+                // A sync replica replays a frame of the MVCC logical log from
+                // its portable logical changes, and it refuses a frame that
+                // has none. A caller that serves the log turns them on for its
+                // own connections, but this commit is on the open's connection.
+                conn.set_portable_logical_changes_enabled(true);
                 state.statement = Some(conn.prepare_engine_schema_statement("BEGIN IMMEDIATE")?);
                 state.conn = Some(conn);
                 state.phase = OpenPhase::Beginning;
