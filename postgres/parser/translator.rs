@@ -3732,7 +3732,7 @@ impl PostgreSQLTranslator {
                     .type_name
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
-                if !pg_type_name.typmods.is_empty() {
+                if !pg_type_name.typmods.is_empty() && !takes_modifier_in_cast(pg_type_name) {
                     let error = ParseError::not_supported("a type modifier in a cast");
                     let hint = match extract_type_name_from_typename(pg_type_name)
                         .ok()
@@ -3750,7 +3750,13 @@ impl PostgreSQLTranslator {
                 if extract_type_name_from_typename(pg_type_name)?.eq_ignore_ascii_case("int8") {
                     expr = Box::new(int8_cast_operand(arg, *expr));
                 }
-                let type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let mut type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let modifiers = type_name_integer_typmods(pg_type_name)?;
+                let params =
+                    map_pg_type(&extract_type_name_from_typename(pg_type_name)?, &modifiers)
+                        .map(|mapping| mapping.type_params)
+                        .unwrap_or_default();
+                type_name.size = type_size_of_modifiers(&params);
                 Ok(ast::Expr::Cast {
                     expr,
                     type_name: Some(type_name),
@@ -8606,12 +8612,20 @@ fn extract_type_name(col_def: &pg_query::protobuf::ColumnDef) -> Result<String, 
 fn extract_integer_typmods(
     col_def: &pg_query::protobuf::ColumnDef,
 ) -> Result<Vec<i64>, ParseError> {
+    match &col_def.type_name {
+        Some(type_name) => type_name_integer_typmods(type_name),
+        None => Ok(vec![]),
+    }
+}
+
+/// The integer type modifiers written after a type name, such as `[10, 2]`
+/// for `numeric(10, 2)`.
+fn type_name_integer_typmods(
+    type_name: &pg_query::protobuf::TypeName,
+) -> Result<Vec<i64>, ParseError> {
     use pg_query::protobuf::a_const::Val;
     use pg_query::protobuf::node::Node;
 
-    let Some(type_name) = &col_def.type_name else {
-        return Ok(vec![]);
-    };
     type_name
         .typmods
         .iter()
@@ -8624,6 +8638,37 @@ fn extract_integer_typmods(
             _ => Err(ParseError::not_supported("non-integer type modifier")),
         })
         .collect()
+}
+
+/// Whether a CAST to this type may write a type modifier: the types whose
+/// COERCE, or whose CAST conversion, takes the length or the digits.
+fn takes_modifier_in_cast(type_name: &pg_query::protobuf::TypeName) -> bool {
+    type_name.array_bounds.is_empty()
+        && extract_type_name_from_typename(type_name)
+            .ok()
+            .is_some_and(|name| {
+                ["varchar", "bpchar", "numeric"]
+                    .iter()
+                    .any(|takes| name.eq_ignore_ascii_case(takes))
+            })
+}
+
+/// The size that a type is written with: `varchar(5)` is `(5)` and
+/// `numeric(10)` is `(10, 0)`, as a column of the type has it.
+fn type_size_of_modifiers(modifiers: &[i64]) -> Option<ast::TypeSize> {
+    let number = |value: i64| {
+        let literal = ast::Expr::Literal(ast::Literal::Numeric(value.unsigned_abs().to_string()));
+        Box::new(if value < 0 {
+            ast::Expr::Unary(ast::UnaryOperator::Negative, Box::new(literal))
+        } else {
+            literal
+        })
+    };
+    match modifiers {
+        [] => None,
+        [length] => Some(ast::TypeSize::MaxSize(number(*length))),
+        [precision, scale, ..] => Some(ast::TypeSize::TypeSize(number(*precision), number(*scale))),
+    }
 }
 
 fn map_column_type(pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
@@ -15589,13 +15634,12 @@ mod tests {
 
     #[test]
     fn fail_closed_cast_type_modifiers() {
-        assert_not_supported("SELECT '1.239'::numeric(5, 2)", "a type modifier in a cast");
-        assert_not_supported(
-            "SELECT CAST('abcdef' AS varchar(3))",
-            "a type modifier in a cast",
-        );
         assert_not_supported("SELECT now()::timestamp(0)", "a type modifier in a cast");
+        assert_not_supported("SELECT 'a'::varchar(3)[]", "a type modifier in a cast");
         assert_translates("SELECT '1.5'::numeric, 'a'::varchar, 1::int[]");
+        assert_translates(
+            "SELECT '1.239'::numeric(5, 2), CAST('abcdef' AS varchar(3)), 'a'::char(3)",
+        );
     }
 
     #[test]

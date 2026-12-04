@@ -256,11 +256,12 @@ expect error {
 
 test pg-cast-names-the-length-coercion-functions {
     SELECT castsource, casttarget, castfunc, castcontext, castmethod FROM pg_cast
-    WHERE castsource = casttarget AND castsource IN (1042, 1043) ORDER BY castsource;
+    WHERE castsource = casttarget AND castsource IN (1042, 1043, 1700) ORDER BY castsource;
 }
 expect {
     1042|1042|668|i|f
     1043|1043|669|i|f
+    1700|1700|1703|i|f
 }
 
 test length-coercion-functions-cut-in-an-explicit-cast {
@@ -397,3 +398,40 @@ expect {
     ab,abc|3
 }
 
+test cast-to-varchar-with-a-length-cuts-the-text {
+    SELECT 'abcdef'::varchar(3), CAST('abcdef' AS varchar(3)), 12345::varchar(2), 'ab'::varchar(5), length('ab'::varchar(5));
+}
+expect {
+    abc|abc|12|ab|2
+}
+
+test cast-to-varchar-with-a-length-counts-characters {
+    SELECT 'ééé'::varchar(2), length('ééé'::varchar(2));
+}
+expect {
+    éé|2
+}
+
+test cast-to-bpchar-with-a-length-pads-and-cuts {
+    SELECT octet_length('ab'::char(5)), octet_length('abcdef'::char(3)), 'abcdef'::char(3)::text, 'abc'::char, 'ab'::bpchar(4)::text;
+}
+expect {
+    5|3|abc|a|ab
+}
+
+test cast-to-varchar-with-a-length-keeps-null {
+    SELECT 'x'::varchar(3) IS NOT NULL, NULL::varchar(3) IS NULL, NULL::char(3) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test cast-to-a-type-with-a-length-then-insert-into-a-column {
+    CREATE TABLE t (v varchar(5));
+    INSERT INTO t VALUES ('abcdef'::varchar(5)), ('xy'::char(3));
+    SELECT v, length(v) FROM t ORDER BY v;
+}
+expect {
+    abcde|5
+    xy|2
+}

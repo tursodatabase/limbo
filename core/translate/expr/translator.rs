@@ -1130,7 +1130,9 @@ fn emit_custom_type_cast(
     let is_domain = chain[0].is_domain;
     for type_def in chain {
         if let Some(cast) = type_def.cast() {
-            emit_conversion(program, type_def, "CAST", cast, reg, resolver)?;
+            emit_conversion_with_params(
+                program, type_def, "CAST", cast, reg, &ty_params, resolver,
+            )?;
         }
     }
     // The CAST first converts the value to the type's input type as a
