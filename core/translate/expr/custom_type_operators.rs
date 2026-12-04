@@ -907,10 +907,11 @@ impl<'a> Operand<'a> {
             _ => None,
         };
         let sqlite_type = sqlite_operand_type(expr_type.clone());
-        let may_be_integer = matches!(
-            sqlite_type,
-            ExprType::Builtin(BuiltinType::Integer | BuiltinType::Numeric | BuiltinType::Any)
-        );
+        let may_be_integer = expr_type.is_pseudo()
+            || matches!(
+                sqlite_type,
+                ExprType::Builtin(BuiltinType::Integer | BuiltinType::Numeric | BuiltinType::Any)
+            );
         let is_real = matches!(sqlite_type, ExprType::Builtin(BuiltinType::Real))
             && !matches!(expr_type, ExprType::Builtin(BuiltinType::Decimal));
         let is_blob = matches!(sqlite_type, ExprType::Builtin(BuiltinType::Blob));
@@ -931,6 +932,7 @@ impl<'a> Operand<'a> {
             (Some(ty), _) => ty.type_def.name.clone(),
             // A value whose type is only known when the statement runs, such as
             // the result of json_extract().
+            (None, ty) if ty.is_pseudo() => "value".to_string(),
             (
                 None,
                 ExprType::Builtin(BuiltinType::Any) | ExprType::Unknown | ExprType::NotKnownYet,
