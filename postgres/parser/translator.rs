@@ -7712,6 +7712,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "SMALLINT" | "INT2" => "smallint".into(),
         "BIGINT" | "INT8" => "bigint".into(),
         "UUID" => "uuid".into(),
+        "CHAR" => "char".into(),
         "DATE" => "date".into(),
         "TIME" => "time".into(),
         "TIMESTAMP" => "timestamp".into(),
@@ -7722,7 +7723,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "JSONB" => "jsonb".into(),
 
         // Parametric types — return base name + params separately
-        "VARCHAR" | "BPCHAR" | "CHAR" => {
+        "VARCHAR" | "BPCHAR" => {
             let name = if pg_type.eq_ignore_ascii_case("varchar") {
                 "varchar"
             } else {
@@ -8426,7 +8427,8 @@ fn pg_type_name_to_ast_type(
         ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         ("VARCHAR", _) => "varchar",
-        ("CHAR" | "BPCHAR", _) => "bpchar",
+        ("BPCHAR", _) => "bpchar",
+        ("CHAR", false) => "char",
         ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
         ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
@@ -9179,7 +9181,7 @@ impl ExprType {
     fn from_type_name(type_name: Option<&pg_query::protobuf::TypeName>) -> Option<Self> {
         let name = last_string(&type_name?.names)?;
         Some(match name.to_lowercase().as_str() {
-            "text" | "varchar" | "bpchar" | "char" | "name" => Self::Text,
+            "text" | "varchar" | "bpchar" | "name" => Self::Text,
             "date" => Self::Date,
             "time" => Self::Time,
             "timetz" => Self::TimeTz,
@@ -11375,7 +11377,7 @@ fn is_text_pattern(node: &pg_query::protobuf::Node) -> bool {
                 names.last().is_some_and(|name| {
                     matches!(
                         name.to_ascii_lowercase().as_str(),
-                        "text" | "varchar" | "bpchar" | "char" | "name"
+                        "text" | "varchar" | "bpchar" | "name"
                     )
                 })
             })

@@ -5,6 +5,7 @@
 
 mod boolean;
 mod bpchar;
+mod byte_char;
 mod bytea;
 mod bytea_functions;
 mod datetime;
@@ -31,6 +32,7 @@ mod varchar;
 mod vector;
 
 pub use bpchar::BpChar;
+pub(crate) use byte_char::{char_from_int4, char_input, char_text, char_to_int4};
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub(crate) use datetime::{
     date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
@@ -265,9 +267,10 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 29] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 30] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
+    (18, "char", "Z", false, 1, true, "c", "p", 1002, ",", Support::Registered(&byte_char::ByteChar), InformationSchemaFacts::None),
     (19, "name", "S", false, 64, false, "c", "p", 1003, ",", Support::Registered(&name::Name), InformationSchemaFacts::None),
     (20, "int8", "N", false, 8, true, "d", "p", 1016, ",", Support::Registered(&IntegerType::Int8), InformationSchemaFacts::Integer { precision: 64 }),
     (21, "int2", "N", false, 2, true, "s", "p", 1005, ",", Support::Registered(&IntegerType::Int2), InformationSchemaFacts::Integer { precision: 16 }),
@@ -315,9 +318,7 @@ impl BuiltInType {
 }
 
 /// FIXME(pg-catalog): These types have no row in `BUILT_IN_TYPES`, because tursopg does not have them, but `format_type` prints their names: an oid can reach it as a number. An entry goes away when its type gets a row.
-const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 3] = [
-    // FIXME(pg-catalog): "char" is not a type that tursopg has.
-    (18, FormatName::Plain("\"char\"")),
+const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 2] = [
     // FIXME(pg-catalog): time is refused as the type of a column.
     (1083, FormatName::Plain("time without time zone")),
     // FIXME(pg-catalog): interval is refused as the type of a column.
@@ -491,7 +492,7 @@ fn only_postgres_has_type(typname: &str) -> bool {
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
+const TYPES_ONLY_POSTGRES_HAS: [&str; 81] = [
     "time",
     "timetz",
     "point",
@@ -529,7 +530,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
     "xid8",
     "bit",
     "varbit",
-    "char",
     "pg_node_tree",
     "pg_ndistinct",
     "pg_dependencies",

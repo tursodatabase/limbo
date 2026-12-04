@@ -12,8 +12,8 @@ use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
 use crate::functions::{float4_text, float8_text, float_numeric_text, format_type};
 use crate::pg_type::{
-    bytea_to_int, check_oid_range, convert_float, int_to_bytea, name_input, type_input,
-    IntegerType, NumericType,
+    bytea_to_int, char_from_int4, char_text, char_to_int4, check_oid_range, convert_float,
+    int_to_bytea, name_input, type_input, IntegerType, NumericType,
 };
 use crate::pg_type::{
     date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, mac_address_text, network_text,
@@ -46,6 +46,7 @@ pub(crate) enum CastType {
     Varchar,
     BpChar,
     Name,
+    Char,
     Bool,
     Oid,
     RegClass,
@@ -84,6 +85,7 @@ impl CastType {
             Self::Varchar => "varchar",
             Self::BpChar => "bpchar",
             Self::Name => "name",
+            Self::Char => "char",
             Self::Bool => "bool",
             Self::Oid => "oid",
             Self::RegClass => "regclass",
@@ -127,6 +129,7 @@ impl CastType {
             "varchar" => Self::Varchar,
             "bpchar" => Self::BpChar,
             "name" => Self::Name,
+            "char" => Self::Char,
             "bool" => Self::Bool,
             "oid" => Self::Oid,
             "regclass" => Self::RegClass,
@@ -206,7 +209,7 @@ const CASTS: &[Cast] = &[
     cast_by(BpChar, BpChar, I, 668),
     cast_by(Varchar, Varchar, I, 669),
     cast_by(Numeric, Numeric, I, 1703),
-    cast(Name, Text, I),
+    cast_by(Name, Text, I, 406),
     cast(Text, Name, I),
     cast(Name, BpChar, A),
     cast(Name, Varchar, A),
@@ -214,10 +217,18 @@ const CASTS: &[Cast] = &[
     cast(Varchar, Name, I),
     cast(Text, BpChar, I),
     cast(Text, Varchar, I),
-    cast(BpChar, Text, I),
+    cast_by(BpChar, Text, I, 401),
     cast(BpChar, Varchar, I),
     cast(Varchar, Text, I),
     cast(Varchar, BpChar, I),
+    cast_by(Char, Text, I, 946),
+    cast_by(Char, Varchar, A, 946),
+    cast_by(Char, BpChar, A, 860),
+    cast_by(Text, Char, A, 944),
+    cast_by(Varchar, Char, A, 944),
+    cast_by(BpChar, Char, A, 944),
+    cast_by(Char, Int4, E, 77),
+    cast_by(Int4, Char, E, 78),
     cast(Varchar, RegClass, I),
     cast(Int2, Int4, I),
     cast(Int2, Int8, I),
@@ -308,6 +319,23 @@ pub(crate) fn modifier_coercion_function(ty: CastType) -> Option<&'static crate:
     crate::procs::PROCS
         .iter()
         .find(|proc| proc.oid == row.function)
+}
+
+/// Whether the implicit cast of a value of the type `oid` to text has a
+/// conversion function in `pg_cast`, so that the text is not the value that the
+/// engine holds: a bpchar loses the spaces that pad it, and a `"char"`, which
+/// the engine holds as a number, is written as its character.
+pub(crate) fn converts_to_text(oid: i64) -> bool {
+    crate::catalog::pg_type_name(oid)
+        .and_then(CastType::from_name)
+        .is_some_and(|source| {
+            CASTS.iter().any(|cast| {
+                cast.source == source
+                    && cast.target == Text
+                    && cast.context == CastContext::Implicit
+                    && cast.function != 0
+            })
+        })
 }
 
 /// The `oid` of the first row of `pg_cast`.
@@ -450,6 +478,12 @@ pub(crate) fn convert(
     }
     if let (Inet, Cidr) = (source, target) {
         return inet_to_cidr(value);
+    }
+    if let (Char, Int4) = (source, target) {
+        return char_to_int4(value);
+    }
+    if let (Value::Numeric(Numeric::Integer(number)), Int4, Char) = (value, source, target) {
+        return char_from_int4(*number);
     }
     if target.is_integer() {
         return to_integer(value, source, target);
@@ -732,6 +766,9 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         }
         (Value::Numeric(Numeric::Integer(stored)), CastType::TimestampTz) => {
             timestamptz_text(*stored).ok_or_else(timestamp_out_of_range)?
+        }
+        (Value::Numeric(Numeric::Integer(n)), CastType::Char) if u8::try_from(*n).is_ok() => {
+            char_text(*n as u8)
         }
         (Value::Numeric(Numeric::Integer(n)), _) => n.to_string(),
         (Value::Numeric(Numeric::Float(f)), CastType::Float4) => float4_text(f64::from(*f) as f32),

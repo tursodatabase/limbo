@@ -32,6 +32,14 @@ expect error {
     syntax error at or near "\("
 }
 
+test modifier-on-quoted-char-column {
+    create table t (a "char"(2))
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "char"
+}
+
 test modifier-on-date-column {
     create table t (a date(2))
 }
@@ -62,6 +70,14 @@ test modifier-on-text-in-a-cast {
 @sqlstate 42601
 expect error {
     type modifier is not allowed for type "text"
+}
+
+test modifier-on-quoted-char-in-a-cast {
+    select 'a'::"char"(2)
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "char"
 }
 
 test modifier-on-varchar-column-is-allowed {

@@ -2,7 +2,7 @@ use crate::acl::{acl_role_name, Privileges as AclPrivileges};
 use crate::catalog::{regclass_text, role_name_by_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::pg_type::{
-    built_in_type_named, lookup_type_name, regtype_text, type_input, NamedTypeKind,
+    built_in_type_named, char_text, lookup_type_name, regtype_text, type_input, NamedTypeKind,
 };
 use crate::settings::{find_parameter, Parameter, SettingScope};
 use std::collections::HashSet;
@@ -686,8 +686,11 @@ fn exec_acl_default(conn: &Connection, args: &[Register]) -> Result<Option<Strin
     }
 
     let kind_code = match args[0].get_value() {
-        Value::Text(value) => value.as_str(),
-        _ => "",
+        Value::Text(value) => value.as_str().to_string(),
+        Value::Numeric(Numeric::Integer(byte)) => {
+            u8::try_from(*byte).map(char_text).unwrap_or_default()
+        }
+        _ => String::new(),
     };
     let owner = args[1].get_value().as_int().ok_or_else(|| {
         LimboError::InvalidArgument("acldefault owner must be an OID".to_string())
