@@ -5777,8 +5777,6 @@ impl Pager {
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn free_page(&self, mut page: Option<PageRef>, page_id: usize) -> IOResultOr<()> {
         tracing::trace!("free_page(page_id={})", page_id);
-        // Number of reserved slots in trunk header (next pointer + leaf count)
-        const RESERVED_SLOTS: usize = 2;
 
         let header_ref = return_if_io!(HeaderRefMut::from_pager(self));
         let header = header_ref.borrow_mut();
@@ -5821,8 +5819,15 @@ impl Pager {
                         }
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
+                    // The header count is a value from the file. Check that the
+                    // increment fits before any change. The increment happens when
+                    // the page is added to the freelist, after the trunk checks.
+                    crate::assert_or_bail_corrupt!(
+                        header.freelist_pages.get().checked_add(1).is_some(),
+                        "freelist page count {} cannot grow",
+                        header.freelist_pages.get()
+                    );
                     page.get().overflow_cells.clear();
-                    header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();
 
@@ -5842,6 +5847,12 @@ impl Pager {
                 }
                 FreePageState::AddToTrunk { page } => {
                     let trunk_page_id = header.freelist_trunk_page.get();
+                    // As SQLite's freePage2: the trunk page number is read from the file.
+                    crate::assert_or_bail_corrupt!(
+                        trunk_page_id >= 2 && trunk_page_id <= header.database_size.get(),
+                        "freelist trunk page {trunk_page_id} is outside the database of {} pages",
+                        header.database_size.get()
+                    );
                     // Spill yield here keeps `state` at `AddToTrunk`. The
                     // subsequent writes / `unpin()` only run after we have
                     // a loaded `trunk_page`; on re-entry the pager's
@@ -5860,9 +5871,14 @@ impl Pager {
                     let number_of_leaf_pages =
                         trunk_page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
 
-                    let max_free_list_entries =
-                        (header.usable_space() / FREELIST_LEAF_PTR_SIZE) - RESERVED_SLOTS;
+                    let max_free_list_entries = freelist_trunk_capacity(header.usable_space());
 
+                    // As SQLite's freePage2: a leaf count above the capacity of a
+                    // trunk page means the trunk page is corrupt.
+                    crate::assert_or_bail_corrupt!(
+                        number_of_leaf_pages <= max_free_list_entries as u32,
+                        "freelist trunk page {trunk_page_id} has {number_of_leaf_pages} leaves, the most is {max_free_list_entries}"
+                    );
                     if number_of_leaf_pages < max_free_list_entries as u32 {
                         turso_assert!(
                             trunk_page.get().id() == trunk_page_id as usize,
@@ -5879,6 +5895,8 @@ impl Pager {
                                 + (number_of_leaf_pages as usize * FREELIST_LEAF_PTR_SIZE),
                             page_id as u32,
                         );
+                        // Cannot overflow: checked in `Start`.
+                        header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                         // Unpin page before finishing - it's added to freelist
                         page.unpin();
@@ -5903,6 +5921,8 @@ impl Pager {
                     contents.write_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT, 0);
                     // Update page 1 to point to new trunk
                     header.freelist_trunk_page = (page_id as u32).into();
+                    // Cannot overflow: checked in `Start`.
+                    header.freelist_pages = (header.freelist_pages.get() + 1).into();
                     // Unpin page before finishing - it's now a trunk page
                     page.unpin();
                     break;
@@ -6073,6 +6093,17 @@ impl Pager {
                         *state = AllocatePageState::AllocateNewPage { current_db_size };
                         continue;
                     }
+                    // As SQLite's allocateBtreePage: the trunk page number and the
+                    // page count come from the file. A trunk page exists, so the
+                    // count cannot be zero.
+                    crate::assert_or_bail_corrupt!(
+                        first_freelist_trunk_page_id >= 2 && first_freelist_trunk_page_id <= current_db_size,
+                        "freelist trunk page {first_freelist_trunk_page_id} is outside the database of {current_db_size} pages"
+                    );
+                    crate::assert_or_bail_corrupt!(
+                        header.freelist_pages.get() != 0,
+                        "freelist trunk page {first_freelist_trunk_page_id} exists but the freelist page count is 0"
+                    );
                     // Spill yield routes back through `Start`; `trunk_page.pin()`
                     // happens only after `Done`, so no double-pin.
                     let (trunk_page, c) =
@@ -6094,6 +6125,15 @@ impl Pager {
                         page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR);
                     let number_of_freelist_leaves =
                         page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
+
+                    // As SQLite's allocateBtreePage: a leaf count above the capacity of a
+                    // trunk page means the trunk page is corrupt.
+                    let max_leaves = freelist_trunk_capacity(header.usable_space());
+                    crate::assert_or_bail_corrupt!(
+                        number_of_freelist_leaves as usize <= max_leaves,
+                        "freelist trunk page {} has {number_of_freelist_leaves} leaves, the most is {max_leaves}",
+                        trunk_page.get().id()
+                    );
 
                     // There are leaf pointers on this trunk page, so we can reuse one of the pages
                     // for the allocation.
@@ -6225,7 +6265,11 @@ impl Pager {
                     return Ok(IOResult::Done(leaf_page));
                 }
                 AllocatePageState::AllocateNewPage { current_db_size } => {
-                    let mut new_db_size = *current_db_size + 1;
+                    let Some(mut new_db_size) = current_db_size.checked_add(1) else {
+                        crate::bail_corrupt_error!(
+                            "database size {current_db_size} is too large to grow"
+                        );
+                    };
 
                     // As in SQLite's allocateBtreePage, a pointer map page is only created
                     // when the file grows: if the next page is a pointer map page, it is
@@ -6511,6 +6555,12 @@ impl Pager {
     pub(crate) fn enable_encryption(&self, enable: bool) {
         self.enable_encryption.store(enable, Ordering::SeqCst);
     }
+}
+
+/// Number of leaf page numbers that fit in a freelist trunk page. The first two
+/// 4-byte slots hold the next trunk page number and the leaf count.
+fn freelist_trunk_capacity(usable_space: usize) -> usize {
+    (usable_space / FREELIST_LEAF_PTR_SIZE).saturating_sub(2)
 }
 
 /// Makes a new page `page_id` whose bytes are all zero.
