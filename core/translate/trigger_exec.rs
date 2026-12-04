@@ -132,7 +132,8 @@ struct RowParams<'a> {
 
 /// Allocates parameter indices on demand for NEW/OLD column references.
 /// Only columns actually referenced in the trigger body get assigned a parameter,
-/// reducing bind_at calls from N (total columns) to K (referenced columns).
+/// so `Insn::Program` maps K caller registers (referenced columns), not N (all
+/// columns).
 #[derive(Debug)]
 struct ParamAllocator<'a> {
     new: Option<RowParams<'a>>,
@@ -197,7 +198,7 @@ struct TriggerSubprogramContext<'a> {
 /// The parameter that stands for NEW.x or OLD.x. It carries the custom type
 /// and the collation of column x, and marks the rowid and its INTEGER PRIMARY
 /// KEY alias, which have INTEGER affinity as in SQLite. None for the rowid.
-fn variable_from_parameter_index(
+fn parameter_from_index(
     index: NonZero<usize>,
     column: Option<(&Column, Option<&ast::Type>)>,
 ) -> Expr {
@@ -208,18 +209,18 @@ fn variable_from_parameter_index(
     match column {
         Some((column, custom_type)) => {
             let collation = column_collation(column).map(|collation| collation.name());
-            Expr::Variable(ast::Variable::for_column(
+            Expr::Parameter(ast::Parameter::for_column(
                 nz,
                 custom_type.cloned(),
                 collation.as_deref(),
                 column.is_rowid_alias(),
             ))
         }
-        None => Expr::Variable(ast::Variable::for_column(nz, None, None, true)),
+        None => Expr::Parameter(ast::Parameter::for_column(nz, None, None, true)),
     }
 }
 
-/// Rewrite NEW and OLD references in trigger expressions to use Variable instructions (parameters)
+/// Rewrite NEW and OLD references in trigger expressions to use parameters
 fn rewrite_trigger_expr_for_subprogram(
     expr: &mut ast::Expr,
     ctx: &TriggerSubprogramContext,
@@ -260,7 +261,7 @@ fn rewrite_upsert_exprs_for_subprogram(
     Ok(())
 }
 
-/// Convert TriggerCmd to Stmt, rewriting NEW/OLD to Variable expressions (for subprogram compilation)
+/// Convert TriggerCmd to Stmt, rewriting NEW/OLD to parameters (for subprogram compilation)
 ///
 /// It returns the statement in a [Box] and it is not inlined, so that the frames
 /// on the recursive path of nested programs keep only the [Box] (see
@@ -424,14 +425,14 @@ fn rewrite_trigger_expr_single_for_subprogram(
                 if let Some((idx, col_def)) = ctx.table.get_column(&col) {
                     // A rowid alias column reads the rowid parameter.
                     let column = (!col_def.is_rowid_alias()).then_some(idx);
-                    *e = variable_from_parameter_index(
+                    *e = parameter_from_index(
                         param_alloc.param(row, column),
                         Some((col_def, ctx.column_types[idx].as_deref())),
                     );
                     return Ok(());
                 }
                 if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&col)) {
-                    *e = variable_from_parameter_index(param_alloc.param(row, None), None);
+                    *e = parameter_from_index(param_alloc.param(row, None), None);
                     return Ok(());
                 }
                 bail_parse_error!("no such column: {}.{}", ns, col);
@@ -494,8 +495,7 @@ fn execute_trigger_commands(
         resolver.name_of_namespace(namespace).map(ast::Name::exact)
     };
     // Parameter indices are allocated on demand during the AST rewrite.
-    // Only columns actually referenced in the trigger body get a parameter,
-    // reducing bind_at calls from N (all columns) to K (referenced columns).
+    // Only columns actually referenced in the trigger body get a parameter.
     let subprogram_ctx = TriggerSubprogramContext {
         param_alloc: RefCell::new(ParamAllocator::new(ctx)),
         table: ctx.table.clone(),
@@ -637,7 +637,7 @@ fn emit_trigger_program_call(
         std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);
 
     program.emit_insn(Insn::Program {
-        param_registers,
+        param_registers: param_registers.into(),
         program: Subprogram::PreparedProgram(built_subprogram.prepared().clone()),
         ignore_jump_target,
     });
@@ -1081,7 +1081,7 @@ fn populate_trigger_row_register_columns(
         .insert(rowid_register, RegisterColumn::rowid());
 }
 
-/// Rewrite NEW/OLD references in WHEN clause expressions (uses Register expressions, not Variable)
+/// Rewrite NEW/OLD references in WHEN clause expressions (uses Register expressions, not parameters)
 #[turso_macros::trace_stack]
 fn rewrite_trigger_expr_for_when_clause(
     expr: &mut ast::Expr,

@@ -3800,7 +3800,7 @@ impl PostgreSQLTranslator {
                     .expect("a ROW constructor has at least two values"))
             }
             Some(pg_query::protobuf::node::Node::ParamRef(param_ref)) => {
-                // $1, $2, etc. — translate to Variable("$N")
+                // $1, $2, etc. — translate to Parameter("$N")
                 let index =
                     std::num::NonZeroU32::new(param_ref.number as u32).ok_or_else(|| {
                         ParseError::sqlstate(
@@ -3809,7 +3809,7 @@ impl PostgreSQLTranslator {
                         )
                     })?;
 
-                Ok(ast::Expr::Variable(ast::Variable::indexed(index)))
+                Ok(ast::Expr::Parameter(ast::Parameter::indexed(index)))
             }
             Some(pg_query::protobuf::node::Node::BooleanTest(bt)) => {
                 use pg_query::protobuf::BoolTestType;
@@ -13598,7 +13598,7 @@ mod tests {
         assert_eq!(name.as_str(), "array_contains");
         assert_eq!(args.len(), 2);
         assert!(
-            matches!(&*args[0], ast::Expr::Variable(_)),
+            matches!(&*args[0], ast::Expr::Parameter(_)),
             "array argument must come first, got: {:?}",
             args[0]
         );

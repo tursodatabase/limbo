@@ -95,7 +95,6 @@ use std::any::Any;
 use std::str::FromStr;
 use std::{
     cell::Cell,
-    num::NonZero,
     sync::{atomic::Ordering, Arc},
 };
 use turso_macros::turso_debug_assert;
@@ -6232,14 +6231,6 @@ pub fn op_program(
                         (false, None, None)
                     };
 
-                // Copy parameter values from parent registers into the subprogram's parameters.
-                for (param_idx, &parent_reg) in param_registers.iter().enumerate() {
-                    let value = state.registers[parent_reg].get_value().clone();
-                    let param_index = NonZero::<usize>::new(param_idx + 1)
-                        .expect("param_idx + 1 should be non-zero");
-                    statement.bind_at(param_index, value)?;
-                }
-
                 // Move the parent statement's immediate FK violation counter
                 // into the subprogram so FK actions and triggers decrement and
                 // increment the same statement counter as SQLite's Vdbe.
@@ -6274,7 +6265,10 @@ pub fn op_program(
                         .get_or_insert_with(|| StatementTimes::new(now, connection));
                     statement.set_statement_times(times);
                     statement.set_query_deadline(state.query_deadline);
-                    let res = statement.step_subprogram();
+                    let res = statement.step_subprogram_with_caller_registers(
+                        &mut state.registers,
+                        param_registers,
+                    );
                     match res {
                         Ok(step_result) => match step_result {
                             StepResult::Done => break,
@@ -16215,6 +16209,24 @@ pub fn op_variable(
     state
         .registers
         .set_value(*dest, state.get_parameter(*index));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub fn op_param(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(Param { index, dest }, insn);
+    let value = state
+        .caller
+        .as_ref()
+        .expect("only a subprogram has a Param opcode, and its caller lends its registers")
+        .parameter(*index);
+    state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

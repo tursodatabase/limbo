@@ -1661,7 +1661,7 @@ fn not_valid_in_schema(
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
             crate::bail_parse_error!("subqueries prohibited in {place}")
         }
-        Expr::Variable(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
+        Expr::Parameter(_) => crate::bail_parse_error!("parameters prohibited in {place}"),
         Expr::Literal(
             ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp,
         ) if deterministic_only => {
@@ -2850,7 +2850,7 @@ pub(super) fn resolve_typedef_from_column(
             database: _database,
             is_rowid_alias: _is_rowid_alias,
         } => resolve_column_type_str(*table, *column, referenced_tables, resolver)?,
-        ast::Expr::Variable(var) => var.custom_type.as_ref()?.name.clone(),
+        ast::Expr::Parameter(parameter) => parameter.custom_type()?.name.clone(),
         _ => return None,
     };
     let td = resolver.schema().get_type_def_unchecked(&ty_str)?;

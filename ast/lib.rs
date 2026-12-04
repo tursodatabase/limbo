@@ -696,8 +696,9 @@ pub enum Expr {
     Subquery(Box<Select>),
     /// Unary expression
     Unary(UnaryOperator, Box<Expr>),
-    /// Parameters
-    Variable(Variable),
+    /// A parameter: a value that the statement gets from outside, such as
+    /// `?1` or `:name`, or a NEW or OLD column in a trigger body.
+    Parameter(Parameter),
     /// Subqueries from e.g. the WHERE clause are planned separately
     /// and their results will be placed in registers or in an ephemeral index
     /// pointed to by this type.
@@ -740,37 +741,49 @@ impl Default for Expr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Variable {
+pub struct Parameter {
     pub index: NonZeroU32,
-    pub name: Option<Box<str>>,
-    /// The custom type of the decoded column value this parameter holds: a
-    /// trigger's NEW and OLD columns in its body.
-    pub custom_type: Option<Box<Type>>,
-    /// Collation of the source column, if the variable stands for a column
-    /// (trigger NEW/OLD rewrite). Comparisons of the variable use it like
-    /// they use a column's collation.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub col_collation: Option<Box<str>>,
-    /// True if the variable holds a rowid, such as a trigger's OLD.rowid, or
-    /// NEW.id when id is the INTEGER PRIMARY KEY. Like a rowid column, it has
-    /// INTEGER affinity.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub is_rowid: bool,
-    /// True for an explicit `?N` marker. Numbered markers carry no allocated
-    /// name; their "?N" spelling is derived from the index on demand.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub numbered: bool,
+    pub kind: ParameterKind,
 }
 
-impl Variable {
+/// The kind of a [Parameter]. Each kind keeps only the data that it uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ParameterKind {
+    /// A bare `?` marker.
+    Anonymous,
+    /// An explicit `?N` marker. It keeps no name: its "?N" name comes from
+    /// the index.
+    Numbered,
+    /// A named marker, such as `:x`, `@x` or `$x`. The name is all of the
+    /// marker, with its `:`, `@` or `$` character.
+    Named(Box<str>),
+    /// A column of the row of the caller of a subprogram: a trigger's NEW or
+    /// OLD column, or a key of the parent row in a foreign key action. A
+    /// parser does not make this kind.
+    ///
+    /// The value is in a register of the caller, and the Param opcode reads
+    /// it. A statement binds the parameters of the other kinds, and the
+    /// Variable opcode reads them.
+    CallerColumn {
+        /// The custom type of the decoded column value.
+        custom_type: Option<Box<Type>>,
+        /// The collation of the column. Comparisons of the parameter use it
+        /// like they use a column's collation.
+        collation: Option<Box<str>>,
+        /// True if the parameter holds a rowid, such as a trigger's
+        /// OLD.rowid, or NEW.id when id is the INTEGER PRIMARY KEY. Like a
+        /// rowid column, it has INTEGER affinity.
+        is_rowid: bool,
+    },
+}
+
+impl Parameter {
+    /// A bare `?` marker.
     pub fn indexed(index: NonZeroU32) -> Self {
         Self {
             index,
-            name: None,
-            custom_type: None,
-            col_collation: None,
-            is_rowid: false,
-            numbered: false,
+            kind: ParameterKind::Anonymous,
         }
     }
 
@@ -778,48 +791,59 @@ impl Variable {
     pub fn numbered(index: NonZeroU32) -> Self {
         Self {
             index,
-            name: None,
-            custom_type: None,
-            col_collation: None,
-            is_rowid: false,
-            numbered: true,
+            kind: ParameterKind::Numbered,
         }
     }
 
-    /// A variable that stands for a column with the given custom type and
-    /// collation, or for the rowid when `is_rowid` is true.
+    /// A parameter that stands for a column of the caller of a subprogram,
+    /// with the given custom type and collation, or for the rowid when
+    /// `is_rowid` is true.
     pub fn for_column(
         index: NonZeroU32,
         custom_type: Option<Type>,
-        col_collation: Option<&str>,
+        collation: Option<&str>,
         is_rowid: bool,
     ) -> Self {
         Self {
             index,
-            name: None,
-            custom_type: custom_type.map(Box::new),
-            col_collation: col_collation.map(Into::into),
-            is_rowid,
-            numbered: false,
+            kind: ParameterKind::CallerColumn {
+                custom_type: custom_type.map(Box::new),
+                collation: collation.map(Into::into),
+                is_rowid,
+            },
         }
     }
 
     pub fn named(name: impl Into<Box<str>>, index: NonZeroU32) -> Self {
         Self {
             index,
-            name: Some(name.into()),
-            custom_type: None,
-            col_collation: None,
-            is_rowid: false,
-            numbered: false,
+            kind: ParameterKind::Named(name.into()),
         }
     }
 
     /// True for positional parameters — a bare `?` or an explicit `?N` —
-    /// and false for named ones (`:x`, `@x`, `$x`). Positional markers
-    /// carry no allocated name.
+    /// and false for the other kinds.
     pub fn is_positional(&self) -> bool {
-        self.name.is_none()
+        match self.kind {
+            ParameterKind::Anonymous | ParameterKind::Numbered => true,
+            ParameterKind::Named(_) | ParameterKind::CallerColumn { .. } => false,
+        }
+    }
+
+    /// The custom type of the column that the parameter stands for, if any.
+    pub fn custom_type(&self) -> Option<&Type> {
+        match &self.kind {
+            ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+        }
+    }
+
+    /// The collation of the column that the parameter stands for, if any.
+    pub fn collation(&self) -> Option<&str> {
+        match &self.kind {
+            ParameterKind::CallerColumn { collation, .. } => collation.as_deref(),
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+        }
     }
 }
 

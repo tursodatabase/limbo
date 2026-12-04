@@ -1005,7 +1005,7 @@ fn wrapper_reads_only_aggregate(result_expr: &Expr, aggregate: &Expr) -> Result<
             && matches!(
                 expr,
                 Expr::Literal(..)
-                    | Expr::Variable(..)
+                    | Expr::Parameter(..)
                     | Expr::FunctionCall { .. }
                     | Expr::Binary(..)
                     | Expr::Unary(..)
@@ -4324,7 +4324,7 @@ impl Optimizable for ast::Expr {
             Expr::Unary(_, expr) => {
                 !runs_custom_type_function(self, types) && expr.is_nonnull(properties, types)
             }
-            Expr::Variable(..) => false,
+            Expr::Parameter(..) => false,
             Expr::Register { .. } => false, // Register values can be null
             Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => false,
@@ -4425,7 +4425,7 @@ impl Optimizable for ast::Expr {
             Expr::Raise(_, expr) => expr.as_ref().is_none_or(|expr| expr.is_constant(resolver)),
             Expr::Subquery(_) => false,
             Expr::Unary(_, expr) => expr.is_constant(resolver),
-            Expr::Variable(_) => true,
+            Expr::Parameter(_) => true,
             Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => false,
             Expr::Default => true,
             Expr::Array { .. } | Expr::Subscript { .. } => {

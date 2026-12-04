@@ -527,7 +527,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::AggregateOfEnclosingQuery { .. }
         | Expr::RowId { .. }
         | Expr::Unary(..)
-        | Expr::Variable(_) => 1,
+        | Expr::Parameter(_) => 1,
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
