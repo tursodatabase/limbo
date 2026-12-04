@@ -733,31 +733,6 @@ impl TypeDef {
         sql: String,
     ) -> crate::Result<Self> {
         Ok(match body {
-            ast::CreateTypeBody::CustomType {
-                params,
-                base,
-                encode,
-                coerce,
-                operators,
-                default,
-            } => {
-                // CREATE TYPE checks where type parameters are used. A type
-                // already stored by an earlier version is loaded unchecked, so
-                // the database still opens and DROP TYPE can remove it.
-                let user_type = UserType {
-                    name: type_name.to_string(),
-                    params: params.clone(),
-                    base: base.clone(),
-                    encode: encode.clone(),
-                    coerce: coerce.clone(),
-                    operators: operators.clone(),
-                    default: default.clone(),
-                    ordering: None,
-                    enum_values: None,
-                    enum_identity: None,
-                };
-                Self::from_type(&user_type, false, None, sql)
-            }
             ast::CreateTypeBody::Enum { labels, identity } => {
                 let values = crate::types::resolve_enum_values(labels)?;
                 let identity =
@@ -967,36 +942,6 @@ impl TypeDef {
     pub fn to_sql(&self) -> &str {
         &self.sql
     }
-}
-
-/// The type parameters, such as numeric's precision and scale, limit what a
-/// column may store, so only COERCE may read them. ENCODE also converts index
-/// seek keys and operator arguments, which are compared and never limited: on a
-/// numeric(10,2) column `n = 3.504` matches no row instead of matching 3.50.
-pub(crate) fn check_type_param_use(
-    params: &[ast::TypeParam],
-    encode: &Option<Box<ast::Expr>>,
-) -> crate::Result<()> {
-    let type_params: std::vec::Vec<String> = params
-        .iter()
-        .map(|p| normalize_ident(&p.name))
-        .filter(|name| name != "value")
-        .collect();
-    let Some(expr) = encode else {
-        return Ok(());
-    };
-    walk_expr(expr, &mut |e| {
-        if let Expr::Id(name) | Expr::Name(name) = e {
-            let name = normalize_ident(name.as_str());
-            if type_params.contains(&name) {
-                return Err(crate::LimboError::ParseError(format!(
-                    "ENCODE cannot use type parameter \"{name}\": only COERCE can"
-                )));
-            }
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(())
 }
 
 /// A view the loader met, before it is built: its namespace,
@@ -9559,18 +9504,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "kinds of type price were read before they were worked out")]
     fn reading_the_kind_of_a_type_not_yet_worked_out_panics() {
-        // CREATE TYPE price(value any) BASE text ENCODE value
-        let value = || Box::new(Expr::Id(Name::exact("value".to_string())));
-        let body = ast::CreateTypeBody::CustomType {
-            params: std::vec![ast::TypeParam {
-                name: "value".to_string(),
-                ty: Some("any".to_string()),
+        let body = ast::CreateTypeBody::Enum {
+            labels: std::vec![ast::EnumLabel {
+                label: "cheap".to_string(),
+                id: Some(1),
             }],
-            base: "text".to_string(),
-            encode: Some(value()),
-            coerce: None,
-            operators: std::vec![],
-            default: None,
+            identity: Some(1),
         };
         let price = TypeDef::from_create_type(
             &crate::type_ordering::EnumRanks::default(),

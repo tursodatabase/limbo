@@ -2042,7 +2042,7 @@ fn the_catalog_gets_new_and_dropped_types_and_domains() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100")
+    conn.execute("CREATE TYPE cents AS ENUM ('a', 'b')")
         .unwrap();
     conn.execute("CREATE DOMAIN positive AS integer CHECK (value > 0)")
         .unwrap();
