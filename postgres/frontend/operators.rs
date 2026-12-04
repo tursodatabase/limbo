@@ -16,7 +16,7 @@ use turso_core::dialect::{
 use turso_core::types::Type as _;
 use turso_core::Result;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
@@ -1143,7 +1143,7 @@ pub(crate) fn is_string_operand(operand: &OperandType) -> bool {
 /// already, and when the engine decides.
 ///
 /// FIXME(registered-types): The number types are decided by `common_float_type`, and any
-/// other common type is found only when an input is of a registered string type. The engine
+/// other common type is found only when an input is of a registered type. The engine
 /// types an integer or a decimal that has no registered type as one of its own types, which stands for
 /// several of PostgreSQL's, so the common type of such inputs is left to the engine. A
 /// type for each value replaces this.
@@ -1154,12 +1154,11 @@ pub(crate) fn common_type_name(
     if let Some(float) = common_float_type(operands) {
         return Ok(Some(float));
     }
+    refuse_enum_next_to_another_type(construct, operands)?;
     let Some(types) = checked_operand_types(operands) else {
         return Ok(None);
     };
-    let is_registered_string =
-        |ty: &Checked| ty.engine.is_none() && pg_type_category(ty.oid) == Some("S");
-    if !types.iter().flatten().any(is_registered_string) {
+    if !types.iter().flatten().any(|ty| ty.engine.is_none()) {
         return Ok(None);
     }
     let oids: Vec<Option<i64>> = types
@@ -1181,10 +1180,72 @@ pub(crate) fn common_type_name(
         }
         Err(_) => return Ok(None),
     };
-    if types.iter().flatten().all(|ty| ty.oid == chosen) {
+    let has_literal = operands
+        .iter()
+        .any(|operand| matches!(operand, OperandType::StringLiteral(_)));
+    let literal_needs_type = has_literal && pg_type_category(chosen) != Some("S");
+    if types.iter().flatten().all(|ty| ty.oid == chosen) && !literal_needs_type {
         return Ok(None);
     }
+    let all_registered = types.iter().flatten().all(|ty| ty.engine.is_none());
+    if let Some(unconvertible) = types
+        .iter()
+        .flatten()
+        .find(|ty| all_registered && !implicitly_casts(ty.oid, chosen))
+    {
+        return Err(sqlstate_error(
+            SQLSTATE_CANNOT_COERCE,
+            format!(
+                "{construct} could not convert type {} to {}",
+                format_type(unconvertible.oid, None),
+                format_type(chosen, None)
+            ),
+            None,
+        ));
+    }
     Ok(pg_type_name(chosen))
+}
+
+/// Fails as `select_common_type` does when an input is an enum and another
+/// input, that is not a literal or a parameter, is not the same enum: an enum
+/// has no type in common with another type.
+fn refuse_enum_next_to_another_type(construct: &str, operands: &[OperandType]) -> Result<()> {
+    let Some(first) = operands.iter().find(|operand| {
+        !matches!(
+            operand,
+            OperandType::StringLiteral(_) | OperandType::Untyped
+        )
+    }) else {
+        return Ok(());
+    };
+    let is_enum = |operand: &OperandType| matches!(operand, OperandType::Enum(_));
+    if !operands.iter().any(is_enum) {
+        return Ok(());
+    }
+    let same_enum = |other: &OperandType| match (first, other) {
+        (OperandType::Enum(a), OperandType::Enum(b)) => {
+            a.array_dimensions == 0 && a.name.eq_ignore_ascii_case(&b.name)
+        }
+        _ => false,
+    };
+    let mismatch = operands.iter().find(|other| {
+        !matches!(
+            other,
+            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+        ) && !same_enum(other)
+    });
+    match mismatch {
+        Some(other) => Err(sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "{construct} types {} and {} cannot be matched",
+                operand_type_name(first),
+                operand_type_name(other)
+            ),
+            None,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// FIXME(pg-catalog): This finds the common type only when it is a float4 or a float8 and an operand is of a registered float type. The common type of any other operands is left to the engine. The implicit casts of pg_cast and the categories of pg_type decide it for every type.
