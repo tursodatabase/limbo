@@ -56,7 +56,9 @@ use tracing::{instrument, Level};
 
 use super::pager::PageRef;
 pub use super::pager::{PageContent, PageInner};
-use super::wal::{OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime};
+use super::wal::{
+    OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime, WalSyncGate,
+};
 use crate::error::LimboError;
 use crate::fast_lock::SpinLock;
 use crate::io::{start_in_group, Buffer, Completion, CompletionGroup, FileSyncType, ReadComplete};
@@ -1577,6 +1579,7 @@ impl BuildSharedWal {
                 )),
                 checkpoint_frame_cap: SpinLock::new(None),
                 sync_failed: AtomicBool::new(false),
+                sync_gate: SpinLock::new(WalSyncGate::default()),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },

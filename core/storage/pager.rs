@@ -6,7 +6,7 @@ use crate::io::FileSyncType;
 use crate::io::WriteBatch;
 use crate::storage::btree::PinGuard;
 use crate::storage::subjournal::Subjournal;
-use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
+use crate::storage::wal::{wait_for_wal_sync, CheckpointLockSource, PreparedFrames, WalSync};
 use crate::storage::{
     buffer_pool::BufferPool,
     database::DatabaseStorage,
@@ -1428,7 +1428,7 @@ impl CommitExecutor<'_> {
                     None => Submitted::Ready(EffectResult::Ok),
                 })
             }
-            Effect::SyncHeader => Ok(Submitted::Pending(
+            Effect::SyncHeader => Ok(Self::submitted_sync(
                 self.wal.sync_wal_header(pager.get_sync_type())?,
             )),
             Effect::ReadDbSize => Ok(match pager.with_header(|h| h.database_size)? {
@@ -1441,7 +1441,7 @@ impl CommitExecutor<'_> {
             Effect::WriteFrames { range, db_size } => {
                 Ok(Submitted::Pending(self.write_frames(range, db_size)?))
             }
-            Effect::SyncWal => Ok(Submitted::Pending(
+            Effect::SyncWal => Ok(Self::submitted_sync(
                 self.wal.sync_keep_dirty(pager.get_sync_type())?,
             )),
             Effect::MarkPagesClean { .. } => {
@@ -1473,6 +1473,15 @@ impl CommitExecutor<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// While another WAL fsync is in flight, the shell waits for it and then
+    /// submits the fsync again.
+    fn submitted_sync(sync: WalSync) -> Submitted {
+        match sync {
+            WalSync::Started(c) => Submitted::Pending(c),
+            WalSync::Busy(wait) => Submitted::Poll(IOCompletions(wait)),
         }
     }
 
@@ -5501,8 +5510,7 @@ impl Pager {
                 ));
             };
             // fsync the wal syncronously before beginning checkpoint
-            let c = wal.sync(self.get_sync_type())?;
-            self.io.wait_for_completion(c)?;
+            wait_for_wal_sync(self.io.as_ref(), || wal.sync(self.get_sync_type()))?;
         }
         if allowed_auto_actions.contains(WalAutoActions::Checkpoint) {
             while let Err(LimboError::Busy) = self.blocking_checkpoint(

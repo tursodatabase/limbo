@@ -622,6 +622,13 @@ trait WalCoordination: Debug + Send + Sync {
     /// Report whether a WAL fsync failed in this process.
     fn sync_failed(&self) -> bool;
 
+    /// Take the WAL fsync gate of this process. If another WAL fsync holds
+    /// it, return a completion that finishes when the gate is released.
+    fn try_acquire_sync_gate(&self) -> std::result::Result<(), Completion>;
+
+    /// Release the WAL fsync gate and wake the connections that wait for it.
+    fn release_sync_gate(&self);
+
     /// Record a newly appended frame in the backend's page-to-frame lookup state.
     fn cache_frame(&self, page_id: u64, frame_id: u64);
 
@@ -637,6 +644,30 @@ trait WalCoordination: Debug + Send + Sync {
     #[cfg(test)]
     fn open_mode_name(&self) -> Option<&'static str> {
         None
+    }
+}
+
+/// The result of a request for a WAL fsync.
+#[derive(Debug, Clone)]
+pub enum WalSync {
+    /// The fsync started or failed. Its result is in this completion.
+    Started(Completion),
+    /// Another WAL fsync of this process is in flight. Wait for this
+    /// completion, then request the fsync again.
+    Busy(Completion),
+}
+
+/// Requests a WAL fsync with `request` and blocks until it finishes. While
+/// another WAL fsync is in flight, waits for it and requests again.
+pub(crate) fn wait_for_wal_sync(
+    io: &dyn IO,
+    mut request: impl FnMut() -> Result<WalSync>,
+) -> Result<()> {
+    loop {
+        match request()? {
+            WalSync::Started(c) => return io.wait_for_completion(c),
+            WalSync::Busy(wait) => io.wait_for_completion(wait)?,
+        }
     }
 }
 
@@ -732,12 +763,12 @@ pub trait Wal: Debug + Send + Sync {
     /// Most of the time this method will return Ok(None)
     fn prepare_wal_start(&self, page_sz: PageSize) -> Result<Option<Completion>>;
 
-    fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<Completion>;
+    fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<WalSync>;
 
     /// Fsync the WAL header. Unlike `prepare_wal_finish`, a successful fsync
     /// does not mark the WAL initialized: the caller does it with
     /// `mark_wal_initialized` when it reads the result.
-    fn sync_wal_header(&self, sync_type: FileSyncType) -> Result<Completion>;
+    fn sync_wal_header(&self, sync_type: FileSyncType) -> Result<WalSync>;
 
     /// Whether the WAL header has been written and synced.
     fn wal_is_initialized(&self) -> bool;
@@ -787,10 +818,10 @@ pub trait Wal: Debug + Send + Sync {
         sync_type: FileSyncType,
     ) -> Result<Option<Completion>>;
     fn publish_backfill(&self, max_frame: u64);
-    fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
+    fn sync(&self, sync_type: FileSyncType) -> Result<WalSync>;
     /// Fsync the WAL. Unlike `sync`, a successful fsync does not mark the WAL
     /// clean: the caller does it with `clear_dirty` when it reads the result.
-    fn sync_keep_dirty(&self, sync_type: FileSyncType) -> Result<Completion>;
+    fn sync_keep_dirty(&self, sync_type: FileSyncType) -> Result<WalSync>;
     /// Mark the WAL clean: a successful fsync covered all appended frames.
     fn clear_dirty(&self);
     fn is_syncing(&self) -> bool;
@@ -1389,6 +1420,31 @@ impl WalCoordination for InProcessWalCoordination {
             .runtime
             .sync_failed
             .load(Ordering::Acquire)
+    }
+
+    fn try_acquire_sync_gate(&self) -> std::result::Result<(), Completion> {
+        let shared = self.shared.read();
+        let mut gate = shared.runtime.sync_gate.lock();
+        if !gate.held {
+            gate.held = true;
+            return Ok(());
+        }
+        let wait = Completion::new_wait();
+        gate.waiters.push(wait.clone());
+        Err(wait)
+    }
+
+    fn release_sync_gate(&self) {
+        let waiters = {
+            let shared = self.shared.read();
+            let mut gate = shared.runtime.sync_gate.lock();
+            turso_assert!(gate.held, "released a WAL fsync gate that is not held");
+            gate.held = false;
+            std::mem::take(&mut gate.waiters)
+        };
+        for wait in waiters {
+            wait.complete(0);
+        }
     }
 
     // Unit tests seed the frame cache with arbitrary frames, so the
@@ -2541,6 +2597,14 @@ impl WalCoordination for ShmWalCoordination {
         self.fallback.sync_failed()
     }
 
+    fn try_acquire_sync_gate(&self) -> std::result::Result<(), Completion> {
+        self.fallback.try_acquire_sync_gate()
+    }
+
+    fn release_sync_gate(&self) {
+        self.fallback.release_sync_gate();
+    }
+
     fn cache_frame(&self, page_id: u64, frame_id: u64) {
         self.fallback.cache_frame(page_id, frame_id);
         self.authority.record_frame(page_id, frame_id);
@@ -3095,8 +3159,18 @@ pub struct WalSharedRuntime {
     pub checkpoint_frame_cap: SpinLock<Option<CheckpointFrameCap>>,
     /// Set when a WAL fsync fails in this process. After that, every WAL fsync fails.
     pub sync_failed: AtomicBool,
+    /// Lets one WAL fsync of this process run at a time. See [`WalFile::sync_wal_file`].
+    pub sync_gate: SpinLock<WalSyncGate>,
     #[cfg(test)]
     pub(crate) frames_compared: AtomicU64,
+}
+
+/// The state of the WAL fsync gate of one process.
+#[derive(Default)]
+pub struct WalSyncGate {
+    held: bool,
+    /// Completions to finish when the gate is released.
+    waiters: Vec<Completion>,
 }
 
 impl WalSharedRuntime {
@@ -4341,12 +4415,12 @@ impl Wal for WalFile {
     }
 
     #[instrument(err, skip_all, level = Level::DEBUG)]
-    fn sync(&self, sync_type: FileSyncType) -> Result<Completion> {
+    fn sync(&self, sync_type: FileSyncType) -> Result<WalSync> {
         self.start_sync(sync_type, true)
     }
 
     #[instrument(err, skip_all, level = Level::DEBUG)]
-    fn sync_keep_dirty(&self, sync_type: FileSyncType) -> Result<Completion> {
+    fn sync_keep_dirty(&self, sync_type: FileSyncType) -> Result<WalSync> {
         self.start_sync(sync_type, false)
     }
 
@@ -4651,10 +4725,10 @@ impl Wal for WalFile {
         verify = "full",
         parent = "wal_protocol_correctness"
     )]
-    fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<Completion> {
+    fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<WalSync> {
         let file = self.coordination.wal_file()?;
         let coordination = self.coordination.clone();
-        let c = self.sync_wal_file(
+        self.sync_wal_file(
             &file,
             Completion::new_sync(move |res| {
                 // Only mark the WAL header durable once its sync has actually
@@ -4667,11 +4741,10 @@ impl Wal for WalFile {
                 }
             }),
             sync_type,
-        )?;
-        Ok(c)
+        )
     }
 
-    fn sync_wal_header(&self, sync_type: FileSyncType) -> Result<Completion> {
+    fn sync_wal_header(&self, sync_type: FileSyncType) -> Result<WalSync> {
         let file = self.coordination.wal_file()?;
         let coordination = self.coordination.clone();
         self.sync_wal_file(
@@ -4890,7 +4963,7 @@ impl Wal for WalFile {
 }
 
 impl WalFile {
-    fn start_sync(&self, sync_type: FileSyncType, clear_dirty: bool) -> Result<Completion> {
+    fn start_sync(&self, sync_type: FileSyncType, clear_dirty: bool) -> Result<WalSync> {
         tracing::debug!("wal_sync");
         let syncing = self.syncing.clone();
         let dirty = self.dirty.clone();
@@ -4907,7 +4980,12 @@ impl WalFile {
         });
         let file = self.coordination.wal_file()?;
         self.syncing.store(true, Ordering::Release);
-        self.sync_wal_file(&file, completion, sync_type)
+        let sync = self.sync_wal_file(&file, completion, sync_type);
+        // The completion callback does not run when the fsync did not start.
+        if !matches!(sync, Ok(WalSync::Started(_))) {
+            self.syncing.store(false, Ordering::Release);
+        }
+        sync
     }
 
     #[cfg(host_shared_wal)]
@@ -5051,9 +5129,7 @@ impl WalFile {
             return Ok(());
         };
         self.io.wait_for_completion(c)?;
-        let c = self.prepare_wal_finish(sync_type)?;
-        self.io.wait_for_completion(c)?;
-        Ok(())
+        wait_for_wal_sync(self.io.as_ref(), || self.prepare_wal_finish(sync_type))
     }
 
     #[aristo::intent("Checkpoint backfill copies a log frame into the main database file only after that frame is durable in the log, so a crash can never recover a database torn between persisted backfill pages and dropped log frames", id = "aristos:wal_checkpoint_backfill_crash_atomic", verify = "full", parent = "wal_protocol_correctness")]
@@ -5181,11 +5257,15 @@ impl WalFile {
                 // the backfill could persist some DB pages while recovery
                 // drops the unsynced WAL tail — a torn database that matches
                 // no committed prefix.
-                CheckpointState::SyncWal => {
-                    let c = self.sync(pager.get_sync_type())?;
-                    self.ongoing_checkpoint.write().state = CheckpointState::Processing;
-                    io_yield_one!(c);
-                }
+                CheckpointState::SyncWal => match self.sync(pager.get_sync_type())? {
+                    WalSync::Started(c) => {
+                        self.ongoing_checkpoint.write().state = CheckpointState::Processing;
+                        io_yield_one!(c);
+                    }
+                    WalSync::Busy(wait) => {
+                        io_yield_one!(wait);
+                    }
+                },
                 // For locality, reading is ordered by frame ID, and writing ordered by page ID.
                 // the more consecutive page ID's that we submit together, the fewer overall
                 // write/writev syscalls made. All I/O during checkpointing is now in a single step
@@ -5504,7 +5584,7 @@ impl WalFile {
             io_yield_one!(c);
         } else if !result.wal_sync_sent {
             let coordination = self.coordination.clone();
-            let c = self.sync_wal_file(
+            let sync = self.sync_wal_file(
                 &file,
                 Completion::new_sync(move |res| {
                     if let Err(err) = res {
@@ -5516,27 +5596,77 @@ impl WalFile {
                 }),
                 sync_type,
             )?;
-            result.wal_sync_sent = true;
-            io_yield_one!(c);
+            match sync {
+                WalSync::Started(c) => {
+                    result.wal_sync_sent = true;
+                    io_yield_one!(c);
+                }
+                WalSync::Busy(wait) => {
+                    io_yield_one!(wait);
+                }
+            }
         }
         Ok(IOResult::Done(()))
     }
 
     /// Syncs the WAL file, or fails `c` without a sync if an earlier WAL fsync failed.
+    /// Returns [`WalSync::Busy`] and does not use `c` while another WAL fsync of this
+    /// process is in flight.
+    ///
+    /// Linux reports a writeback error of a file to one fsync only. If two WAL fsyncs
+    /// were in flight together, one could get the error and the other could return Ok
+    /// for frames that the kernel dropped. Thus one WAL fsync runs at a time, and each
+    /// one starts only after the result of the previous one is recorded.
     fn sync_wal_file(
         &self,
         file: &Arc<dyn File>,
         c: Completion,
         sync_type: FileSyncType,
-    ) -> Result<Completion> {
+    ) -> Result<WalSync> {
+        if let Err(wait) = self.coordination.try_acquire_sync_gate() {
+            return Ok(WalSync::Busy(wait));
+        }
         // A failed fsync can drop the dirty pages and mark them clean, so a later
         // successful fsync does not prove that the data is on disk. Fail every WAL fsync
         // until the database is opened again and recovered from the file.
         if self.coordination.sync_failed() {
+            self.coordination.release_sync_gate();
             c.error(CompletionError::IOError(std::io::ErrorKind::Other, "sync"));
-            return Ok(c);
+            return Ok(WalSync::Started(c));
         }
-        file.sync(c, sync_type)
+        // The IO layer finishes `inner` only when the fsync ends, so the gate is held
+        // until then even if the caller aborts `c`.
+        // `released` makes sure that the gate is released once. A backend can return
+        // an error from `sync` and still run the fsync later (io_uring keeps the SQE
+        // queued when the submit fails), so both the error path below and `inner`
+        // can try to release the gate.
+        let released = Arc::new(AtomicBool::new(false));
+        let coordination = self.coordination.clone();
+        let outer = c.clone();
+        let inner_released = released.clone();
+        let inner = Completion::new_sync(move |res| {
+            if res.is_err() {
+                coordination.mark_sync_failed();
+            }
+            if !inner_released.swap(true, Ordering::AcqRel) {
+                coordination.release_sync_gate();
+            }
+            match res {
+                Ok(n) => outer.complete(n),
+                Err(err) => outer.error(err),
+            }
+        });
+        if let Err(err) = file.sync(inner, sync_type) {
+            // An fsync that returns an error is a failed fsync. The poison is set
+            // before the gate is released, so a WAL fsync that takes the gate later
+            // fails without a sync, even if this fsync still runs.
+            self.coordination.mark_sync_failed();
+            if !released.swap(true, Ordering::AcqRel) {
+                self.coordination.release_sync_gate();
+            }
+            return Err(err);
+        }
+        Ok(WalSync::Started(c))
     }
 
     fn apply_restart_snapshot(&self, snapshot: WalSnapshot) {
@@ -6072,6 +6202,7 @@ impl WalFileShared {
                 )),
                 checkpoint_frame_cap: SpinLock::new(None),
                 sync_failed: AtomicBool::new(false),
+                sync_gate: SpinLock::new(WalSyncGate::default()),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -6156,6 +6287,7 @@ impl WalFileShared {
                 )),
                 checkpoint_frame_cap: SpinLock::new(None),
                 sync_failed: AtomicBool::new(false),
+                sync_gate: SpinLock::new(WalSyncGate::default()),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -6201,6 +6333,7 @@ impl WalFileShared {
                 )),
                 checkpoint_frame_cap: SpinLock::new(None),
                 sync_failed: AtomicBool::new(false),
+                sync_gate: SpinLock::new(WalSyncGate::default()),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -6754,6 +6887,407 @@ pub mod test {
         assert!(commit.is_err(), "commit succeeded after a failed WAL fsync");
     }
 
+    /// A WAL file whose `sync` returns Err and does not finish the completion,
+    /// like `UnixFile::sync` when fsync fails.
+    struct SyncReturnsErrFile {
+        inner: Arc<dyn File>,
+        fail_next_sync: crate::sync::atomic::AtomicBool,
+        err_then_finish_next_sync: crate::sync::atomic::AtomicBool,
+        late_sync: std::sync::Mutex<Option<Completion>>,
+    }
+
+    impl File for SyncReturnsErrFile {
+        fn lock_file(&self, exclusive: bool) -> crate::Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+
+        fn unlock_file(&self) -> crate::Result<()> {
+            self.inner.unlock_file()
+        }
+
+        fn pread(&self, pos: u64, c: Completion) -> crate::Result<Completion> {
+            self.inner.pread(pos, c)
+        }
+
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<Buffer>,
+            c: Completion,
+        ) -> crate::Result<Completion> {
+            self.inner.pwrite(pos, buffer, c)
+        }
+
+        fn sync(
+            &self,
+            c: Completion,
+            sync_type: crate::io::FileSyncType,
+        ) -> crate::Result<Completion> {
+            if self.fail_next_sync.swap(false, Ordering::AcqRel) {
+                return Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "sync",
+                )));
+            }
+            if self.err_then_finish_next_sync.swap(false, Ordering::AcqRel) {
+                // Like io_uring when the submit fails: the sync stays queued and
+                // finishes later.
+                *self.late_sync.lock().unwrap() = Some(c);
+                return Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "sync",
+                )));
+            }
+            self.inner.sync(c, sync_type)
+        }
+
+        fn size(&self) -> crate::Result<u64> {
+            self.inner.size()
+        }
+
+        fn truncate(&self, len: u64, c: Completion) -> crate::Result<Completion> {
+            self.inner.truncate(len, c)
+        }
+    }
+
+    /// Opens a database with one committed txn and puts a
+    /// [`SyncReturnsErrFile`] in place of its WAL file.
+    fn open_with_sync_returns_err_file(
+        path: &std::path::Path,
+    ) -> (Arc<Database>, Arc<Connection>, Arc<SyncReturnsErrFile>) {
+        let db = Database::open_file(
+            shared_wal_test_io(),
+            path.to_str().unwrap(),
+            Arc::new(DialectThatCannotParse),
+        )
+        .unwrap();
+        let writer = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        writer.set_data_sync_retry(true);
+        commit_txns(&writer, 1);
+        let file = {
+            let mut shared = db.shared_wal.write();
+            let inner = shared.runtime.file.clone().unwrap();
+            let file = Arc::new(SyncReturnsErrFile {
+                inner,
+                fail_next_sync: crate::sync::atomic::AtomicBool::new(false),
+                err_then_finish_next_sync: crate::sync::atomic::AtomicBool::new(false),
+                late_sync: std::sync::Mutex::new(None),
+            });
+            shared.runtime.file = Some(file.clone());
+            file
+        };
+        (db, writer, file)
+    }
+
+    /// A commit fsync that returns Err is a failed fsync: the next WAL fsync
+    /// must fail too.
+    #[test]
+    fn commit_wal_sync_err_sets_sync_failed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_db, writer, file) =
+            open_with_sync_returns_err_file(&temp_dir.path().join("syncerr.db"));
+        let pager = writer.pager.load();
+        pager.begin_read_tx().unwrap();
+        pager
+            .io
+            .block(|| pager.begin_write_tx(writer.wal_auto_actions()))
+            .unwrap();
+        pager.io.block(|| pager.allocate_page()).unwrap();
+        file.fail_next_sync.store(true, Ordering::Release);
+        let commit = pager
+            .io
+            .block(|| pager.commit_tx(&writer, SyncMode::Full, true));
+        assert!(
+            !file.fail_next_sync.load(Ordering::Acquire),
+            "the commit did not sync the WAL"
+        );
+        assert!(commit.is_err(), "the commit ignored the failed fsync");
+        assert!(
+            pager.wal.as_ref().unwrap().sync_failed(),
+            "the failed commit fsync did not set sync_failed"
+        );
+    }
+
+    /// A sync can return Err and still finish later. The WAL fsync gate must
+    /// be released once, and the next WAL fsync must fail.
+    #[test]
+    fn wal_sync_err_that_finishes_later_releases_gate_once() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_db, writer, file) =
+            open_with_sync_returns_err_file(&temp_dir.path().join("syncerr.db"));
+        let pager = writer.pager.load();
+        pager.begin_read_tx().unwrap();
+        pager
+            .io
+            .block(|| pager.begin_write_tx(writer.wal_auto_actions()))
+            .unwrap();
+        pager.io.block(|| pager.allocate_page()).unwrap();
+        file.err_then_finish_next_sync
+            .store(true, Ordering::Release);
+        let commit = pager
+            .io
+            .block(|| pager.commit_tx(&writer, SyncMode::Full, true));
+        assert!(commit.is_err(), "the commit ignored the failed fsync");
+        let late = file
+            .late_sync
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the commit did not sync the WAL");
+        late.complete(0);
+        assert!(
+            pager.wal.as_ref().unwrap().sync_failed(),
+            "the failed commit fsync did not set sync_failed"
+        );
+        let checkpoint = pager.io.block(|| {
+            pager.checkpoint(
+                CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                },
+                SyncMode::Full,
+                true,
+            )
+        });
+        assert!(
+            checkpoint.is_err(),
+            "a WAL fsync after a failed fsync did not fail"
+        );
+    }
+
+    /// A checkpoint fsync that returns Err is a failed fsync: the next WAL
+    /// fsync must fail too.
+    #[test]
+    fn checkpoint_wal_sync_err_sets_sync_failed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_db, writer, file) =
+            open_with_sync_returns_err_file(&temp_dir.path().join("syncerr.db"));
+        let pager = writer.pager.load();
+        file.fail_next_sync.store(true, Ordering::Release);
+        let checkpoint = pager.io.block(|| {
+            pager.checkpoint(
+                CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                },
+                SyncMode::Full,
+                true,
+            )
+        });
+        assert!(
+            !file.fail_next_sync.load(Ordering::Acquire),
+            "the checkpoint did not sync the WAL"
+        );
+        assert!(
+            checkpoint.is_err(),
+            "the checkpoint ignored the failed fsync"
+        );
+        assert!(
+            pager.wal.as_ref().unwrap().sync_failed(),
+            "the failed checkpoint fsync did not set sync_failed"
+        );
+    }
+
+    /// A WAL file that queues each sync until the test completes it. It
+    /// remembers the byte ranges written since the start, so that the test
+    /// can drop them from the file like the kernel drops dirty pages after a
+    /// failed writeback.
+    struct DeferredSyncFile {
+        inner: Arc<dyn File>,
+        path: std::path::PathBuf,
+        pending_syncs: Mutex<Vec<Completion>>,
+        volatile_writes: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl DeferredSyncFile {
+        /// Overwrites with zeros every range written since the start.
+        fn drop_volatile_writes(&self) {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.path)
+                .unwrap();
+            for (pos, len) in self.volatile_writes.lock().drain(..) {
+                f.seek(SeekFrom::Start(pos)).unwrap();
+                f.write_all(&vec![0u8; len]).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+    }
+
+    impl File for DeferredSyncFile {
+        fn lock_file(&self, exclusive: bool) -> crate::Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+
+        fn unlock_file(&self) -> crate::Result<()> {
+            self.inner.unlock_file()
+        }
+
+        fn pread(&self, pos: u64, c: Completion) -> crate::Result<Completion> {
+            self.inner.pread(pos, c)
+        }
+
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<Buffer>,
+            c: Completion,
+        ) -> crate::Result<Completion> {
+            self.volatile_writes.lock().push((pos, buffer.len()));
+            self.inner.pwrite(pos, buffer, c)
+        }
+
+        fn sync(
+            &self,
+            c: Completion,
+            _sync_type: crate::io::FileSyncType,
+        ) -> crate::Result<Completion> {
+            self.pending_syncs.lock().push(c.clone());
+            Ok(c)
+        }
+
+        fn size(&self) -> crate::Result<u64> {
+            self.inner.size()
+        }
+
+        fn truncate(&self, len: u64, c: Completion) -> crate::Result<Completion> {
+            self.inner.truncate(len, c)
+        }
+    }
+
+    /// Two WAL fsyncs of one process are in flight on one file: the fsync of a
+    /// passive checkpoint and the fsync of a commit. The writeback of the
+    /// commit frames fails and the kernel drops them. The kernel reports the
+    /// error to one fsync only (the checkpoint), and the commit fsync returns
+    /// Ok. The commit must not be acknowledged, because its frames are lost.
+    #[test]
+    fn commit_not_acked_when_concurrent_checkpoint_wal_fsync_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("fsyncrace.db");
+        let wal_path = temp_dir.path().join("fsyncrace.db-wal");
+        let db = Database::open_file(
+            shared_wal_test_io(),
+            path.to_str().unwrap(),
+            Arc::new(DialectThatCannotParse),
+        )
+        .unwrap();
+        let writer = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        // A failed commit returns an error instead of a panic.
+        writer.set_data_sync_retry(true);
+        let checkpointer = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        // Txn 1 is committed and synced.
+        commit_txns(&writer, 1);
+
+        let pager = writer.pager.load();
+        pager.begin_read_tx().unwrap();
+        let size_before = database_size(&pager);
+        pager.end_read_tx();
+
+        let file = {
+            let mut shared = db.shared_wal.write();
+            let inner = shared.runtime.file.clone().unwrap();
+            let file = Arc::new(DeferredSyncFile {
+                inner,
+                path: wal_path,
+                pending_syncs: Mutex::new(Vec::new()),
+                volatile_writes: Mutex::new(Vec::new()),
+            });
+            shared.runtime.file = Some(file.clone());
+            file
+        };
+
+        // A passive checkpoint submits its WAL fsync (#0) and waits.
+        let checkpoint_pager = checkpointer.pager.load();
+        let passive = CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        };
+        while file.pending_syncs.lock().is_empty() {
+            match checkpoint_pager
+                .checkpoint(passive, SyncMode::Full, true)
+                .unwrap()
+            {
+                IOResult::Done(_) => panic!("the checkpoint did not sync the WAL"),
+                IOResult::IO(_) => checkpoint_pager.io.step().unwrap(),
+            }
+        }
+
+        // Txn 2 adds one page, writes its frames and requests its WAL fsync
+        // (#1). The fsync either starts or waits for the fsync gate.
+        pager.begin_read_tx().unwrap();
+        pager
+            .io
+            .block(|| pager.begin_write_tx(writer.wal_auto_actions()))
+            .unwrap();
+        pager.io.block(|| pager.allocate_page()).unwrap();
+        let commit_waits_for_gate = || {
+            !db.shared_wal
+                .read()
+                .runtime
+                .sync_gate
+                .lock()
+                .waiters
+                .is_empty()
+        };
+        while file.pending_syncs.lock().len() < 2 && !commit_waits_for_gate() {
+            match pager.commit_tx(&writer, SyncMode::Full, true).unwrap() {
+                IOResult::Done(()) => panic!("the commit did not sync the WAL"),
+                IOResult::IO(_) => pager.io.step().unwrap(),
+            }
+        }
+
+        // Writeback fails: the frames of txn 2 are dropped. The checkpoint
+        // fsync gets the error. If the commit fsync is in flight, it gets Ok.
+        file.drop_volatile_writes();
+        let syncs = std::mem::take(&mut *file.pending_syncs.lock());
+        syncs[0].error(CompletionError::IOError(std::io::ErrorKind::Other, "sync"));
+        if let Some(commit_sync) = syncs.get(1) {
+            commit_sync.complete(0);
+        }
+        assert!(
+            pager.wal.as_ref().unwrap().sync_failed(),
+            "the failed checkpoint fsync did not set sync_failed"
+        );
+
+        let commit = pager
+            .io
+            .block(|| pager.commit_tx(&writer, SyncMode::Full, true));
+        if commit.is_err() {
+            return;
+        }
+
+        // The commit was acknowledged. Crash and recover: txn 2 must be there.
+        drop(pager);
+        drop(checkpoint_pager);
+        drop(file);
+        drop(writer);
+        drop(checkpointer);
+        drop(db);
+
+        let db = Database::open_file(
+            shared_wal_test_io(),
+            path.to_str().unwrap(),
+            Arc::new(DialectThatCannotParse),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let pager = conn.pager.load();
+        pager.begin_read_tx().unwrap();
+        let recovered_size = database_size(&pager);
+        pager.end_read_tx();
+        assert_eq!(
+            recovered_size,
+            size_before + 1,
+            "an acknowledged commit is lost after recovery"
+        );
+    }
+
     fn make_test_wal() -> (Arc<RwLock<WalFileShared>>, WalFile) {
         let io = shared_wal_test_io();
         let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
@@ -6787,8 +7321,8 @@ pub mod test {
         if let Some(c) = wal.prepare_wal_start(page_size).unwrap() {
             io.wait_for_completion(c).unwrap();
         }
-        let c = wal.prepare_wal_finish(FileSyncType::Fsync).unwrap();
-        io.wait_for_completion(c).unwrap();
+        super::wait_for_wal_sync(io.as_ref(), || wal.prepare_wal_finish(FileSyncType::Fsync))
+            .unwrap();
         wal.begin_read_tx().unwrap();
         wal.begin_write_tx(WalAutoActions::empty()).unwrap();
 
