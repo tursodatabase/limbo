@@ -68,4 +68,15 @@ pub trait DialectChecks {
         &self,
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
+
+    /// Checks the `REFERENCES` clause of a column that ALTER TABLE ADD COLUMN
+    /// adds, when a `FOREIGN KEY` table constraint of the table references
+    /// the same table, `parent_table`.
+    ///
+    /// The key of the new column comes before the table constraints in the
+    /// order in which the keys apply (see [super::Dialect::foreign_key_order]),
+    /// as in SQLite, where ADD COLUMN puts the new column before the table
+    /// constraints. SQLite accepts it. The PostgreSQL frontend refuses it,
+    /// because PostgreSQL applies a new key after the older keys.
+    fn check_added_column_foreign_key(&self, parent_table: &str) -> Result<()>;
 }

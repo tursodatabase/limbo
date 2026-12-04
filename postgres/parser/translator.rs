@@ -467,6 +467,7 @@ impl PostgreSQLTranslator {
             self.is_scalar_function.as_deref(),
         )?;
 
+        reject_column_reference_after_table_foreign_key(&create.table_elts)?;
         for elt in &create.table_elts {
             let Some(ref inner) = elt.node else { continue };
             match inner {
@@ -9178,6 +9179,53 @@ fn reject_foreign_key_actions_on_generated_column(
     }
     if matches!(constraint.fk_del_action.as_str(), "n" | "d") {
         return Err(error("ON DELETE"));
+    }
+    Ok(())
+}
+
+/// Refuses a CREATE TABLE that writes a `FOREIGN KEY` table constraint before
+/// a column whose `REFERENCES` clause names the same table.
+///
+/// FIXME(pg-catalog): PostgreSQL creates the foreign keys of a CREATE TABLE
+/// in the order of the text, and applies the keys to a parent row in the
+/// order of their creation. PostgreSQL 18.6 gives
+/// `FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT` of
+/// `CREATE TABLE a(id int, FOREIGN KEY (x) REFERENCES p ON DELETE SET DEFAULT,
+/// x int DEFAULT 2 REFERENCES p ON DELETE SET NULL)` the lower pg_constraint
+/// OID, and a DELETE of the parent row leaves x = 2. Turso stores the table
+/// as SQLite text, where the keys of the columns come before the table
+/// constraints, so the key of the column would apply first. The creation
+/// order of each key in pg_constraint would replace this.
+fn reject_column_reference_after_table_foreign_key(
+    table_elts: &[pg_query::protobuf::Node],
+) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::ConstrType;
+
+    fn foreign_key_parent(node: &pg_query::protobuf::Node) -> Option<&str> {
+        match &node.node {
+            Some(Node::Constraint(c)) if c.contype == ConstrType::ConstrForeign as i32 => {
+                c.pktable.as_ref().map(|t| t.relname.as_str())
+            }
+            _ => None,
+        }
+    }
+    let mut table_constraint_parents: Vec<&str> = Vec::new();
+    for elt in table_elts {
+        match &elt.node {
+            Some(Node::Constraint(_)) => table_constraint_parents.extend(foreign_key_parent(elt)),
+            Some(Node::ColumnDef(col)) => {
+                for parent in col.constraints.iter().filter_map(foreign_key_parent) {
+                    if table_constraint_parents.contains(&parent) {
+                        return Err(ParseError::not_supported(format!(
+                            "a REFERENCES clause of column \"{}\" to table \"{parent}\" after a FOREIGN KEY constraint to the same table",
+                            col.colname
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
