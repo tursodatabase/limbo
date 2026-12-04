@@ -7480,6 +7480,74 @@ fn assert_peer_observes_new_journal_mode(previously_mvcc: bool) {
     );
 }
 
+#[test]
+fn metadata_bootstrap_error_rolls_back_before_state_is_dropped() {
+    use turso_core::mvcc::database::BootstrapState;
+
+    let db = MvccTestDb::new();
+    db.conn.demote_to_mvcc_connection();
+    // The seed INSERT fails after BEGIN and CREATE TABLE IF NOT EXISTS.
+    db.conn
+        .execute("CREATE TABLE __turso_internal_mvcc_meta(k TEXT)")
+        .unwrap();
+    let mut state = BootstrapState::FinishInit {
+        init_st: Default::default(),
+    };
+    let error = db
+        .db
+        .io
+        .block(|| db.mvcc_store.bootstrap_nonblock(&db.conn, &mut state))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("has no column named v"),
+        "{error}"
+    );
+    assert!(
+        db.conn.get_auto_commit(),
+        "failed metadata bootstrap left BEGIN active"
+    );
+    db.conn.execute("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+    drop(state);
+}
+
+#[cfg(feature = "io_memory_yield")]
+#[test]
+fn dropping_metadata_bootstrap_state_releases_its_retained_connection() {
+    use turso_core::mvcc::database::BootstrapState;
+
+    let io = Arc::new(turso_core::MemoryYieldIO::new());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata.db");
+    let db =
+        Database::open_file(io.clone(), path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+    conn.demote_to_mvcc_connection();
+    conn.execute("DELETE FROM __turso_internal_mvcc_meta WHERE rowid=1")
+        .unwrap();
+    conn.get_pager().clear_page_cache(false);
+    let store = db.get_mv_store().clone().unwrap();
+    let mut state = BootstrapState::FinishInit {
+        init_st: Default::default(),
+    };
+    loop {
+        let turso_core::IOResult::IO(wait) = store.bootstrap_nonblock(&conn, &mut state).unwrap()
+        else {
+            panic!("metadata bootstrap completed without yielding during its write");
+        };
+        wait.wait(io.as_ref()).unwrap();
+        if !conn.get_auto_commit() && conn.get_pager().holds_write_lock() {
+            break;
+        }
+    }
+    drop(state);
+    assert!(conn.get_auto_commit());
+    assert!(!conn.get_pager().holds_write_lock());
+    conn.execute("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+}
+
 /// A failed bootstrap can leave an MVCC header on disk. All live handles
 /// must wait for recovery on a fresh open.
 /// Gated on `io_memory_yield`: the test needs [`turso_core::MemoryYieldIO`] to defer
@@ -7526,7 +7594,8 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_requires_reopen() {
     for _ in 0..10_000 {
         match stmt.step().unwrap() {
             StepResult::IO => {
-                if db.get_mv_store().is_some() {
+                // The private bootstrap connection uses the switcher's pager.
+                if db.get_mv_store().is_some() && conn.get_pager().holds_write_lock() {
                     reached_bootstrap_window = true;
                     break;
                 }
@@ -7547,6 +7616,7 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_requires_reopen() {
 
     assert!(matches!(conn.prepare("SELECT 1"), Err(LimboError::Busy)));
     drop(stmt);
+    assert!(!conn.get_pager().holds_write_lock());
     assert!(db.get_mv_store().is_none());
     assert!(matches!(
         conn.prepare("SELECT 1"),

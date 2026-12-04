@@ -245,8 +245,10 @@ pub struct AttachDatabaseBootstrapState {
 #[cfg(feature = "fs")]
 impl Drop for AttachDatabaseState {
     fn drop(&mut self) {
-        if let Self::Init(init) = self {
-            init.init_st.cancel();
+        match self {
+            Self::Init(init) => init.init_st.cancel(),
+            Self::Bootstrap(bootstrap) => bootstrap.bootstrap_st.rollback_metadata_transaction(),
+            _ => {}
         }
     }
 }

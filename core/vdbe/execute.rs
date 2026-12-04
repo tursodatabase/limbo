@@ -19403,6 +19403,7 @@ pub struct OpJournalModeState {
 
 impl OpJournalModeState {
     pub(super) fn cleanup_checkpoint(&mut self) -> Result<()> {
+        self.bootstrap_state.rollback_metadata_transaction();
         let Some(mut checkpoint_sm) = self.checkpoint_sm.take() else {
             return Ok(());
         };

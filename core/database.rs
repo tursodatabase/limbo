@@ -730,6 +730,7 @@ impl Drop for OpenDbAsyncState {
 
 impl OpenDbAsyncState {
     fn abandon_registry_open(&mut self) {
+        self.mvcc_bootstrap_state.rollback_metadata_transaction();
         // Dropping the conversion marks the journal mode uncertain if its header
         // write was submitted, even when the caller never polled the error.
         self.mvcc_convert_stmt = None;

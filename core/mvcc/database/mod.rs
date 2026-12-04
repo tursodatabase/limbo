@@ -4288,6 +4288,14 @@ pub enum BootstrapState {
     AwaitingGlobalHeader,
 }
 
+impl BootstrapState {
+    pub(crate) fn rollback_metadata_transaction(&mut self) {
+        if let Self::FinishInit { init_st } = self {
+            init_st.rollback();
+        }
+    }
+}
+
 #[doc(hidden)]
 pub struct MetadataIoInFlight {
     pub completion: Completion,
@@ -4385,14 +4393,24 @@ pub struct InitMetadataTransaction {
     connection: Option<Arc<Connection>>,
 }
 
-impl Drop for InitMetadataTransaction {
-    fn drop(&mut self) {
+impl InitMetadataTransaction {
+    fn rollback(&mut self) {
         // Reset an in-flight statement before rolling back the transaction.
         self.statement = InitMetadataTableState::default();
         if let Some(conn) = self.connection.take() {
             if !conn.get_auto_commit() {
                 conn.rollback_manual_txn_cleanup(&conn.get_pager(), true);
             }
+        }
+    }
+}
+
+impl Drop for InitMetadataTransaction {
+    fn drop(&mut self) {
+        // A caller of bootstrap_nonblock can drop just the state after a yield
+        // and retain its connection, without another poll or an explicit reset.
+        if self.connection.is_some() {
+            self.rollback();
         }
     }
 }
@@ -5378,6 +5396,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let mut st = BootstrapState::default();
         let io = bootstrap_conn.db.io.clone();
         io.block(|| self.bootstrap_nonblock(&bootstrap_conn, &mut st))
+            .inspect_err(|_| st.rollback_metadata_transaction())
     }
 
     #[doc(hidden)]
@@ -5493,9 +5512,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     }
                 }
                 BootstrapState::FinishInit { init_st } => {
-                    return_if_io!(
-                        self.initialize_mvcc_metadata_table_nonblock(bootstrap_conn, init_st)
-                    );
+                    let result =
+                        self.initialize_mvcc_metadata_table_nonblock(bootstrap_conn, init_st);
+                    return_if_io!(result.inspect_err(|_| init_st.rollback()));
                     *st = BootstrapState::FinishCheckpoint {
                         checkpoint_st: CompleteCheckpointState::default(),
                     };
