@@ -9,11 +9,12 @@ use crate::dialect::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::plain_rows::{
-    AddRow, Capture, CaptureDeletes, DeleteRowWithRowid, DeleteRows, Filler, NewRowid, OpenCapture,
-    OpenPlainTable, Operand, PlainTable, Reads, ReportedAs, Root, RowidRead, Stop, Test,
+    AddRow, Capture, DeleteRowWithRowid, NewRowid, OpenCapture, OpenPlainTable, PlainTable,
+    ReportedAs, Root,
 };
+use crate::ops::scan::{load_each_row, scan, Compare};
 use crate::ops::schema_change::{CookieFlag, NewBtree, ReloadSchemaRows, SetSchemaCookie};
-use crate::ops::{NewConstant, NewVal, OpenCursor, Scope, Store, Val, Value};
+use crate::ops::{DeclareVal, NewConstant, NewVal, OpenCursor, Scope, Store, Val, Value};
 use crate::schema::{BTreeTable, Index, TURSO_NAMESPACES_TABLE_NAME, TURSO_TYPES_TABLE_NAME};
 use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
@@ -283,19 +284,12 @@ fn delete_sequence_backing_table_row(
 ) -> Result<()> {
     let name = cx.run(NewVal(Value::Text(backing_table_name)));
     let entry_type = cx.run(NewVal("table".into()));
-    cx.run(DeleteRows {
-        table: schema_table,
-        tests: vec![
-            Test::equal(column::TYPE, entry_type).into(),
-            Test::equal(column::NAME, name).into(),
-        ],
-        or_tests: None,
-        reads: Reads::AllBeforeTheTests,
-        rowid: RowidRead::No,
-        filler: Filler::None,
-        stop: Stop::AtTheEnd,
-        capture: None,
-    })
+    cx.run(
+        scan(schema_table)
+            .read([column::TYPE, column::NAME])
+            .filter(column::TYPE.is(entry_type) & column::NAME.is(name))
+            .delete(),
+    )
 }
 
 /// Deletes the row of an index.
@@ -324,25 +318,17 @@ fn emit_delete_index_row(
     let entry_type = cx.run(NewVal("index".into()));
 
     let schema_table = statement_schema_table(program, ctx);
-    Scope::new(program).run(DeleteRows {
-        table: &schema_table,
-        tests: vec![
-            Test::equal(column::NAME, name)
-                .without_case()
-                .value_first()
-                .into(),
-            Test::equal(column::TYPE, entry_type).value_first().into(),
-        ],
-        or_tests: None,
-        reads: Reads::OneRegister,
-        rowid: RowidRead::New,
-        filler: Filler::Once,
-        stop: Stop::AtTheEnd,
-        capture: capture.as_ref().map(|capture| CaptureDeletes {
-            capture,
-            only_if: None,
-        }),
-    })
+    let cx = &mut Scope::new(program);
+    // FIXME(ops-parity): both columns are read into this one register.
+    let column_reg = cx.run(DeclareVal);
+    cx.run(
+        scan(&schema_table)
+            .reading_into(column_reg)
+            .filter(name.is(column::NAME).ignoring_case() & entry_type.is(column::TYPE))
+            .delete()
+            .with_rowid_and_once_marker()
+            .captured(capture.as_ref()),
+    )
 }
 
 /// Deletes the rows of a dropped table and of its indexes and triggers.
@@ -396,19 +382,17 @@ fn emit_delete_rows_of_table(
     let captured_type = capture
         .as_ref()
         .map(|_| cx.run(NewConstant("table".into())));
-    cx.run(DeleteRows {
-        table: &schema_table,
-        tests: vec![Test::equal(column::TBL_NAME, name).without_case().into()],
-        or_tests: None,
-        reads: Reads::Into(Val::seam_from_register(tbl_name_reg)),
-        rowid: RowidRead::New,
-        filler: Filler::None,
-        stop: Stop::AtTheEnd,
-        capture: capture.as_ref().map(|capture| CaptureDeletes {
-            capture,
-            only_if: captured_type.map(|entry_type| (column::TYPE, entry_type)),
-        }),
-    })
+    cx.run(
+        scan(&schema_table)
+            .reading_into(Val::seam_from_register(tbl_name_reg))
+            .filter(column::TBL_NAME.is(name).ignoring_case())
+            .delete()
+            .reading_rowid()
+            .captured_where(
+                capture.as_ref(),
+                captured_type.map(|entry_type| column::TYPE.is(entry_type)),
+            ),
+    )
 }
 
 /// Deletes the rows of the triggers in the temp database that are on the
@@ -459,22 +443,13 @@ fn emit_delete_temp_triggers_on_table(
                 .into_iter()
                 .map(|name| cx.run(NewConstant(Value::Text(name))))
                 .collect();
-            cx.run(DeleteRows {
-                table: &temp_schema_table,
-                tests: vec![
-                    Test::equal(column::TYPE, trigger_type).into(),
-                    Test::EqualToOneOf {
-                        column: column::NAME,
-                        values: names,
-                    },
-                ],
-                or_tests: None,
-                reads: Reads::EachBeforeItsTest,
-                rowid: RowidRead::No,
-                filler: Filler::None,
-                stop: Stop::AtTheEnd,
-                capture: None,
-            })?;
+            cx.run(
+                scan(&temp_schema_table)
+                    .filter(
+                        column::TYPE.is(trigger_type) & column::NAME.one_of(names).ignoring_case(),
+                    )
+                    .delete(),
+            )?;
             // As in SQLite's `sqlite3DropTriggerPtr`. This also tells
             // ROLLBACK to restore the temp triggers that `DropTable`
             // removes from the in-memory temp schema.
@@ -579,19 +554,13 @@ fn emit_drop_view_row(
         ctx.resolver.mangle_name(namespace, view.name),
     )));
     let entry_type = cx.run(NewVal("view".into()));
-    cx.run(DeleteRows {
-        table: &schema_table,
-        tests: vec![
-            Test::equal(column::TYPE, entry_type).into(),
-            Test::equal(column::NAME, name).without_case().into(),
-        ],
-        or_tests: None,
-        reads: Reads::AllBeforeTheTests,
-        rowid: RowidRead::Into(rowid),
-        filler: Filler::None,
-        stop: Stop::AtTheEnd,
-        capture: None,
-    })
+    cx.run(
+        scan(&schema_table)
+            .read([column::TYPE, column::NAME])
+            .filter(column::TYPE.is(entry_type) & column::NAME.is(name).ignoring_case())
+            .delete()
+            .reading_rowid_into(rowid),
+    )
 }
 
 /// The SQL text to store for a new view or materialized view.
@@ -653,26 +622,17 @@ fn emit_delete_trigger_row(
     };
     let schema_table = statement_schema_table(program, ctx);
     // The name column keeps the case that CREATE TRIGGER gave the name.
-    Scope::new(program).run(DeleteRows {
-        table: &schema_table,
-        tests: vec![
-            Test::equal(column::TYPE, Operand::SetForEachRow("trigger".into())).into(),
-            Test::equal(
-                column::NAME,
-                Operand::SetForEachRow(Value::Text(
-                    ctx.resolver.mangle_name(namespace, trigger.name),
-                )),
+    let name = ctx.resolver.mangle_name(namespace, trigger.name);
+    Scope::new(program).run(
+        scan(&schema_table)
+            .read([column::TYPE, column::NAME])
+            .filter(
+                column::TYPE.is(load_each_row("trigger"))
+                    & column::NAME.is(load_each_row(name)).ignoring_case(),
             )
-            .without_case()
-            .into(),
-        ],
-        or_tests: None,
-        reads: Reads::AllBeforeTheTests,
-        rowid: RowidRead::No,
-        filler: Filler::None,
-        stop: Stop::AfterTheFirstDelete,
-        capture: None,
-    })
+            .first()
+            .delete(),
+    )
 }
 
 /// Writes the row of a new virtual table.
@@ -1199,9 +1159,11 @@ pub(crate) struct SchemaRow<'a> {
 
 /// The positions of the columns of `sqlite_schema`.
 pub(crate) mod column {
-    pub(crate) const TYPE: usize = 0;
-    pub(crate) const NAME: usize = 1;
-    pub(crate) const TBL_NAME: usize = 2;
+    use crate::ops::scan::RowColumn;
+
+    pub(crate) const TYPE: RowColumn = RowColumn::at(0);
+    pub(crate) const NAME: RowColumn = RowColumn::at(1);
+    pub(crate) const TBL_NAME: RowColumn = RowColumn::at(2);
 }
 
 /// The `sqlite_schema` of the database that the statement changes, open for

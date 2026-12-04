@@ -6,7 +6,7 @@ use crate::dialect::{AddColumn, AlterColumn, CmdContext, DropColumn, RenameColum
 use crate::function::AlterTableFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::ops::plain_rows::{
-    KeptColumns, NewColumn, OldRow, OpenPlainTable, ReportedAs, RewriteRowsWith, Root, Test,
+    Equal, KeptColumns, NewColumn, OldRow, OpenPlainTable, ReportedAs, RewriteRowsWith, Root,
     UpdateCounts, UpdateRows,
 };
 use crate::ops::{NewConstant, Scope};
@@ -298,7 +298,7 @@ fn emit_rename_autoincrement_backing_table_entry(
     let new_sql = cx.run(NewConstant(new_backing_sql.into()));
     cx.run(UpdateRows {
         table: &schema_table,
-        test: Test::equal(SQLITE_SCHEMA_NAME_COLUMN, old_name),
+        test: Equal::new(SQLITE_SCHEMA_NAME_COLUMN, old_name),
         // The type and the root page stay. The backing table is internal:
         // its SQL text comes from `sequence_backing_table_sql` and user DDL
         // never alters it, so the text is replaced and not rewritten.
@@ -356,7 +356,7 @@ fn emit_rename_sqlite_sequence_entry(
         .then(|| cx.run(NewConstant(written_old_table_name.into())));
     cx.run(UpdateRows {
         table: &sequence_table,
-        test: Test::equal(SQLITE_SEQUENCE_NAME_COLUMN, old_name)
+        test: Equal::new(SQLITE_SEQUENCE_NAME_COLUMN, old_name)
             .null_fails()
             .or_spelling(written_old_name),
         // The largest rowid that the table gave stays.

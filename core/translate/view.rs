@@ -5,9 +5,8 @@ use crate::dialect::{
 };
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::ops::plain_rows::{
-    DeleteRows, Filler, OpenPlainTable, Reads, Root, RowidRead, Stop, Test,
-};
+use crate::ops::plain_rows::{OpenPlainTable, Root};
+use crate::ops::scan::{scan, Compare};
 use crate::ops::schema_change::{
     CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
 };
@@ -195,16 +194,7 @@ pub fn translate_create_materialized_view(
     // This is important because if we're reusing a page that previously held
     // a materialized view, there might be old data still there
     // We need to start with a clean slate
-    cx.run(DeleteRows {
-        table: &view_storage,
-        tests: vec![],
-        or_tests: None,
-        reads: Reads::EachBeforeItsTest,
-        rowid: RowidRead::No,
-        filler: Filler::None,
-        stop: Stop::AtTheEnd,
-        capture: None,
-    })?;
+    cx.run(scan(&view_storage).delete())?;
 
     let cmd_context = CmdContext::new(&connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
@@ -621,22 +611,20 @@ pub fn translate_drop_view(
         let index_name = cx.run(NewVal(Value::Text(format!(
             "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{dbsp_table_name}_1"
         ))));
-        cx.run(DeleteRows {
-            table: &schema_table,
-            tests: vec![
-                Test::equal(sqlite_schema_column::TYPE, table_type).into(),
-                Test::equal(sqlite_schema_column::NAME, table_name).into(),
-            ],
-            or_tests: Some(vec![
-                Test::equal(sqlite_schema_column::TYPE, index_type),
-                Test::equal(sqlite_schema_column::NAME, index_name),
-            ]),
-            reads: Reads::AllBeforeTheTests,
-            rowid: RowidRead::Into(rowid),
-            filler: Filler::None,
-            stop: Stop::AtTheEnd,
-            capture: None,
-        })?;
+        cx.run(
+            scan(&schema_table)
+                .read([sqlite_schema_column::TYPE, sqlite_schema_column::NAME])
+                .filter(
+                    sqlite_schema_column::TYPE.is(table_type)
+                        & sqlite_schema_column::NAME.is(table_name),
+                )
+                .or_filter(
+                    sqlite_schema_column::TYPE.is(index_type)
+                        & sqlite_schema_column::NAME.is(index_name),
+                )
+                .delete()
+                .reading_rowid_into(rowid),
+        )?;
     }
 
     // Remove the view from the in-memory schema

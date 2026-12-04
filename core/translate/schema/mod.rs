@@ -19,9 +19,8 @@ use crate::ext::VTabImpl;
 use crate::function::{Deterministic, Func, ResultType, ReturnType};
 use crate::namespace::is_reserved_object_name;
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::ops::plain_rows::{
-    DeleteRows, Filler, OpenCapture, OpenPlainTable, Reads, Root, RowidRead, Stop, Test,
-};
+use crate::ops::plain_rows::{OpenCapture, OpenPlainTable, Root};
+use crate::ops::scan::{scan, Compare, RowColumn};
 use crate::ops::schema_change::{
     CookieFlag, DestroyBtree, NewBtree, ReloadSchemaRows, SetSchemaCookie,
 };
@@ -2328,19 +2327,16 @@ pub fn translate_drop_table(
             root,
         });
         let dropped_table_name = cx.run(NewConstant(RowValue::Text(mangled_name.clone())));
-        cx.run(DeleteRows {
-            table: &sequence_table,
-            tests: vec![Test::equal(SQLITE_SEQUENCE_NAME_COLUMN, dropped_table_name)
-                .without_case()
-                .null_fails()
-                .into()],
-            or_tests: None,
-            reads: Reads::EachBeforeItsTest,
-            rowid: RowidRead::No,
-            filler: Filler::None,
-            stop: Stop::AtTheEnd,
-            capture: None,
-        })?;
+        cx.run(
+            scan(&sequence_table)
+                .filter(
+                    RowColumn::at(SQLITE_SEQUENCE_NAME_COLUMN)
+                        .is(dropped_table_name)
+                        .ignoring_case()
+                        .failing_on_null(),
+                )
+                .delete(),
+        )?;
     }
 
     // Clean up turso_cdc_version entry for the dropped table (if version table exists)

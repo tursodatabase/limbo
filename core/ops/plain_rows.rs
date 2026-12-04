@@ -7,24 +7,19 @@
 //! write only the row.
 //!
 //! The operations are:
-//! - [`OpenPlainTable`], which opens a cursor and gives the [`PlainTable`]
-//!   that the others take. [`PlainTable::over`] gives one for a cursor that
-//!   is open;
-//! - [`OpenCapture`], which gives the [`Capture`] that an [`AddRow`] or a
-//!   [`DeleteRows`] writes its change data capture rows to;
+//! - [`OpenPlainTable`], which opens a cursor and returns the
+//!   [`PlainTable`] that the others take. [`PlainTable::over`] returns one
+//!   for a cursor that is open;
+//! - [`OpenCapture`], which returns the [`Capture`] that a write sends its
+//!   change data capture rows to;
 //! - [`AddRow`], a new row;
-//! - [`DeleteRows`], a scan that deletes the rows that pass its tests;
 //! - [`DeleteRowWithRowid`], the delete of the row with a known rowid;
 //! - [`UpdateRows`], a scan that stores new values in columns of the rows
 //!   that pass its test;
 //! - [`RewriteRowsWith`], a scan that stores, for each row, the row that a
 //!   function makes of it.
 //!
-//! The sites that are moved onto these operations emit the same bytecode as
-//! before. The loops of the sites were written by hand, one by one, and
-//! differ in details that have no purpose. Each such detail is an option
-//! with a name here, and the doc comment of the option says which sites use
-//! it. The paths in these comments are relative to `core/translate/`.
+//! To delete the rows that match a condition, use [`super::scan::scan`].
 //!
 //! A value that a test or an update needs is a [`Val`] that the site makes
 //! first, with [`super::NewVal`] or [`super::NewConstant`]. So the site
@@ -41,12 +36,12 @@ use crate::{
     schema::BTreeTable,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_full_record, emit_cdc_insns,
-            prepare_cdc_if_necessary, OperationMode, Resolver,
+            emit_cdc_autocommit_commit, emit_cdc_insns, prepare_cdc_if_necessary, OperationMode,
+            Resolver,
         },
         insert::autoincrement_bookkeeping_insert_flags,
     },
-    turso_assert, turso_assert_eq,
+    turso_assert_eq,
     vdbe::{
         builder::{CursorType, ProgramBuilder},
         insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral},
@@ -272,41 +267,24 @@ impl Operation for AddRow<'_, '_, '_, '_> {
     }
 }
 
-/// A test of one column of the row that a scan is on.
-pub enum Test {
-    /// The column is equal to a value.
-    Equal(Equal),
-    /// The column at position `column` is equal to one of `values`,
-    /// without regard to case, because the name column keeps the case that
-    /// the statement gave the name. NULL is equal to nothing. Only
-    /// the last test of a [`DeleteRows`] can be of this kind. Sites: the
-    /// triggers of the temp database on a dropped table
-    /// (`schema/sqlite_schema_rows.rs`).
-    EqualToOneOf { column: usize, values: Vec<Val> },
-}
-
 /// The test that the column at position `column` is equal to `to`.
 pub struct Equal {
     pub column: usize,
-    pub to: Operand,
-    pub collation: CollationSeq,
-    pub operands: OperandOrder,
+    pub to: Val,
     pub null: NullColumn,
     /// A second value that the column passes the test with: the other
     /// spelling of a name. See [`Equal::or_spelling`].
     pub or_spelling: Option<Val>,
 }
 
-impl Test {
-    /// The column at position `column` is equal to `to`, in the form that
-    /// most sites use: the comparison for internal values, the column as
-    /// the left operand, and [`NullColumn::Passes`].
-    pub fn equal(column: usize, to: impl Into<Operand>) -> Equal {
-        Equal {
+impl Equal {
+    /// The column at position `column` is equal to `to`, under the
+    /// comparison for internal values. A row with NULL in the column passes
+    /// ([`NullColumn::Passes`]).
+    pub fn new(column: usize, to: Val) -> Self {
+        Self {
             column,
-            to: to.into(),
-            collation: CollationSeq::for_internal_values(),
-            operands: OperandOrder::ColumnFirst,
+            to,
             null: NullColumn::Passes,
             or_spelling: None,
         }
@@ -314,22 +292,6 @@ impl Test {
 }
 
 impl Equal {
-    /// Compares without regard to case. Sites: the name of a dropped
-    /// index, view or trigger and the `tbl_name` of the rows of a dropped
-    /// table (`schema/sqlite_schema_rows.rs`), and the name of the row of a
-    /// dropped table in `sqlite_sequence` (`schema/mod.rs`). The other
-    /// sites compare names with the comparison for internal values.
-    pub fn without_case(mut self) -> Self {
-        self.collation = CollationSeq::NOCASE;
-        self
-    }
-
-    /// See [`OperandOrder::ValueFirst`].
-    pub fn value_first(mut self) -> Self {
-        self.operands = OperandOrder::ValueFirst;
-        self
-    }
-
     /// See [`NullColumn::Fails`].
     pub fn null_fails(mut self) -> Self {
         self.null = NullColumn::Fails;
@@ -348,37 +310,6 @@ impl Equal {
     }
 }
 
-impl From<Equal> for Test {
-    fn from(equal: Equal) -> Self {
-        Self::Equal(equal)
-    }
-}
-
-/// The value that a test compares a column with.
-pub enum Operand {
-    /// A value that the site made before the scan.
-    Is(Val),
-    /// A value that the loop sets again for each row, in a new register,
-    /// directly before the comparison. Sites: DROP TRIGGER
-    /// (`schema/sqlite_schema_rows.rs`).
-    SetForEachRow(Value),
-}
-
-impl From<Val> for Operand {
-    fn from(value: Val) -> Self {
-        Self::Is(value)
-    }
-}
-
-/// Which operand of the comparison is the column. The result is the same.
-pub enum OperandOrder {
-    /// The column is the left operand. Sites: all but one.
-    ColumnFirst,
-    /// The value is the left operand. Sites: DROP INDEX
-    /// (`schema/sqlite_schema_rows.rs`).
-    ValueFirst,
-}
-
 /// What a test gives for a row whose column is NULL.
 pub enum NullColumn {
     /// The row passes the test: the comparison instruction does not jump on
@@ -389,345 +320,6 @@ pub enum NullColumn {
     /// The row fails the test. Sites: the tests of `sqlite_sequence`
     /// (`schema/sqlite_schema_alter_rows.rs`, `schema/mod.rs`).
     Fails,
-}
-
-/// Where a scan reads the columns of its tests.
-pub enum Reads {
-    /// Each column in a register of its own, all before the first
-    /// comparison. The registers follow each other. Sites: DROP SEQUENCE,
-    /// DROP VIEW and DROP TRIGGER (`schema/sqlite_schema_rows.rs`), and the
-    /// rows of the state tables of a materialized view (`view.rs`).
-    AllBeforeTheTests,
-    /// Each column in a register of its own, directly before its
-    /// comparison. Sites: the triggers of the temp database on a dropped
-    /// table, and DROP TYPE (`schema/sqlite_schema_rows.rs`). The row of a
-    /// dropped table in `sqlite_sequence` (`schema/mod.rs`).
-    EachBeforeItsTest,
-    /// One new register for the columns of all tests, read directly before
-    /// each comparison. Sites: DROP INDEX (`schema/sqlite_schema_rows.rs`).
-    OneRegister,
-    /// As [`Reads::OneRegister`], in a register that the site gives. Sites:
-    /// the rows of a dropped table (`schema/sqlite_schema_rows.rs`), which
-    /// read into the second scratch register of DROP TABLE.
-    Into(Val),
-}
-
-/// Whether a scan reads the rowid of a row that it deletes.
-pub enum RowidRead {
-    /// No. Sites: DROP SEQUENCE, DROP TRIGGER, DROP TYPE, the triggers of
-    /// the temp database on a dropped table, and the row of a dropped table
-    /// in `sqlite_sequence` (`schema/mod.rs`).
-    No,
-    /// Into a new register. Sites: DROP INDEX and the rows of a dropped
-    /// table (`schema/sqlite_schema_rows.rs`), which capture the row.
-    New,
-    /// Into a register that the site gives. Nothing reads it. Sites: DROP
-    /// VIEW, for the row of the view (`schema/sqlite_schema_rows.rs`) and
-    /// for the rows of the state tables of a materialized view (`view.rs`),
-    /// with the rowid register of the statement.
-    Into(Val),
-}
-
-/// An instruction with no effect that a site has after it read the rowid.
-pub enum Filler {
-    None,
-    /// A `Once` whose target is the next instruction. Sites: DROP INDEX
-    /// (`schema/sqlite_schema_rows.rs`).
-    Once,
-}
-
-/// When a scan stops.
-pub enum Stop {
-    /// After the last row. Sites: all but one.
-    AtTheEnd,
-    /// After the first row that it deletes. Sites: DROP TRIGGER
-    /// (`schema/sqlite_schema_rows.rs`).
-    AfterTheFirstDelete,
-}
-
-/// The capture of the rows that a [`DeleteRows`] deletes: a row of the
-/// capture table for each, with the deleted row as its image when the
-/// connection captures that, and the commit row of a statement in
-/// autocommit mode after the scan. The scan must read the rowid.
-///
-/// Sites: DROP INDEX and the rows of a dropped table
-/// (`schema/sqlite_schema_rows.rs`). The deletes of views, triggers,
-/// sequences and types are not captured.
-pub struct CaptureDeletes<'c, 'r, 's> {
-    pub capture: &'c Capture<'r, 's>,
-    /// Captures only a row whose column at this position is equal to this
-    /// value. The scan reads the column into a new register. Sites: the
-    /// rows of a dropped table, which capture the row of the table and not
-    /// the rows of its indexes and triggers.
-    pub only_if: Option<(usize, Val)>,
-}
-
-/// Visits each row of the table in rowid order and deletes the rows that
-/// pass each test. A scan with no test deletes each row.
-///
-/// `changes()` counts each row.
-pub struct DeleteRows<'t, 'c, 'r, 's> {
-    pub table: &'t PlainTable,
-    /// In the order of the comparisons.
-    pub tests: Vec<Test>,
-    /// A second list of tests, of the same columns in the same order. The
-    /// scan deletes a row that fails `tests` and passes each of these, with
-    /// instructions of its own. Only with [`Reads::AllBeforeTheTests`],
-    /// [`Filler::None`], [`Stop::AtTheEnd`] and no capture. Sites: DROP VIEW
-    /// of a materialized view (`view.rs`), which deletes the row of a state
-    /// table and the row of the index of that table in one scan.
-    pub or_tests: Option<Vec<Equal>>,
-    pub reads: Reads,
-    pub rowid: RowidRead,
-    pub filler: Filler,
-    pub stop: Stop,
-    pub capture: Option<CaptureDeletes<'c, 'r, 's>>,
-}
-
-impl Operation for DeleteRows<'_, '_, '_, '_> {
-    type Output = Result<()>;
-
-    fn lower(self, program: &mut ProgramBuilder) -> Result<()> {
-        let table = self.table;
-        let rowid_reg = match self.rowid {
-            RowidRead::No => None,
-            RowidRead::New => Some(program.alloc_register()),
-            RowidRead::Into(rowid) => Some(rowid.reg),
-        };
-
-        let loop_end = program.allocate_label();
-        program.emit_insn(Insn::Rewind {
-            cursor_id: table.cursor,
-            pc_if_empty: loop_end,
-        });
-        let loop_start = program.allocate_label();
-        program.preassign_label_to_next_insn(loop_start);
-        let next = program.allocate_label();
-
-        // A row that fails the first list of tests goes to the second list,
-        // when there is one.
-        let second_tests = self.or_tests.as_ref().map(|_| program.allocate_label());
-        let column_regs = lower_tests(
-            program,
-            table,
-            self.tests,
-            self.reads,
-            second_tests.unwrap_or(next),
-        );
-
-        if let Some(rowid_reg) = rowid_reg {
-            program.emit_insn(Insn::RowId {
-                cursor_id: table.cursor,
-                dest: rowid_reg,
-            });
-        }
-        match self.filler {
-            Filler::None => {}
-            Filler::Once => {
-                let after = program.allocate_label();
-                program.emit_insn(Insn::Once {
-                    target_pc_when_reentered: after,
-                });
-                program.preassign_label_to_next_insn(after);
-            }
-        }
-        if let Some(capture) = &self.capture {
-            turso_assert!(rowid_reg.is_some(), "a captured delete reads the rowid");
-            if let Some(rowid_reg) = rowid_reg {
-                lower_capture_of_delete(program, table, capture, rowid_reg)?;
-            }
-        }
-        program.emit_insn(Insn::Delete {
-            cursor_id: table.cursor,
-            table_name: table.name.clone(),
-            is_part_of_update: false,
-        });
-        if let (Some(or_tests), Some(second_tests)) = (self.or_tests, second_tests) {
-            turso_assert!(
-                matches!(self.filler, Filler::None)
-                    && matches!(self.stop, Stop::AtTheEnd)
-                    && self.capture.is_none(),
-                "no site has a second list of tests with these options"
-            );
-            turso_assert_eq!(
-                or_tests.len(),
-                column_regs.len(),
-                "the second list tests the columns of the first list"
-            );
-            program.emit_insn(Insn::Goto { target_pc: next });
-            program.preassign_label_to_next_insn(second_tests);
-            for (equal, (column, column_reg)) in or_tests.into_iter().zip(column_regs) {
-                turso_assert_eq!(
-                    equal.column,
-                    column,
-                    "the second list tests the columns of the first list"
-                );
-                lower_equal(program, equal, column_reg, next);
-            }
-            if let Some(rowid_reg) = rowid_reg {
-                program.emit_insn(Insn::RowId {
-                    cursor_id: table.cursor,
-                    dest: rowid_reg,
-                });
-            }
-            program.emit_insn(Insn::Delete {
-                cursor_id: table.cursor,
-                table_name: table.name.clone(),
-                is_part_of_update: false,
-            });
-        }
-        let done = match self.stop {
-            Stop::AtTheEnd => None,
-            Stop::AfterTheFirstDelete => {
-                let done = program.allocate_label();
-                program.emit_insn(Insn::Goto { target_pc: done });
-                Some(done)
-            }
-        };
-
-        program.preassign_label_to_next_insn(next);
-        program.emit_insn(Insn::Next {
-            cursor_id: table.cursor,
-            pc_if_next: loop_start,
-            fullscan: false,
-            is_index: false,
-        });
-        program.preassign_label_to_next_insn(loop_end);
-        if let Some(done) = done {
-            program.preassign_label_to_next_insn(done);
-        }
-
-        if let Some(capture) = self.capture {
-            let capture = capture.capture;
-            emit_cdc_autocommit_commit(program, capture.resolver, Some(capture.cursor))?;
-        }
-        Ok(())
-    }
-}
-
-/// Emits the tests of the row that the cursor is on. A row that fails a
-/// test goes to `next`.
-///
-/// Gives the column of each test and its register, when the columns are
-/// read before the first comparison. Gives no column for the other ways to
-/// read: a register can then have another column when the tests end.
-fn lower_tests(
-    program: &mut ProgramBuilder,
-    table: &PlainTable,
-    tests: Vec<Test>,
-    reads: Reads,
-    next: crate::vdbe::BranchOffset,
-) -> Vec<(usize, usize)> {
-    let test_count = tests.len();
-    let column_of = |test: &Test| match test {
-        Test::Equal(equal) => equal.column,
-        Test::EqualToOneOf { column, .. } => *column,
-    };
-    // The register of the column of each test, when the columns are read
-    // before the first comparison.
-    let read_before: Option<usize> = match reads {
-        Reads::AllBeforeTheTests => {
-            let first_reg = program.alloc_registers(test_count);
-            for (position, test) in tests.iter().enumerate() {
-                program.emit_column_or_rowid(table.cursor, column_of(test), first_reg + position);
-            }
-            Some(first_reg)
-        }
-        Reads::EachBeforeItsTest | Reads::OneRegister | Reads::Into(_) => None,
-    };
-    let shared_reg = match reads {
-        Reads::OneRegister => Some(program.alloc_register()),
-        Reads::Into(into) => Some(into.reg),
-        Reads::AllBeforeTheTests | Reads::EachBeforeItsTest => None,
-    };
-
-    let column_regs: Vec<(usize, usize)> = match read_before {
-        Some(first_reg) => tests
-            .iter()
-            .enumerate()
-            .map(|(position, test)| (column_of(test), first_reg + position))
-            .collect(),
-        None => Vec::new(),
-    };
-    for (position, test) in tests.into_iter().enumerate() {
-        let column_reg = match (read_before, shared_reg) {
-            (Some(first_reg), _) => first_reg + position,
-            (None, shared_reg) => {
-                let reg = shared_reg.unwrap_or_else(|| program.alloc_register());
-                program.emit_column_or_rowid(table.cursor, column_of(&test), reg);
-                reg
-            }
-        };
-        match test {
-            Test::Equal(equal) => lower_equal(program, equal, column_reg, next),
-            Test::EqualToOneOf { values, .. } => {
-                turso_assert_eq!(
-                    position + 1,
-                    test_count,
-                    "a test against a list of values is the last test"
-                );
-                let passed = program.allocate_label();
-                for value in values {
-                    program.emit_insn(Insn::Eq {
-                        lhs: column_reg,
-                        rhs: value.reg,
-                        target_pc: passed,
-                        flags: CmpInsFlags::default(),
-                        collation: CollationSeq::NOCASE,
-                    });
-                }
-                program.emit_insn(Insn::Goto { target_pc: next });
-                program.preassign_label_to_next_insn(passed);
-            }
-        }
-    }
-    column_regs
-}
-
-/// Writes the capture row of the delete of the row that the cursor is on.
-fn lower_capture_of_delete(
-    program: &mut ProgramBuilder,
-    table: &PlainTable,
-    capture_deletes: &CaptureDeletes<'_, '_, '_>,
-    rowid_reg: usize,
-) -> Result<()> {
-    let capture = capture_deletes.capture;
-    let skip = capture_deletes.only_if.map(|(column, value)| {
-        let skip = program.allocate_label();
-        let column_reg = program.alloc_register();
-        program.emit_column_or_rowid(table.cursor, column, column_reg);
-        program.emit_insn(Insn::Ne {
-            lhs: column_reg,
-            rhs: value.reg,
-            target_pc: skip,
-            flags: CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-        skip
-    });
-    let columns = table_of_cursor(program, table.cursor);
-    let before_record_reg = emit_cdc_full_record(
-        program,
-        capture.resolver,
-        columns.columns(),
-        table.cursor,
-        rowid_reg,
-    )?;
-    emit_cdc_insns(
-        program,
-        capture.resolver,
-        OperationMode::DELETE,
-        capture.cursor,
-        rowid_reg,
-        before_record_reg,
-        None,
-        None,
-        &table.name,
-    )?;
-    if let Some(skip) = skip {
-        program.preassign_label_to_next_insn(skip);
-    }
-    Ok(())
 }
 
 /// Deletes the row with the rowid `rowid`. The statement halts with
@@ -970,19 +562,7 @@ fn lower_equal(
     column_reg: usize,
     next: crate::vdbe::BranchOffset,
 ) {
-    let value_reg = match equal.to {
-        Operand::Is(value) => value.reg,
-        Operand::SetForEachRow(value) => {
-            turso_assert_eq!(value.columns(), 1, "a test compares one value");
-            let reg = program.alloc_register();
-            value.lower(program, reg);
-            reg
-        }
-    };
-    let (lhs, rhs) = match equal.operands {
-        OperandOrder::ColumnFirst => (column_reg, value_reg),
-        OperandOrder::ValueFirst => (value_reg, column_reg),
-    };
+    let (lhs, rhs) = (column_reg, equal.to.reg);
     let other_spelling = equal.or_spelling.map(|spelling| {
         let passed = program.allocate_label();
         program.emit_insn(Insn::Eq {
@@ -1002,7 +582,7 @@ fn lower_equal(
             NullColumn::Passes => CmpInsFlags::default(),
             NullColumn::Fails => CmpInsFlags::default().jump_if_null(),
         },
-        collation: equal.collation,
+        collation: CollationSeq::for_internal_values(),
     });
     if let Some(passed) = other_spelling {
         program.preassign_label_to_next_insn(passed);
@@ -1059,6 +639,21 @@ fn table_of_cursor(program: &ProgramBuilder, cursor: usize) -> Arc<BTreeTable> {
 impl PlainTable {
     /// The cursor of the table, for the lowering of an operation in another
     /// file of this folder.
+    pub(super) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// The name of the table, for the change counts of the connection.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl<'r, 's> Capture<'r, 's> {
+    pub(super) fn resolver(&self) -> &'r Resolver<'s> {
+        self.resolver
+    }
+
     pub(super) fn cursor(&self) -> usize {
         self.cursor
     }

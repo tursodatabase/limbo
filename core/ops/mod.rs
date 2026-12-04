@@ -28,6 +28,7 @@ mod row;
 pub mod row_loop;
 pub mod row_write;
 pub mod rowid_watermark;
+pub mod scan;
 pub mod schema_change;
 pub mod schema_memory;
 pub mod seek;
