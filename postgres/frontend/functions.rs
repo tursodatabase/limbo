@@ -2002,7 +2002,7 @@ fn json_array_layout(
         .find(|ty| ty.name == element_type)
         .and_then(|ty| match &ty.support {
             crate::pg_type::Support::Registered(ty) => ty.array_element(),
-            crate::pg_type::Support::NotRegistered(_) => None,
+            crate::pg_type::Support::NotRegistered(_) | crate::pg_type::Support::Pseudo(_) => None,
         });
     let (element, dimensions) = match element_of_values {
         Some(element) => (JsonElement::of_type(element), dimensions + 1),
