@@ -64,6 +64,45 @@ fn scan_of_table_with_index_root_page_is_corrupt() {
     }
 }
 
+/// A table b-tree whose rightmost child pointer points to the root of another table has
+/// rowids that go down from one leaf to the next. A scan must return a corruption error.
+/// Before the fix, a scan returned the rows of both tables, and a one-pass UPDATE that
+/// balanced the tree could seek back to an earlier leaf and scan the same rows forever.
+#[test]
+fn scan_into_subtree_with_smaller_rowids_is_corrupt() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("rowids-go-down.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "page_size", PAGE_SIZE).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t1(a INTEGER PRIMARY KEY, b BLOB);
+             CREATE TABLE t2(a INTEGER PRIMARY KEY, b BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+             INSERT INTO t1 SELECT i, zeroblob(100) FROM n;
+             INSERT INTO t2 SELECT * FROM t1;",
+        )
+        .unwrap();
+    }
+    let t1_root = root_page_of(&path, "t1");
+    let t2_root = root_page_of(&path, "t2");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let header = (t1_root as usize - 1) * PAGE_SIZE;
+    assert_eq!(
+        bytes[header], 5,
+        "the root of t1 must be a table interior page"
+    );
+    // The rightmost child pointer is at byte 8 of the interior page header.
+    bytes[header + 8..header + 12].copy_from_slice(&t2_root.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let err = limbo_exec_rows_fallible(&db, &conn, "SELECT a FROM t1")
+        .expect_err("a scan of rowids that go down must fail");
+    assert!(is_corrupt(&err), "expected Corrupt, got {err}");
+}
+
 /// An index interior cell whose left child is the page itself makes the
 /// b-tree a loop. A seek that goes to that child, and PRAGMA integrity_check,
 /// must not panic. Before the fix, an assertion in the index seek panicked.

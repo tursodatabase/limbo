@@ -961,6 +961,12 @@ pub struct BTreeCursor {
     /// against the root page and not against the kind of the cursor. See
     /// [Self::expected_kind_is_index].
     any_kind: bool,
+    /// The rowid of the last cell of the table leaf that a forward scan left, until the scan
+    /// reaches the next leaf with cells. In a table b-tree the rowids increase from leaf to
+    /// leaf. A corrupt child pointer can put a subtree with smaller rowids after a leaf. A
+    /// write that balances the tree seeks its rowid again, and the seek can go back to an
+    /// earlier leaf, so a one-pass UPDATE can then scan the same rows again and again.
+    next_scan_prev_rowid: Option<i64>,
     /// Maintain count of the number of records in the btree. Used for the `Count` opcode
     count: usize,
     /// Stores the cursor context before rebalancing so that a seek can be done later
@@ -1380,6 +1386,7 @@ impl BTreeCursor {
             noted_payload: NotedPayload::NONE,
             index_info,
             any_kind: false,
+            next_scan_prev_rowid: None,
             count: 0,
             context: None,
             valid_state,
@@ -1926,6 +1933,11 @@ impl BTreeCursor {
                 );
 
                 let is_index = mem_page.is_index()?;
+                if is_leaf && !is_index && cell_count > 0 && cell_idx + 1 >= cell_count as i32 {
+                    // The scan leaves this leaf. The next leaf must start with a larger rowid.
+                    self.next_scan_prev_rowid =
+                        Some(contents.cell_table_leaf_read_rowid(cell_count - 1)?);
+                }
                 let should_skip_advance = is_index
                 && self.going_upwards // we are going upwards, this means we still need to visit divider cell in an index
                 && self.stack.current_cell_index() >= 0 && self.stack.current_cell_index() < cell_count as i32; // if we weren't on a
@@ -1982,6 +1994,7 @@ impl BTreeCursor {
                                 continue;
                             } else {
                                 // If none of the ancestor pages have more children to iterate, that means we are at the end of the btree and should stop iterating.
+                                self.next_scan_prev_rowid = None;
                                 return Ok(IOResult::Done(false));
                             }
                         }
@@ -1995,6 +2008,15 @@ impl BTreeCursor {
                 );
 
                 if is_leaf {
+                    if let Some(prev_rowid) = self.next_scan_prev_rowid.take() {
+                        let rowid = contents.cell_table_leaf_read_rowid(cell_idx)?;
+                        if unlikely(rowid <= prev_rowid) {
+                            crate::bail_corrupt_error!(
+                                "rowid {rowid} on table leaf page {} is not larger than rowid {prev_rowid} on the previous leaf",
+                                mem_page.get().id()
+                            );
+                        }
+                    }
                     return Ok(IOResult::Done(true));
                 }
                 if is_index && self.going_upwards {
@@ -2096,6 +2118,7 @@ impl BTreeCursor {
     fn move_to_root_nonblock(&mut self) -> IOResultOr<Option<Completion>> {
         self.seek_state = CursorSeekState::Start;
         self.going_upwards = false;
+        self.next_scan_prev_rowid = None;
         tracing::trace!(root_page = self.root_page);
         // Like moveToRoot in SQLite, the root page must be of the kind of the cursor. A corrupt
         // schema can give a table cursor the root page of an index, or the reverse. The stack
