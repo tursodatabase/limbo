@@ -322,7 +322,7 @@ pub fn datetime_result_type(name: &str) -> Option<&'static str> {
         "timetz" | "timetz_in" | "timetz_larger" | "timetz_mi_interval" | "timetz_pl_interval"
         | "timetz_recv" | "timetz_smaller" | "interval_pl_timetz" => "timetz",
         "interval" | "interval_in" | "interval_larger" | "interval_smaller" | "interval_avg"
-        | "interval_recv" | "interval_sum" | "percentile_cont_interval_final" | "time_mi_time" | "age" => "interval",
+        | "interval_recv" | "interval_sum" | "percentile_cont_interval_final" | "time_mi_time" => "interval",
         _ => return None,
     })
 }

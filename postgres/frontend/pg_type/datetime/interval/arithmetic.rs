@@ -5,7 +5,10 @@
 use super::super::arithmetic::{
     date_to_timestamp, is_infinite_timestamp, timestamp_out_of_range, timestamp_plus_interval,
 };
-use super::super::calendar::USECS_PER_DAY;
+use super::super::calendar::{
+    days_in_month, timestamp_to_tm, HOURS_PER_DAY, SECS_PER_MINUTE, USECS_PER_DAY, USECS_PER_HOUR,
+    USECS_PER_MINUTE, USECS_PER_SEC,
+};
 use super::Interval;
 use crate::error::sqlstate_error;
 use turso_core::Result;
@@ -439,4 +442,77 @@ pub(crate) fn make_interval(
         .checked_add(micros.round_ties_even() as i64)
         .ok_or_else(interval_out_of_range)?;
     finite(Interval { month, day, time })
+}
+
+/// `timestamp_age` and `timestamptz_age`: the difference of two timestamps in
+/// years, months, days and time, borrowing the length of a month from the
+/// calendar.
+pub(crate) fn timestamp_age(first: i64, second: i64) -> Result<Interval> {
+    if first == i64::MIN {
+        return if second == i64::MIN {
+            Err(interval_out_of_range())
+        } else {
+            Ok(Interval::NOBEGIN)
+        };
+    }
+    if first == i64::MAX {
+        return if second == i64::MAX {
+            Err(interval_out_of_range())
+        } else {
+            Ok(Interval::NOEND)
+        };
+    }
+    if second == i64::MIN {
+        return Ok(Interval::NOEND);
+    }
+    if second == i64::MAX {
+        return Ok(Interval::NOBEGIN);
+    }
+    let (tm1, fsec1) = timestamp_to_tm(first).ok_or_else(timestamp_out_of_range)?;
+    let (tm2, fsec2) = timestamp_to_tm(second).ok_or_else(timestamp_out_of_range)?;
+    let flipped = first < second;
+    let sign = if flipped { -1 } else { 1 };
+    let mut usec = sign * (fsec1 - fsec2);
+    let mut sec = sign * (tm1.sec - tm2.sec);
+    let mut min = sign * (tm1.min - tm2.min);
+    let mut hour = sign * (tm1.hour - tm2.hour);
+    let mut mday = sign * (tm1.mday - tm2.mday);
+    let mut mon = sign * (tm1.mon - tm2.mon);
+    let mut year = sign * (tm1.year - tm2.year);
+    while usec < 0 {
+        usec += USECS_PER_SEC as i32;
+        sec -= 1;
+    }
+    while sec < 0 {
+        sec += SECS_PER_MINUTE;
+        min -= 1;
+    }
+    while min < 0 {
+        min += 60;
+        hour -= 1;
+    }
+    while hour < 0 {
+        hour += HOURS_PER_DAY;
+        mday -= 1;
+    }
+    while mday < 0 {
+        let month_of = if flipped { &tm1 } else { &tm2 };
+        mday += days_in_month(month_of.year, month_of.mon);
+        mon -= 1;
+    }
+    while mon < 0 {
+        mon += 12;
+        year -= 1;
+    }
+    let total_months = i64::from(sign) * (i64::from(year) * 12 + i64::from(mon));
+    let time = i64::from(sign)
+        * (i64::from(hour) * USECS_PER_HOUR
+            + i64::from(min) * USECS_PER_MINUTE
+            + i64::from(sec) * USECS_PER_SEC
+            + i64::from(usec));
+    finite(Interval {
+        month: i32::try_from(total_months).map_err(|_| interval_out_of_range())?,
+        day: sign * mday,
+        time,
+    })
 }

@@ -1,6 +1,7 @@
 use crate::acl::{acl_role_name, Privileges as AclPrivileges};
 use crate::catalog::{regclass_text, role_name_by_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use crate::pg_type::StoredInterval;
 use crate::pg_type::{
     built_in_type_named, char_text, lookup_type_name, regtype_text, type_input, NamedTypeKind,
 };
@@ -133,6 +134,12 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             .checking_argument_types(check_date_trunc_types)
             .returning_argument_type(1),
         )
+        .extension_function(pg_scalar_function(
+            "age",
+            FunctionArity::OneOf(&[1, 2]),
+            false,
+            exec_age,
+        ))
 }
 
 /// Refuses date_trunc when its second argument is not timestamp or
@@ -160,6 +167,31 @@ fn check_date_trunc_types(types: &[String]) -> Result<()> {
             None,
         )),
     }
+}
+
+/// `age(first, second)`, and `age(second)` as the age at midnight today. The
+/// arguments are stored timestamps: `choose_function` casts a date and a
+/// literal to one.
+fn exec_age(context: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<StoredInterval>> {
+    let operand = |index: usize| match args[index].get_value() {
+        Value::Null => Ok(None),
+        Value::Numeric(Numeric::Integer(micros)) => Ok(Some(*micros)),
+        other => Err(LimboError::InternalError(format!(
+            "{other} is not a timestamp"
+        ))),
+    };
+    let (first, second) = if args.len() == 2 {
+        (operand(0)?, operand(1)?)
+    } else {
+        let today = context.statement_times().transaction;
+        let micros = crate::pg_type::timestamp_from_unix(today.secs, i64::from(today.micros));
+        let midnight = micros.div_euclid(86_400_000_000) * 86_400_000_000;
+        (Some(midnight), operand(0)?)
+    };
+    let (Some(first), Some(second)) = (first, second) else {
+        return Ok(None);
+    };
+    crate::pg_type::timestamp_age(first, second).map(|age| Some(StoredInterval(age.to_value())))
 }
 
 /// date_trunc(field, timestamp) and date_trunc(field, timestamptz). The result

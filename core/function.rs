@@ -129,7 +129,7 @@ pub enum ExtFunc {
         receives_argument_types: bool,
         /// FIXME(pg-catalog): HACK. Set only by
         /// `ExternalFunc::checking_argument_types`, for
-        /// date_trunc and age. Called at compile time
+        /// date_trunc. Called at compile time
         /// with the type name of each argument, with a domain replaced by its
         /// base type, as `receives_argument_types` passes it; an error refuses
         /// the statement.
@@ -149,7 +149,7 @@ pub enum ExtFunc {
 
 /// FIXME(pg-catalog): HACK. The type of the check that
 /// `ExternalFunc::checking_argument_types` sets, for
-/// date_trunc and age. A function called at
+/// date_trunc. A function called at
 /// compile time with the type name of each argument, with a domain replaced
 /// by its base type;
 /// an error refuses the statement. A pg_proc and pg_operator lookup replaces

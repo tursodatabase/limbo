@@ -13,11 +13,13 @@ use crate::error::sqlstate_error;
 pub(crate) use arithmetic::{
     date_minus_interval, date_plus_interval, interval_difference, interval_divide,
     interval_justify_days, interval_justify_hours, interval_justify_interval, interval_minus,
-    interval_multiply, interval_negate, interval_plus, make_interval, timestamp_minus_interval,
-    timestamp_plus_interval_of,
+    interval_multiply, interval_negate, interval_plus, make_interval, timestamp_age,
+    timestamp_minus_interval, timestamp_plus_interval_of,
 };
 use input::interval_input;
-pub(crate) use operators::{register_interval_operator_functions, IntervalOperator};
+pub(crate) use operators::{
+    register_interval_operator_functions, IntervalOperator, StoredInterval,
+};
 use output::interval_output;
 pub(crate) use output::interval_text;
 use std::cmp::Ordering;

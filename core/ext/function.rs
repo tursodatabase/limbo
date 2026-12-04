@@ -54,7 +54,7 @@ impl ExternalFunc {
         self
     }
 
-    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc and age in
+    /// FIXME(pg-catalog): HACK. Its only caller is date_trunc in
     /// postgres/frontend/functions.rs. It stands in for PostgreSQL choosing an
     /// operator or function by its argument types from pg_operator or pg_proc
     /// when it plans the statement, which tursopg cannot do yet. A pg_proc and

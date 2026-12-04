@@ -277,7 +277,7 @@ struct IntervalFunction(IntervalOperator);
 
 /// An interval in its stored form. Returning one gives the function the type
 /// `interval`.
-struct StoredInterval(Value);
+pub(crate) struct StoredInterval(pub(crate) Value);
 
 impl ScalarReturn for StoredInterval {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("interval"));

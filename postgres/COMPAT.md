@@ -346,7 +346,7 @@ timetz, and arrays of every date and time type
 (`date[]`, `time[]`, `timestamp[]`, `timestamptz[]` and `interval[]` included), are rejected as not
 supported (0A000) in column types, casts, typed literals and domains. So are
 `CURRENT_TIME` and the built-in functions that
-return date, time, timetz or interval that tursopg has not ported (`LOCALTIME` is `now()::time`), such as `age`, `make_date`, `to_date`
+return date, time, timetz or interval that tursopg has not ported (`LOCALTIME` is `now()::time`), such as `make_date`, `to_date`
 and `date()`.
 
 An interval is stored as PostgreSQL stores it, in 16 bytes: the microseconds,
@@ -363,7 +363,7 @@ date`, `interval + timestamp`, `interval + timestamptz`, and `timestamp - timest
 which give an interval. An untyped literal next to
 one of these is read as PostgreSQL resolves it: `timestamp + '1 day'` reads an interval and
 `timestamp - '1 day'` fails with 22007. `justify_days`, `justify_hours`, `justify_interval`, `make_interval` without
-named arguments work. Gaps: an interval type
+named arguments and `age` work. Gaps: an interval type
 modifier (`interval(3)`, `interval day to second`) and an interval array fail with 0A000;
 `sum` and `avg` of an interval fail with 0A000; `extract`, `date_part` and `to_char` of an
 interval, `isfinite(interval)` and `date_trunc` of an interval are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
@@ -497,7 +497,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | Row-wise comparison | ❌ Not supported | Row constructors `(a,b) < (c,d)` fail to translate |
 | SELECT ... FOR UPDATE/SHARE | ❌ Not supported | Rejected |
 | SELECT FOR NO KEY UPDATE/SELECT FOR KEY SHARE lock modes | ❌ Not supported | Rejected |
-| interval data type | 🟡 Partial | Registered type, stored as PostgreSQL stores it; input of every `interval_in` form, the postgres output style, the comparisons and the arithmetic operators of `pg_operator`, `justify_*` and `make_interval`. No type modifier, no array, no `sum` or `avg`, no `extract`; see the date and time paragraph above. |
+| interval data type | 🟡 Partial | Registered type, stored as PostgreSQL stores it; input of every `interval_in` form, the postgres output style, the comparisons and the arithmetic operators of `pg_operator`, `age`, `justify_*` and `make_interval`. No type modifier, no array, no `sum` or `avg`, no `extract`; see the date and time paragraph above. |
 | SYSTEM_USER | ❌ Not supported | current_user, current_role and session_user are supported |
 | TABLE statement | ✅ Supported | |
 | Underscores (_) for thousands separators | ✅ Supported | |

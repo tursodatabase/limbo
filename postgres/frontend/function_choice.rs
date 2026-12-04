@@ -147,6 +147,9 @@ pub(crate) fn choose_function(
             return Ok(choice);
         }
     }
+    if name == "age" && matches!(args.len(), 1 | 2) {
+        return choose_age(&args);
+    }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
     }
@@ -524,6 +527,47 @@ fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice 
         cast_args: vec![],
         cast_result: Some(type_named("numeric")),
     })
+}
+
+/// The choice of `age(timestamp)` and `age(timestamp, timestamp)`, and of the
+/// versions for timestamptz, which compute alike in UTC. A date is cast to a
+/// timestamp, and an untyped literal to the type of the other argument, or to
+/// timestamptz. An argument of any other type finds no function.
+///
+/// FIXME(pg-catalog): This hand-codes the four rows of `age` in pg_proc and the
+/// implicit casts to their arguments. Resolving the call by the rows replaces it.
+fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
+    let other_is_timestamp = args.len() == 2
+        && args
+            .iter()
+            .any(|arg| registered_time_type(arg) == Some("timestamp"));
+    let mut cast_args = Vec::new();
+    for arg in args {
+        cast_args.push(match arg {
+            OperandType::StringLiteral(_) | OperandType::Untyped => {
+                Some(type_named(if other_is_timestamp {
+                    "timestamp"
+                } else {
+                    "timestamptz"
+                }))
+            }
+            OperandType::Unnamed => None,
+            _ => match registered_time_type(arg) {
+                Some("timestamp" | "timestamptz") => None,
+                Some("date") => Some(type_named("timestamp")),
+                _ => {
+                    let names: Vec<String> = args.iter().map(operand_type_name).collect();
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    return Err(undefined_function("age", &names));
+                }
+            },
+        });
+    }
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
 }
 
 /// The registered date, timestamp, timestamptz or interval type of an operand.
