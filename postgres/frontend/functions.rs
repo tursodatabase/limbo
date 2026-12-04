@@ -340,9 +340,6 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             Value::Null => None,
             _ => Some(turso_pg_parser::quote_identifier(&text_arg(args, 0))),
         },
-        "quote_literal"(FunctionArity::Exact(1), true) => {
-            exec_quote_literal(args[0].get_value())
-        },
         "json_strip_nulls"(FunctionArity::Exact(1), true) => {
             exec_json_strip_nulls(args[0].get_value())?
         },
@@ -1030,18 +1027,6 @@ fn exec_version() -> String {
         "PostgreSQL {SERVER_VERSION} (Turso v{})",
         env!("CARGO_PKG_VERSION")
     )
-}
-
-/// PostgreSQL's quote_literal(): wrap a value in single quotes for inclusion
-/// in SQL, doubling embedded quotes. Backslashes force the E'' escape-string
-/// form so the result reads back identically regardless of
-/// standard_conforming_strings.
-fn exec_quote_literal(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => None,
-        Value::Text(t) => Some(quote_literal(t.as_str())),
-        other => Some(quote_literal(&other.to_string())),
-    }
 }
 
 /// `text` as PostgreSQL's quote_literal() writes it: in single quotes, with

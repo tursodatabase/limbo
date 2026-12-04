@@ -29,7 +29,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 30] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 29] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -55,7 +55,6 @@ const NUMERIC_ROWS: [(&str, NumericRow); 30] = [
     ("concat", NumericRow::CastToText),
     ("concat_ws", NumericRow::CastToText),
     ("format", NumericRow::CastToText),
-    ("quote_literal", NumericRow::CastToText),
     ("sum", NumericRow::Aggregate),
     ("avg", NumericRow::Aggregate),
     ("to_char", NumericRow::CastToFloat8),

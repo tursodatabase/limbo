@@ -79,6 +79,10 @@ const NATIVE: &[u32] = &[
     1081, // format_type
     1194, // log10
     1282, // quote_ident
+    1283, // quote_literal
+    1285, // quote_literal
+    1289, // quote_nullable
+    1290, // quote_nullable
     1299, // now
     1317, // length
     1318, // length

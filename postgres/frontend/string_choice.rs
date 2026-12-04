@@ -19,6 +19,7 @@ const INT4: i64 = 23;
 const TEXT: i64 = 25;
 const BPCHAR: i64 = 1042;
 const NAME: i64 = 19;
+const ANYELEMENT: i64 = 2283;
 
 /// The rows of `pg_proc` that tursopg runs for the string functions, and the
 /// function that runs each.
@@ -50,6 +51,10 @@ const FUNCTIONS: &[(i64, &str)] = &[
     (885, "btrim"),
     (936, "substring"),
     (937, "substring"),
+    (1283, "quote_literal"),
+    (1285, "quote_literal"),
+    (1289, "quote_nullable"),
+    (1290, "quote_nullable"),
     (1317, "length"),
     (1318, "bpcharlen"),
     (1367, "bpcharlen"),
@@ -147,6 +152,9 @@ fn choose_row(name: &str, operands: &[Operand], args: &[OperandType]) -> Result<
     let Some((_, function)) = FUNCTIONS.iter().find(|(oid, _)| *oid == row.oid) else {
         return Err(not_supported(signature(name, args)));
     };
+    if row.arg_types.contains(&ANYELEMENT) && operands.iter().any(|o| matches!(o, Operand::Array)) {
+        return Err(not_supported(signature(name, args)));
+    }
     let function = function_for_collation(function, operands);
     let cast_args: Vec<Option<ast::Type>> = row
         .arg_types
@@ -223,6 +231,7 @@ fn takes(row: &Candidate, operands: &[Operand]) -> bool {
         .zip(operands)
         .all(|(expected, operand)| match operand {
             Operand::Unknown => true,
+            _ if *expected == ANYELEMENT => true,
             Operand::Known(oid) => implicitly_casts(*oid, *expected),
             Operand::Array | Operand::Unmatchable => false,
         })
@@ -276,6 +285,8 @@ fn function_for_collation(function: &str, operands: &[Operand]) -> String {
 fn cast_to(expected: i64, operand: Operand) -> Option<ast::Type> {
     let name = match (expected, operand) {
         (TEXT, Operand::Known(BPCHAR)) => "text",
+        (ANYELEMENT, Operand::Known(oid)) if oid != TEXT => "text",
+        (ANYELEMENT, Operand::Unmatchable) => "text",
         (BYTEA, Operand::Unknown) => "bytea",
         (INT4, Operand::Unknown) => "int4",
         (INT8, Operand::Unknown) => "bigint",
@@ -495,6 +506,23 @@ mod tests {
     }
 
     #[test]
+    fn quote_literal_takes_the_text_of_any_other_type() {
+        assert_eq!(chosen("quote_literal", &[text()]), (None, vec![]));
+        assert_eq!(
+            chosen("quote_literal", &[registered("boolean")]),
+            (None, vec![Some("text".to_string())])
+        );
+        assert_eq!(
+            chosen("quote_nullable", &[integer()]),
+            (None, vec![Some("text".to_string())])
+        );
+        assert_eq!(
+            chosen("quote_literal", &[registered("bpchar")]),
+            (None, vec![Some("text".to_string())])
+        );
+    }
+
+    #[test]
     fn varchar_and_name_run_as_text_without_a_cast() {
         assert_eq!(
             chosen(
@@ -526,5 +554,19 @@ mod tests {
             );
             assert_eq!(chosen(function, &[registered("varchar")]).0, None);
         }
+    }
+
+    #[test]
+    fn a_row_that_tursopg_does_not_run_is_refused() {
+        let error = choice("get_bit", &[literal(), integer()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("function get_bit(unknown, integer) is not supported"));
+        let array = OperandType::Engine {
+            ty: EngineType::Integer,
+            array_dimensions: 1,
+        };
+        let error = choice("quote_literal", &[array]).unwrap_err().to_string();
+        assert!(error.contains("is not supported"));
     }
 }

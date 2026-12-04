@@ -77,6 +77,8 @@ pub(crate) fn register_string_functions(options: OpenOptions) -> OpenOptions {
         .extension_function(function("decode", two, decode))
         .extension_function(function("md5", one, md5))
         .extension_function(function("md5_bytea", one, md5_bytea))
+        .extension_function(function("quote_literal", one, quote_literal))
+        .extension_function(function("quote_nullable", one, quote_nullable))
 }
 
 fn function<O: ScalarReturn + 'static>(
@@ -404,6 +406,20 @@ fn md5(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
     Ok(Call::new("md5", args)
         .text(0)?
         .map(|text| md5::md5_hex(text.as_bytes())))
+}
+
+fn quote_nullable(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    Ok(Some(
+        Call::new("quote_nullable", args)
+            .text(0)?
+            .map_or_else(|| "NULL".to_string(), crate::functions::quote_literal),
+    ))
+}
+
+fn quote_literal(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    Ok(Call::new("quote_literal", args)
+        .text(0)?
+        .map(crate::functions::quote_literal))
 }
 
 /// The arguments of a call, read as the types of the row of `pg_proc`.
