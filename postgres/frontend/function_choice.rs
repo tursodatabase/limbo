@@ -164,7 +164,10 @@ pub(crate) fn choose_function(
                 &name
             };
             refuse_untyped_next_to_enum(what, &args[..args.len().min(2)], false)?;
-            FunctionChoice::LeftToTheEngine
+            match untyped_array_of_the_value(&name, &args) {
+                Some(choice) => choice,
+                None => FunctionChoice::LeftToTheEngine,
+            }
         }
         "to_char" if args.first().and_then(registered_time_type).is_some() => {
             FunctionChoice::Chosen(ChosenFunction {
@@ -194,6 +197,32 @@ pub(crate) fn choose_function(
         "coalesce" | "ifnull" | "greatest" | "least" => common_type_choice(&name, args)?,
         _ => FunctionChoice::LeftToTheEngine,
     })
+}
+
+/// The choice of `value = ANY('{...}')` and `value <> ALL('{...}')`, which the
+/// translator writes as a call of `array_contains(array, value)`: the string
+/// literal is the array of the type of the value, as PostgreSQL reads an
+/// operand of unknown type next to the element type of an `ANY`.
+fn untyped_array_of_the_value(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+    let [OperandType::StringLiteral(_), OperandType::Registered(element)] = args else {
+        return None;
+    };
+    if name != "array_contains"
+        || element.array_dimensions != 0
+        || !pg_type_oid(&element.name).is_some_and(crate::pg_type::has_array_form)
+    {
+        return None;
+    }
+    let array = ast::Type {
+        name: element.name.clone(),
+        size: element.size.clone(),
+        array_dimensions: 1,
+    };
+    Some(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: vec![Some(array), None],
+        cast_result: None,
+    }))
 }
 
 /// Whether the engine has a function `name` that takes `arg_count` arguments,

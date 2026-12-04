@@ -74,7 +74,7 @@ use crate::error::sqlstate_error;
 use crate::session::relation_lookup_namespaces;
 use std::sync::Arc;
 use turso_core::schema::{RelationKind, SchemaBuilder};
-use turso_core::types::{TextInput, Type};
+use turso_core::types::{Order, TextInput, Type};
 use turso_core::{Connection, Result};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_SYNTAX_ERROR,
@@ -465,6 +465,16 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
 pub(crate) fn type_modifier_input(oid: i64) -> Option<&'static str> {
     let row = turso_pg_catalog::PgType::by_oid(u32::try_from(oid).ok()?)?;
     turso_pg_catalog::PgProc::by_oid(row.typmodin).map(|function| function.proname)
+}
+
+/// Whether an array of the type with the pg_type oid `oid` can hold its
+/// elements: they compare by their stored form, so a type with an order of
+/// its own, such as numeric or bpchar, has no array.
+pub(crate) fn has_array_form(oid: i64) -> bool {
+    built_in_type(oid).is_some_and(|ty| {
+        matches!(&ty.support, Support::Registered(registered)
+            if !matches!(registered.order(), Order::Own(_)))
+    })
 }
 
 /// Whether the type written `name` takes no modifier: its `typmodin` in
