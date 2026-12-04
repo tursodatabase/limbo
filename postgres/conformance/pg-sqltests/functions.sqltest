@@ -2139,6 +2139,236 @@ expect {
     1.5|-1.5
 }
 
+test remainder-of-fractions-keeps-the-fraction {
+    SELECT 7.5 % 2, 0.5 % 3.5, 7.5::numeric % 2, -7.5 % 2, 7.5 % -2, 7 % 2.25, 7 % 2, -7 % 2;
+}
+expect {
+    1.5|0.5|1.5|-1.5|1.5|0.25|1|-1
+}
+
+test remainder-of-fractions-is-exact {
+    SELECT 9007199254740993 % 2.5, -9007199254740993 % 2.5, 0.1 % 0.03;
+}
+expect {
+    0.5|-0.5|0.01
+}
+
+test remainder-of-numeric-column-keeps-the-fraction {
+    CREATE TABLE amounts (a numeric);
+    INSERT INTO amounts VALUES (7.5), (-0.5);
+    SELECT a % 2 FROM amounts ORDER BY a;
+}
+expect {
+    -0.5
+    1.5
+}
+
+test remainder-of-numeric-columns-keeps-the-fraction {
+    CREATE TABLE amounts (a numeric(10, 2), b numeric);
+    INSERT INTO amounts VALUES (7.50, 2.5), (-7.25, 0.5);
+    SELECT a % b, b % a FROM amounts ORDER BY a;
+}
+expect {
+    -0.25|0.50
+    0.00|2.50
+}
+
+test mod-of-integer-and-numeric-is-exact {
+    SELECT mod(9007199254740993, 2.5), mod(-9007199254740993, 2.5), mod(7, 2.25), mod(0.1, 0.03);
+}
+expect {
+    0.5|-0.5|0.25|0.01
+}
+
+test mod-of-numeric-and-double-precision-errors {
+    SELECT mod(2.5, 1.5::float8);
+}
+@sqlstate 42883
+expect error {
+    function mod\(numeric, double precision\) does not exist
+}
+
+test mod-of-real-and-numeric-errors {
+    SELECT mod(1.5::real, 2.5);
+}
+@sqlstate 42883
+expect error {
+    function mod\(real, numeric\) does not exist
+}
+
+test mod-of-integer-columns-and-numeric-is-exact {
+    CREATE TABLE mod_integers (s smallint, i integer, b bigint, n numeric(10, 2));
+    INSERT INTO mod_integers VALUES (7, -7, 9007199254740993, 2.50);
+    SELECT mod(s, n), mod(i, n), mod(b, n), mod(n, s), mod(n, i), mod(n, b) FROM mod_integers;
+}
+expect {
+    2.00|-2.00|0.50|2.50|2.50|2.50
+}
+
+test mod-of-numeric-and-string-literal {
+    SELECT mod(7.5, '2'), mod('7', 2.5);
+}
+expect {
+    1.5|2.0
+}
+
+test mod-of-boolean-and-numeric-errors {
+    SELECT mod(true, 2.5);
+}
+@sqlstate 42883
+expect error {
+    function mod\(boolean, numeric\) does not exist
+}
+
+test mod-of-numeric-and-boolean-errors {
+    SELECT mod(2.5, true);
+}
+@sqlstate 42883
+expect error {
+    function mod\(numeric, boolean\) does not exist
+}
+
+test mod-of-boolean-column-and-numeric-column-errors {
+    CREATE TABLE mod_boolean (b boolean, n numeric(10, 2));
+    INSERT INTO mod_boolean VALUES (true, 7.50);
+    SELECT mod(b, n) FROM mod_boolean;
+}
+@sqlstate 42883
+expect error {
+    function mod\(boolean, numeric\) does not exist
+}
+
+test mod-of-numeric-column-and-boolean-column-errors {
+    CREATE TABLE mod_boolean (b boolean, n numeric(10, 2));
+    INSERT INTO mod_boolean VALUES (true, 7.50);
+    SELECT mod(n, b) FROM mod_boolean;
+}
+@sqlstate 42883
+expect error {
+    function mod\(numeric, boolean\) does not exist
+}
+
+test mod-of-text-column-and-numeric-errors {
+    CREATE TABLE mod_text (s text);
+    INSERT INTO mod_text VALUES ('3');
+    SELECT mod(s, 2.5) FROM mod_text;
+}
+@sqlstate 42883
+expect error {
+    function mod\(text, numeric\) does not exist
+}
+
+test mod-of-numeric-column-and-text-column-errors {
+    CREATE TABLE mod_text (s text, n numeric(10, 2));
+    INSERT INTO mod_text VALUES ('3', 7.50);
+    SELECT mod(n, s) FROM mod_text;
+}
+@sqlstate 42883
+expect error {
+    function mod\(numeric, text\) does not exist
+}
+
+test mod-of-date-column-and-numeric-errors {
+    CREATE TABLE mod_date (d date, n numeric(10, 2));
+    INSERT INTO mod_date VALUES ('2024-01-01', 7.50);
+    SELECT mod(d, 2.5) FROM mod_date;
+}
+@sqlstate 42883
+expect error {
+    function mod\(date, numeric\) does not exist
+}
+
+test mod-of-numeric-and-date-column-errors {
+    CREATE TABLE mod_date (d date, n numeric(10, 2));
+    INSERT INTO mod_date VALUES ('2024-01-01', 7.50);
+    SELECT mod(n, d) FROM mod_date;
+}
+@sqlstate 42883
+expect error {
+    function mod\(numeric, date\) does not exist
+}
+
+test mod-of-uuid-and-numeric-errors {
+    SELECT mod('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, 2.5);
+}
+@sqlstate 42883
+expect error {
+    function mod\(uuid, numeric\) does not exist
+}
+
+test mod-of-boolean-and-integer-errors {
+    SELECT mod(true, 3);
+}
+@sqlstate 42883
+expect error {
+    function mod\(boolean, integer\) does not exist
+}
+
+test mod-of-integer-column-and-boolean-column-errors {
+    CREATE TABLE mod_boolean (b boolean, i int);
+    INSERT INTO mod_boolean VALUES (true, 4);
+    SELECT mod(i, b) FROM mod_boolean;
+}
+@sqlstate 42883
+expect error {
+    function mod\(integer, boolean\) does not exist
+}
+
+test mod-of-text-column-and-integer-errors {
+    CREATE TABLE mod_text (s text);
+    INSERT INTO mod_text VALUES ('3');
+    SELECT mod(s, 3) FROM mod_text;
+}
+@sqlstate 42883
+expect error {
+    function mod\(text, integer\) does not exist
+}
+
+test mod-of-date-column-and-integer-errors {
+    CREATE TABLE mod_date (d date);
+    INSERT INTO mod_date VALUES ('2024-01-01');
+    SELECT mod(d, 3) FROM mod_date;
+}
+@sqlstate 42883
+expect error {
+    function mod\(date, integer\) does not exist
+}
+
+test mod-of-double-precision-column-and-integer-errors {
+    CREATE TABLE mod_float (f float8);
+    INSERT INTO mod_float VALUES (2.5);
+    SELECT mod(f, 2) FROM mod_float;
+}
+@sqlstate 42883
+expect error {
+    function mod\(double precision, integer\) does not exist
+}
+
+test mod-of-integer-column-and-real-column-errors {
+    CREATE TABLE mod_float (i int, r real);
+    INSERT INTO mod_float VALUES (4, 1.5);
+    SELECT mod(i, r) FROM mod_float;
+}
+@sqlstate 42883
+expect error {
+    function mod\(integer, real\) does not exist
+}
+
+test mod-of-integer-columns-of-different-sizes {
+    CREATE TABLE mod_sizes (s smallint, i int, b bigint);
+    INSERT INTO mod_sizes VALUES (7, -11, 9007199254740993);
+    SELECT mod(s, i), mod(i, s), mod(b, i), mod(s, 2), mod(b, 10) FROM mod_sizes;
+}
+expect {
+    7|-4|9|1|3
+}
+
+test remainder-of-fraction-by-zero {
+    SELECT 7.5 % 0;
+}
+@sqlstate 22012
+expect error {}
+
 test mod-with-null-is-null {
     SELECT coalesce(mod(NULL, 0)::text, '<null>'), coalesce(mod(1, NULL)::text, '<null>');
 }

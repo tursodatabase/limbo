@@ -799,6 +799,36 @@ expect error {
     operator does not exist: numeric % double precision
 }
 
+test double-precision-modulo-numeric-errors {
+    CREATE TABLE double_and_numeric (n numeric(10, 2), f double precision);
+    INSERT INTO double_and_numeric VALUES (7.50, 2.5);
+    SELECT f % n FROM double_and_numeric;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: double precision % numeric
+}
+
+test numeric-modulo-real-errors {
+    CREATE TABLE numeric_and_real (n numeric(10, 2), r real);
+    INSERT INTO numeric_and_real VALUES (7.50, 2.5);
+    SELECT n % r FROM numeric_and_real;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric % real
+}
+
+test numeric-modulo-double-precision-cast-errors {
+    CREATE TABLE numeric_and_cast (n numeric(10, 2));
+    INSERT INTO numeric_and_cast VALUES (7.50);
+    SELECT n % 2.5::float8 FROM numeric_and_cast;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: numeric % double precision
+}
+
 # tursopg gives the type text to a jsonb value that a cast returns. That type
 # has a `-`, so tursopg does not refuse the arithmetic of text.
 @compat-gap "operator:text + int4"

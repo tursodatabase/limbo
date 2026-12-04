@@ -6,7 +6,7 @@
 use crate::catalog::{pg_type_category, pg_type_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
-use crate::operators::operand_type_name;
+use crate::operators::{implicitly_casts, operand_oid, operand_type_name};
 use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
 use crate::procs::PROCS;
 use turso_core::ast;
@@ -132,7 +132,17 @@ pub(crate) fn choose_function(
     }
     let args = args();
     if PROCS.iter().any(|row| row.name == name) {
-        check_arguments_that_never_cast(&name, &args)?;
+        // FIXME(pg-catalog): `PROCS` has every pg_proc row of `mod`, but only
+        // some rows of the other functions, so only for `mod` does a missing
+        // row show that PostgreSQL has no function that takes the arguments
+        // through implicit casts. A lookup of every function in pg_proc, with
+        // the implicit casts of pg_cast, replaces this choice.
+        let takes = if name == "mod" {
+            takes_through_implicit_cast
+        } else {
+            takes_type_without_casts
+        };
+        check_some_row_takes_arguments(&name, &args, takes)?;
     }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
@@ -244,38 +254,55 @@ const ANY: i64 = 2276;
 const ANYELEMENT: i64 = 2283;
 const ANYNONARRAY: i64 = 2776;
 
-/// FIXME(pg-catalog): `PROCS` has the rows of some functions only, so a call of another function is left to the engine, and a call of one of these is checked here for the arguments whose type has no implicit cast. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this.
-/// Fails with 42883 when a function that `PROCS` has takes no argument of the
-/// registered type that an operand has. A type of category U, such as uuid,
-/// has no implicit cast to another type, so only a row of its own type, or of
-/// a polymorphic type, takes it.
-fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<()> {
-    let oids: Vec<Option<i64>> = args.iter().map(oid_without_casts).collect();
-    if oids.iter().all(Option::is_none) {
-        return Ok(());
-    }
+/// FIXME(pg-catalog): `PROCS` has the rows of some functions only, so a call of another function is left to the engine, and a call of one of these is checked here with `takes`. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this.
+/// Fails with 42883 when `PROCS` has rows of `name` with as many arguments as
+/// `args`, and no row takes each argument. `takes(expected, arg)` tells
+/// whether a row whose argument type is `expected` takes `arg`.
+fn check_some_row_takes_arguments(
+    name: &str,
+    args: &[OperandType],
+    takes: fn(i64, &OperandType) -> bool,
+) -> Result<()> {
     let mut same_arity = PROCS
         .iter()
         .filter(|row| row.name == name && row.arg_types.len() == args.len())
         .peekable();
-    if same_arity.peek().is_none() {
-        return Ok(());
-    }
-    let takes_arguments = |row: &crate::procs::Proc| {
-        row.arg_types
-            .iter()
-            .zip(&oids)
-            .all(|(&expected, oid)| match oid {
-                Some(oid) => expected == *oid || matches!(expected, ANY | ANYELEMENT | ANYNONARRAY),
-                None => true,
-            })
-    };
-    if same_arity.any(takes_arguments) {
+    if same_arity.peek().is_none()
+        || same_arity.any(|row| {
+            row.arg_types
+                .iter()
+                .zip(args)
+                .all(|(&expected, arg)| takes(expected, arg))
+        })
+    {
         return Ok(());
     }
     let names: Vec<String> = args.iter().map(operand_type_name).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     Err(undefined_function(name, &names))
+}
+
+/// Whether an argument of type `expected` takes `arg` when `arg` has a
+/// registered type with no implicit casts. A type of category U, such as
+/// uuid, has no implicit cast to another type, so only an argument of its own
+/// type, or of a polymorphic type, takes it. Any other operand passes, because
+/// the implicit casts of its type are not checked.
+fn takes_type_without_casts(expected: i64, arg: &OperandType) -> bool {
+    match oid_without_casts(arg) {
+        Some(oid) => expected == oid || matches!(expected, ANY | ANYELEMENT | ANYNONARRAY),
+        None => true,
+    }
+}
+
+/// Whether an argument of type `expected` takes `arg` as it is or through an
+/// implicit cast, as PostgreSQL refuses `mod(true, 2)` and `mod(2.5, 1.5::float8)`.
+/// A string literal, a parameter or a value of no type fits any argument.
+fn takes_through_implicit_cast(expected: i64, arg: &OperandType) -> bool {
+    match arg {
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => true,
+        _ => operand_oid(arg)
+            .is_some_and(|(oid, dimensions)| dimensions == 0 && implicitly_casts(oid, expected)),
+    }
 }
 
 /// The `oid` of the registered type of `arg` when the type has no implicit
@@ -349,7 +376,10 @@ fn cast_numeric_to_float8(args: Vec<OperandType>) -> FunctionChoice {
 /// `abs`, `sign`, `ceil`, `floor`, `trunc`, `round` and `mod` of a numeric
 /// give a numeric, computed on its digits.
 fn choose_numeric_function(name: &str, args: &[OperandType]) -> FunctionChoice {
-    if !args.first().is_some_and(is_numeric) {
+    // mod(numeric, numeric) casts an integer in either position to numeric,
+    // as `9007199254740993 % 2.5` does. The other functions take the numeric
+    // first.
+    if name != "mod" && !args.first().is_some_and(is_numeric) {
         return FunctionChoice::LeftToTheEngine;
     }
     let Some(function) = numeric_function_name(name) else {
