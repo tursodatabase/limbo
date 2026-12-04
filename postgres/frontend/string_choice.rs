@@ -2,15 +2,12 @@
 //!
 //! FIXME(pg-catalog): This resolves the overloads of the string functions among the rows of pg_proc with a simplified `func_select_candidate`: the implicit casts of `pg_cast`, then the most exact matches, then the conversions to text, then text for an argument of unknown type. A resolver over every function replaces it.
 
-use crate::catalog::pg_type_oid;
 use crate::error::not_supported;
 use crate::functions::undefined_function;
 use crate::operators::{implicitly_casts, operand_oid, operand_type_name};
 use crate::procs::PROCS;
 use turso_core::ast;
-use turso_core::dialect::{
-    BuiltinType, ChosenFunction, EngineType, ExprType, ExprTyper, FunctionChoice, OperandType,
-};
+use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::Result;
 
 const BYTEA: i64 = 17;
@@ -93,17 +90,6 @@ const FUNCTIONS: &[(i64, &str)] = &[
     (6382, "bytea_reverse"),
 ];
 
-/// The functions that have a row for text and a row for bytea.
-const TEXT_OR_BYTEA_RESULT: &[&str] = &[
-    "substr",
-    "substring",
-    "overlay",
-    "btrim",
-    "ltrim",
-    "rtrim",
-    "reverse",
-];
-
 /// What a call knows about an operand.
 #[derive(Clone, Copy)]
 enum Operand {
@@ -121,7 +107,6 @@ enum Operand {
 struct Candidate {
     oid: i64,
     arg_types: Vec<i64>,
-    result: i64,
 }
 
 /// The choice of a call of a string function, or None for another function.
@@ -172,31 +157,6 @@ fn choose_row(name: &str, operands: &[Operand], args: &[OperandType]) -> Result<
     }))
 }
 
-/// The type of a call of a function in `TEXT_OR_BYTEA_RESULT`, from its argument types.
-pub(crate) fn text_or_bytea_call_type(
-    name: &str,
-    args: &[Box<ast::Expr>],
-    typer: &ExprTyper,
-) -> Option<ExprType> {
-    let name = name.to_ascii_lowercase();
-    if !TEXT_OR_BYTEA_RESULT.contains(&name.as_str()) {
-        return None;
-    }
-    let operands: Vec<Operand> = args
-        .iter()
-        .map(|arg| operand_of_type(&typer.type_of(arg)))
-        .collect();
-    let row = best_candidate(&name, &operands)?;
-    if row.result == BYTEA {
-        let type_def = typer.schema().get_type_def_unchecked("bytea")?;
-        return Some(ExprType::Custom {
-            type_def: type_def.clone(),
-            params: Vec::new(),
-        });
-    }
-    Some(ExprType::Builtin(BuiltinType::Text))
-}
-
 /// The row of `pg_proc` that runs a call of `name` with these operands.
 fn best_candidate(name: &str, operands: &[Operand]) -> Option<Candidate> {
     let mut best: Option<Candidate> = None;
@@ -220,7 +180,6 @@ fn candidates(name: &str, argument_count: usize) -> Vec<Candidate> {
         .map(|row| Candidate {
             oid: i64::from(row.oid),
             arg_types: row.proargtypes.iter().map(|oid| i64::from(*oid)).collect(),
-            result: i64::from(row.prorettype),
         })
         .collect()
 }
@@ -251,25 +210,6 @@ fn fit(row: &Candidate, operands: &[Operand]) -> (usize, usize, usize) {
         }
     }
     (exact, to_text, unknown_as_text)
-}
-
-fn operand_of_type(ty: &ExprType) -> Operand {
-    match ty {
-        ExprType::Untyped
-        | ExprType::Null
-        | ExprType::Unknown
-        | ExprType::NotKnownYet
-        | ExprType::RowValue => Operand::Unknown,
-        ExprType::Array { .. } => Operand::Array,
-        ExprType::Builtin(BuiltinType::Text) => Operand::Known(TEXT),
-        ExprType::Builtin(BuiltinType::Blob) => Operand::Known(BYTEA),
-        ExprType::Builtin(BuiltinType::Integer) => Operand::Known(INT4),
-        ExprType::Builtin(BuiltinType::Any) => Operand::Unknown,
-        ExprType::Builtin(_) => Operand::Unmatchable,
-        ExprType::Custom { type_def, .. } => {
-            pg_type_oid(&type_def.name).map_or(Operand::Unmatchable, Operand::Known)
-        }
-    }
 }
 
 /// FIXME(pg-collation): a `name` has the C collation, so `lower`, `upper` and `initcap` change ASCII letters only. A collation on each expression replaces this.
