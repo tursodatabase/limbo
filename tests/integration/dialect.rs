@@ -750,6 +750,13 @@ impl Dialect for NoMinusForTextDialect {
         true
     }
 
+    fn schema_builder(
+        &self,
+        enable_custom_types: bool,
+    ) -> Result<turso_core::schema::SchemaBuilder> {
+        turso_core::schema::builtin::schema_builder(enable_custom_types)?.builtin_type(&Loud)
+    }
+
     fn parse_internal(
         &self,
         sql: &str,
@@ -1604,7 +1611,6 @@ fn dialect_registers_a_type_written_in_rust() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    // `bool` is another name of the boolean type of core.
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s loud, b boolean, b2 bool) STRICT")
         .unwrap();
     conn.execute("INSERT INTO t VALUES (1, 'Hello', 'si', 'no'), (2, NULL, NULL, NULL)")
@@ -1628,8 +1634,7 @@ fn dialect_registers_a_type_written_in_rust() {
         ]
     );
 
-    // The boolean type of the dialect replaced the type of core, which
-    // reads `yes` as true, under both of its names.
+    // The boolean type refuses `yes` under both of its names.
     for values in ["(3, 'x', 'yes', 'no')", "(3, 'x', 'si', 'yes')"] {
         let error = conn
             .execute(format!("INSERT INTO t VALUES {values}"))
@@ -1953,7 +1958,7 @@ fn a_type_with_an_encode_cannot_be_a_rowid_alias() {
 }
 
 /// A dialect that registers five types written in Rust: `loud`, a
-/// `boolean` that replaces the type of core, `truth`, the type of
+/// `boolean` that is also named `bool`, `truth`, the type of
 /// conditions, `percent`, whose primary key is the rowid, and
 /// `magnitude_int`, which has an order of its own.
 struct RustTypesDialect;
@@ -2082,6 +2087,10 @@ struct SiNoBoolean;
 impl Type for SiNoBoolean {
     fn name(&self) -> &str {
         "boolean"
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &["bool"]
     }
 
     fn params(&self) -> Vec<turso_core::ast::TypeParam> {

@@ -2195,6 +2195,47 @@ mod tests {
         }
     }
 
+    /// An integer type that runs the operators of SQLite on its values.
+    #[derive(Debug)]
+    struct TestSmallint;
+
+    impl crate::types::Type for TestSmallint {
+        fn name(&self) -> &str {
+            "smallint"
+        }
+
+        fn base(&self) -> &str {
+            "integer"
+        }
+
+        fn operators(&self) -> Vec<ast::TypeOperator> {
+            vec![ast::TypeOperator {
+                op: "<".to_string(),
+                func_name: None,
+            }]
+        }
+
+        fn range_offsets(&self) -> crate::schema::RangeOffsets {
+            crate::schema::RangeOffsets::Integer
+        }
+
+        fn operator_signatures(&self) -> Vec<crate::schema::OperatorSignature> {
+            use crate::schema::{
+                sqlite_operator, OperatorArg, OperatorSignature, BINARY_OPERATORS, PREFIX_OPERATORS,
+            };
+            let binary = BINARY_OPERATORS
+                .into_iter()
+                .flat_map(|op| sqlite_operator(op, OperatorArg::PlainValue));
+            let prefix = PREFIX_OPERATORS.into_iter().map(|op| OperatorSignature {
+                op,
+                args: vec![OperatorArg::Value],
+                func: None,
+                result: None,
+            });
+            binary.chain(prefix).collect()
+        }
+    }
+
     /// A numeric type that has the parameters, the order and the operators of
     /// the PostgreSQL numeric.
     #[derive(Debug)]
@@ -2258,13 +2299,16 @@ mod tests {
         }
     }
 
-    /// The built-in types numeric and smallint, and the user type `cents`.
+    /// The test types numeric and smallint, and the user type `cents`.
     fn test_schema() -> Schema {
         let mut schema = SchemaBuilder::new()
             .unwrap()
             .custom_types(true)
             .type_def("numeric", Arc::new(TypeDef::builtin(&TestNumeric).unwrap()))
-            .type_def("smallint", Arc::new(builtin_type("smallint")))
+            .type_def(
+                "smallint",
+                Arc::new(TypeDef::builtin(&TestSmallint).unwrap()),
+            )
             .build();
         let sql = "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100";
         let cents = ast::CreateTypeBody::CustomType {
@@ -2286,15 +2330,5 @@ mod tests {
         .unwrap();
         schema.add_type(cents, &SymbolTable::new()).unwrap();
         schema
-    }
-
-    /// The built-in type `name`, as the database creates it when custom
-    /// types are on.
-    fn builtin_type(name: &str) -> TypeDef {
-        let ty = crate::types::builtin_types()
-            .into_iter()
-            .find(|ty| ty.name() == name)
-            .expect("no such built-in type");
-        TypeDef::builtin(ty.as_ref()).unwrap()
     }
 }

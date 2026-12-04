@@ -112,11 +112,6 @@ fn a_database_with_custom_types_is_refused() {
     let temp_dir = TempDir::new().unwrap();
     let cases = [
         (
-            "builtin_type.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, n smallint) STRICT",
-            "column t.n has a custom type",
-        ),
-        (
             "array.db",
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a integer[]) STRICT",
             "column t.a has a custom type",

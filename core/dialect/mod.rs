@@ -261,8 +261,8 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Starts the schema a database of this dialect has before its objects
-    /// are read from the file. The default has the catalog tables and
-    /// built-in types that every dialect has. A dialect with catalog tables
+    /// are read from the file. The default has the catalog tables that
+    /// every dialect has. A dialect with catalog tables
     /// of its own adds them to the default (constructed with
     /// [`crate::VirtualTable::new_internal`], which requires no connection).
     ///
