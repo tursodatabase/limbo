@@ -15364,6 +15364,90 @@ mod tests {
             );
         }
 
+        /// The VDBE verifier (formal/vdbe-lean, flag `endAt`) trusts this:
+        /// when a cursor found no row after row L, and a peer then appends
+        /// rows, `next` goes to a row after L or finds no row. It can miss
+        /// appended rows, but it never goes back to L or before it.
+        #[test]
+        fn next_from_end_after_peer_append_goes_after_last_row() {
+            for &(n, big) in &[
+                (3i64, false),
+                (5, true),
+                (8, true),
+                (20, true),
+                (60, false),
+                (300, false),
+                (40, true),
+            ] {
+                for pre in 0..4 {
+                    for &k in &[0i64, 1, 2, 3, 8, 30, 300] {
+                        let (pager, root_page) = empty_btree();
+                        let mut writer = make_registered_cursor(&pager, root_page, 1);
+                        let mut reader = make_registered_cursor(&pager, root_page, 1);
+                        let val = |r: i64| {
+                            if big {
+                                Value::Blob(crate::alloc::vec![0u8; 1000])
+                            } else {
+                                Value::from_i64(r)
+                            }
+                        };
+                        for r in 1..=n {
+                            insert_record(&mut writer, &pager, 10 * r, val(r)).unwrap();
+                        }
+                        run_until_done(|| reader.rewind(), pager.deref()).unwrap();
+                        let mut last = None;
+                        while reader.has_record() {
+                            last = run_until_done(|| reader.rowid(), pager.deref()).unwrap();
+                            if last == Some(10 * n) {
+                                // pre 1: insert rows below the last row; 2: delete a row below it;
+                                // 3: insert many rows below it (splits).
+                                match pre {
+                                    1 => insert_record(&mut writer, &pager, 10 * n - 5, val(1))
+                                        .unwrap(),
+                                    2 if n > 1 => {
+                                        run_until_done(
+                                            || {
+                                                writer.seek(
+                                                    SeekKey::TableRowId(10),
+                                                    SeekOp::GE { eq_only: true },
+                                                )
+                                            },
+                                            pager.deref(),
+                                        )
+                                        .unwrap();
+                                        run_until_done(|| writer.delete(), pager.deref()).unwrap();
+                                    }
+                                    3 => {
+                                        for j in 1..=9 {
+                                            insert_record(&mut writer, &pager, 10 * n - j, val(j))
+                                                .unwrap();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            run_until_done(|| reader.next(), pager.deref()).unwrap();
+                        }
+                        let base = 10 * n;
+                        for r in base + 1..=base + k {
+                            insert_record(&mut writer, &pager, r, val(r)).unwrap();
+                        }
+                        run_until_done(|| reader.next(), pager.deref()).unwrap();
+                        let land = if reader.has_record() {
+                            run_until_done(|| reader.rowid(), pager.deref()).unwrap()
+                        } else {
+                            None
+                        };
+                        assert_eq!(last, Some(base));
+                        assert!(
+                        !matches!(land, Some(x) if x <= base),
+                        "n={n} big={big} pre={pre} k={k}: next went to {land:?}, not after {base}"
+                    );
+                    }
+                }
+            }
+        }
+
         /// A peer's insert must reset this cursor's memoized count():
         /// count_state stays at CountState::Finish after a full count, so
         /// without invalidation every later count() returns the stale value.
