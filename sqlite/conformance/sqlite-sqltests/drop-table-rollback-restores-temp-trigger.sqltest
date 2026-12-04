@@ -41,6 +41,7 @@ expect {
     337651|X'712C'|-233278
 }
 
+@skip-if spec-model "ATTACH is not supported in spec-model storage"
 test drop-attached-table-rollback-restores-temp-trigger {
     ATTACH ':memory:' AS aux;
     CREATE TABLE aux.t (a);

@@ -53,6 +53,7 @@ expect {
 }
 
 # The same for a TEMP trigger on a table in an attached database.
+@skip-if spec-model "ATTACH is not supported in spec-model storage"
 test drop-attached-table-after-rollback-removes-temp-trigger {
     ATTACH ':memory:' AS aux;
     CREATE TABLE aux.t(a);

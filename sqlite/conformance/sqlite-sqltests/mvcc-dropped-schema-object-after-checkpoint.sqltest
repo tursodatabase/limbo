@@ -1,5 +1,6 @@
 @database :temp:
 @skip-file-if sqlite "MVCC is not supported in SQLite"
+@skip-file-if spec-model "MVCC is not modelled in spec-model storage"
 
 # Regression tests for https://github.com/tursodatabase/turso/issues/9284.
 # ALTER TABLE RENAME rewrites the sqlite_schema row of a checkpointed trigger or

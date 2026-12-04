@@ -360,7 +360,10 @@ impl OpenOptions {
 /// Turso treats every path with the `:memory:` prefix as a named
 /// in-memory database.
 pub fn is_memory_like(path: &str) -> bool {
-    path.starts_with(":memory:") || path.starts_with("file::memory:") || path.is_empty()
+    path.starts_with(":memory:")
+        || path.starts_with("file::memory:")
+        || path.is_empty()
+        || path == crate::storage::tree_store::SPEC_MODEL_PATH
 }
 
 /// Creates a read completion for a read of page 1 that fails on a short read.
@@ -812,6 +815,9 @@ pub struct Database<
     F: alloc::ConcurrentAllocator = alloc::DynAllocator,
 > {
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
+    /// Where the trees live when they are not B-trees in the database pages
+    /// (`storage::tree_store`). `Some` only for a `:spec-model:` database.
+    pub(crate) tree_storage: Option<Arc<dyn crate::storage::tree_store::TreeStorage>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
     /// The ranks of the enum types of this database, shared by all of its
@@ -994,9 +1000,11 @@ impl Database {
             .map(|options| EncryptionKey::from_hex_string(&options.hexkey))
             .transpose()?;
 
+        let tree_storage = crate::storage::tree_store::tree_storage_for_path(&path)?;
         let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
+            tree_storage,
             allocators,
             path,
             wal_path,
@@ -3744,6 +3752,9 @@ impl Database {
         )?;
         pager.set_authenticated_header(header)?;
         pager.enable_encryption(self.opts.enable_encryption);
+        if let Some(storage) = &self.tree_storage {
+            pager.set_tree_store(storage.connect());
+        }
         if self.initialized() {
             self.buffer_pool
                 .finalize_with_page_size(pager.get_page_size_unchecked().get() as usize)?;
