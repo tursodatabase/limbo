@@ -1,0 +1,29 @@
+@database :memory:
+
+# A read must not create the database that it reads. In MVCC mode, beginning
+# the read transaction allocated page 1, which created the database, so the
+# page size could no longer change although nothing had written the database.
+test read-of-sqlite-schema-leaves-page-size-open {
+    SELECT count(*) FROM sqlite_schema;
+    PRAGMA page_size = 8192;
+    CREATE TABLE m(x);
+    PRAGMA page_size;
+}
+expect {
+    0
+    8192
+}
+
+# The same read inside an explicit transaction.
+test read-transaction-leaves-page-size-open {
+    BEGIN;
+    SELECT count(*) FROM sqlite_schema;
+    COMMIT;
+    PRAGMA page_size = 8192;
+    CREATE TABLE m(x);
+    PRAGMA page_size;
+}
+expect {
+    0
+    8192
+}
