@@ -8384,8 +8384,16 @@ impl CursorTrait for BTreeCursor {
                 }
                 SeekToLastState::IsEmpty => {
                     let is_empty = return_if_io!(self.is_empty_table());
-                    turso_assert!(is_empty);
                     self.seek_to_last_state = SeekToLastState::Start;
+                    // The rightmost leaf has no cells. In a valid file that happens only
+                    // when the root is that leaf. A corrupt file can have an empty leaf
+                    // under a root with cells.
+                    if unlikely(!is_empty) {
+                        crate::bail_corrupt_error!(
+                            "the rightmost leaf of the b-tree with root page {} has no cells",
+                            self.root_page
+                        );
+                    }
                     return Ok(IOResult::Done(()));
                 }
             }
