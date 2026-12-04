@@ -65,11 +65,12 @@ fn scan_of_table_with_index_root_page_is_corrupt() {
 }
 
 /// A table b-tree whose rightmost child pointer points to the root of another table has
-/// rowids that go down from one leaf to the next. A scan must return a corruption error.
-/// Before the fix, a scan returned the rows of both tables, and a one-pass UPDATE that
-/// balanced the tree could seek back to an earlier leaf and scan the same rows forever.
+/// rowids that go down from one leaf to the next. A one-pass UPDATE must return a
+/// corruption error. Before the fix, an UPDATE that balanced the tree could seek back to an
+/// earlier leaf and scan the same rows forever. A read-only scan ends, and like SQLite it
+/// does not check the rowid order.
 #[test]
-fn scan_into_subtree_with_smaller_rowids_is_corrupt() {
+fn update_scan_into_subtree_with_smaller_rowids_is_corrupt() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("rowids-go-down.db");
     {
@@ -98,8 +99,10 @@ fn scan_into_subtree_with_smaller_rowids_is_corrupt() {
 
     let db = TempDatabase::new_with_existent(&path);
     let conn = db.connect_limbo();
-    let err = limbo_exec_rows_fallible(&db, &conn, "SELECT a FROM t1")
-        .expect_err("a scan of rowids that go down must fail");
+    limbo_exec_rows_fallible(&db, &conn, "SELECT a FROM t1")
+        .expect("a read-only scan does not check the rowid order");
+    let err = limbo_exec_rows_fallible(&db, &conn, "UPDATE t1 SET b = zeroblob(1500)")
+        .expect_err("an UPDATE scan of rowids that go down must fail");
     assert!(is_corrupt(&err), "expected Corrupt, got {err}");
 }
 
