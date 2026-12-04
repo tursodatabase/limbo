@@ -1,0 +1,148 @@
+# get_byte, set_byte, get_bit and set_bit.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test get-byte-reads-a-byte {
+    SELECT get_byte('\\x00ff10'::bytea, 0), get_byte('\\x00ff10'::bytea, 1), get_byte('\\x00ff10'::bytea, 2);
+}
+expect {
+    0|255|16
+}
+
+test get-byte-past-the-end-fails {
+    SELECT get_byte('\\x0001'::bytea, 2);
+}
+@sqlstate 2202E
+expect error {
+    index 2 out of valid range, 0\\.\\.1
+}
+
+test get-byte-of-a-negative-index-fails {
+    SELECT get_byte('\\x0001'::bytea, -1);
+}
+@sqlstate 2202E
+expect error {
+    index -1 out of valid range, 0\\.\\.1
+}
+
+test get-byte-of-an-empty-bytea-fails {
+    SELECT get_byte(''::bytea, 0);
+}
+@sqlstate 2202E
+expect error {
+    index 0 out of valid range, 0\\.\\.-1
+}
+
+test set-byte-writes-a-byte {
+    SELECT set_byte('\\x616263'::bytea, 1, 65), set_byte('\\x616263'::bytea, 0, 322), set_byte('\\x616263'::bytea, 0, -1), set_byte('\\x616263'::bytea, 2, 0);
+}
+expect {
+    \\x614163|\\x426263|\\xff6263|\\x616200
+}
+
+test set-byte-past-the-end-fails {
+    SELECT set_byte('\\x6162'::bytea, 2, 0);
+}
+@sqlstate 2202E
+expect error {
+    index 2 out of valid range, 0\\.\\.1
+}
+
+test get-bit-reads-a-bit-from-the-low-end-of-the-first-byte {
+    SELECT get_bit('\\x01'::bytea, 0), get_bit('\\x01'::bytea, 1), get_bit('\\x0080'::bytea, 15), get_bit('\\x80'::bytea, 7::bigint);
+}
+expect {
+    1|0|1|1
+}
+
+test get-bit-past-the-end-fails {
+    SELECT get_bit('\\x00'::bytea, 8);
+}
+@sqlstate 2202E
+expect error {
+    index 8 out of valid range, 0\\.\\.7
+}
+
+test get-bit-of-a-negative-index-fails {
+    SELECT get_bit('\\x00'::bytea, -1);
+}
+@sqlstate 2202E
+expect error {
+    index -1 out of valid range, 0\\.\\.7
+}
+
+test get-bit-of-a-huge-index-fails {
+    SELECT get_bit('\\x00'::bytea, 9223372036854775807);
+}
+@sqlstate 2202E
+expect error {
+    index 9223372036854775807 out of valid range, 0\\.\\.7
+}
+
+test set-bit-writes-a-bit {
+    SELECT set_bit('\\x00'::bytea, 3, 1), set_bit('\\xff'::bytea, 7, 0), set_bit('\\x0000'::bytea, 15, 1), set_bit('\\x00'::bytea, 0::bigint, 1);
+}
+expect {
+    \\x08|\\x7f|\\x0080|\\x01
+}
+
+test set-bit-with-a-bad-value-fails {
+    SELECT set_bit('\\x00'::bytea, 0, 2);
+}
+@sqlstate 22023
+expect error {
+    new bit must be 0 or 1
+}
+
+test set-bit-past-the-end-fails {
+    SELECT set_bit('\\x00'::bytea, 8, 1);
+}
+@sqlstate 2202E
+expect error {
+    index 8 out of valid range, 0\\.\\.7
+}
+
+test bytea-bit-and-byte-functions-of-null-are-null {
+    SELECT get_byte(NULL, 1) IS NULL, get_byte('\\x00'::bytea, NULL) IS NULL, set_byte(NULL, 0, 1) IS NULL, get_bit('\\x00'::bytea, NULL) IS NULL, set_bit('\\x00'::bytea, 0, NULL) IS NULL;
+}
+expect {
+    t|t|t|t|t
+}
+
+test get-byte-of-text-does-not-exist {
+    SELECT get_byte('abc'::text, 1);
+}
+@sqlstate 42883
+expect error {
+    function get_byte\\(text, integer\\) does not exist
+}
+
+test get-bit-with-three-arguments-does-not-exist {
+    SELECT get_bit('\\x00'::bytea, 1, 2);
+}
+@sqlstate 42883
+expect error {
+    function get_bit\\(bytea, integer, integer\\) does not exist
+}
+
+@compat-gap "function:get_bit"
+test get-bit-of-a-string-literal-reads-a-bit-string {
+    SELECT get_bit('abc', 1);
+}
+@sqlstate 22P02
+expect error {
+    "a" is not a valid binary digit
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function get_bit\\(unknown, integer\\) is not supported
+}
+
+test set-bit-of-a-bigint-value-does-not-exist {
+    SELECT set_bit('\\x00'::bytea, 1, 1::bigint);
+}
+@sqlstate 42883
+expect error {
+    function set_bit\\(bytea, integer, bigint\\) does not exist
+}

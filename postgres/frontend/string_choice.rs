@@ -24,6 +24,10 @@ const NAME: i64 = 19;
 /// function that runs each.
 const FUNCTIONS: &[(i64, &str)] = &[
     (720, "byteaoctetlen"),
+    (721, "get_byte"),
+    (722, "set_byte"),
+    (723, "get_bit"),
+    (724, "set_bit"),
     (749, "bytea_overlay"),
     (752, "bytea_overlay"),
     (849, "position"),
@@ -56,9 +60,13 @@ const FUNCTIONS: &[(i64, &str)] = &[
     (1381, "char_length"),
     (1404, "overlay"),
     (1405, "overlay"),
+    (1620, "ascii"),
+    (1621, "chr"),
     (1622, "repeat"),
     (1810, "bytea_bit_length"),
     (1811, "bit_length"),
+    (1946, "encode"),
+    (1947, "decode"),
     (2010, "byteaoctetlen"),
     (2012, "bytea_substr"),
     (2013, "bytea_substr"),
@@ -68,12 +76,15 @@ const FUNCTIONS: &[(i64, &str)] = &[
     (2086, "bytea_substr"),
     (2087, "replace"),
     (2088, "split_part"),
+    (2311, "md5"),
+    (2321, "md5_bytea"),
     (3060, "left"),
     (3061, "right"),
     (3062, "reverse"),
     (3696, "starts_with"),
     (6195, "bytea_ltrim"),
     (6196, "bytea_rtrim"),
+    (6198, "unistr"),
     (6382, "bytea_reverse"),
 ];
 
@@ -432,6 +443,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_argument_is_read_as_the_type_of_the_row() {
+        let integer_type = || Some("int4".to_string());
+        assert_eq!(
+            chosen("substr", &[literal(), literal()]),
+            (None, vec![None, integer_type()])
+        );
+        assert_eq!(
+            chosen("substr", &[registered("bytea"), integer()]),
+            (Some("bytea_substr".to_string()), vec![None, None])
+        );
+        assert_eq!(
+            chosen("btrim", &[registered("bytea"), literal()]),
+            (
+                Some("bytea_btrim".to_string()),
+                vec![None, Some("bytea".to_string())]
+            )
+        );
+        assert_eq!(
+            chosen("get_bit", &[OperandType::Unnamed, literal()]),
+            (
+                None,
+                vec![Some("bytea".to_string()), Some("bigint".to_string())]
+            )
+        );
+    }
+
+    #[test]
     fn unknown_arguments_prefer_text() {
         assert_eq!(chosen("btrim", &[literal(), literal()]), (None, vec![]));
         assert_eq!(chosen("position", &[literal(), literal()]), (None, vec![]));
@@ -465,6 +503,18 @@ mod tests {
             ),
             (None, vec![])
         );
+    }
+
+    #[test]
+    fn an_integer_that_is_not_an_integer_has_no_row() {
+        for ty in ["bigint", "numeric", "float8"] {
+            let error = choice("repeat", &[text(), registered(ty)])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("does not exist"), "{ty}: {error}");
+        }
+        assert!(choice("repeat", &[text(), registered("smallint")]).is_ok());
+        assert!(choice("get_bit", &[registered("bytea"), registered("bigint")]).is_ok());
     }
 
     #[test]

@@ -1,0 +1,190 @@
+# encode, decode and md5.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test encode-writes-bytea-as-hex-base64-or-escape {
+    SELECT '<' || encode('\\x00ff41'::bytea, 'hex') || '>', '<' || encode('\\x00ff41'::bytea, 'base64') || '>', '<' || encode('\\x00ff41'::bytea, 'escape') || '>', '<' || encode(''::bytea, 'hex') || '>', '<' || encode(''::bytea, 'base64') || '>', '<' || encode('a\\b'::bytea, 'escape') || '>';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type bytea
+}
+
+test encode-takes-the-format-in-any-case {
+    SELECT '<' || encode('\\x4142'::bytea, 'HEX') || '>', '<' || encode('\\x4142'::bytea, 'Base64') || '>', '<' || encode('\\x4142'::bytea, 'ESCAPE') || '>';
+}
+expect {
+    <4142>|<QUI=>|<AB>
+}
+
+test encode-base64-breaks-lines-after-76-characters {
+    SELECT length(encode(decode(repeat('00', 60), 'hex'), 'base64')), strpos(encode(decode(repeat('00', 60), 'hex'), 'base64'), chr(10)), length(encode(decode(repeat('00', 57), 'hex'), 'base64')), length(encode(decode(repeat('00', 58), 'hex'), 'base64')), length(encode(decode(repeat('00', 115), 'hex'), 'base64'));
+}
+expect {
+    81|77|77|81|158
+}
+
+test decode-reads-hex {
+    SELECT '<' || encode(decode('00FF41', 'hex'), 'hex') || '>', '<' || encode(decode(' 00 ff
+4	1', 'hex'), 'hex') || '>', '<' || encode(decode('', 'hex'), 'hex') || '>';
+}
+@sqlstate 22023
+expect error {
+    invalid hexadecimal digit: "	"
+}
+
+test decode-reads-base64 {
+    SELECT '<' || encode(decode('YQ==', 'base64'), 'hex') || '>', '<' || encode(decode('YWI=', 'base64'), 'hex') || '>', '<' || encode(decode('YW Jj
+', 'base64'), 'hex') || '>', '<' || encode(decode('', 'base64'), 'hex') || '>', '<' || encode(decode('YQ==YQ==', 'base64'), 'hex') || '>';
+}
+expect {
+    <61>|<6162>|<616263>|<>|<6161>
+}
+
+test decode-reads-escape {
+    SELECT '<' || encode(decode('a\\\\b\\000\\377', 'escape'), 'hex') || '>', '<' || encode(decode('', 'escape'), 'hex') || '>', '<' || encode(decode('é', 'escape'), 'hex') || '>';
+}
+expect {
+    <615c6200ff>|<>|<c3a9>
+}
+
+test decode-hex-with-a-bad-digit-fails {
+    SELECT decode('0g', 'hex');
+}
+@sqlstate 22023
+expect error {
+    invalid hexadecimal digit: "g"
+}
+
+test decode-hex-with-a-bad-first-digit-fails {
+    SELECT decode('g0', 'hex');
+}
+@sqlstate 22023
+expect error {
+    invalid hexadecimal digit: "g"
+}
+
+test decode-hex-with-a-multibyte-digit-fails {
+    SELECT decode('é0', 'hex');
+}
+@sqlstate 22023
+expect error {
+    invalid hexadecimal digit: "é"
+}
+
+test decode-hex-with-an-odd-number-of-digits-fails {
+    SELECT decode('abc', 'hex');
+}
+@sqlstate 22023
+expect error {
+    invalid hexadecimal data: odd number of digits
+}
+
+test decode-base64-without-padding-fails {
+    SELECT decode('YQ', 'base64');
+}
+@sqlstate 22023
+expect error {
+    invalid base64 end sequence
+}
+
+test decode-base64-with-a-wrong-padding-fails {
+    SELECT decode('=YQ=', 'base64');
+}
+@sqlstate 22023
+expect error {
+    unexpected "=" while decoding base64 sequence
+}
+
+test decode-base64-with-a-bad-symbol-fails {
+    SELECT decode('YQ!=', 'base64');
+}
+@sqlstate 22023
+expect error {
+    invalid symbol "!" found while decoding base64 sequence
+}
+
+test decode-base64-with-a-multibyte-symbol-fails {
+    SELECT decode('YQé=', 'base64');
+}
+@sqlstate 22023
+expect error {
+    invalid symbol "é" found while decoding base64 sequence
+}
+
+test decode-escape-with-a-lone-backslash-fails {
+    SELECT decode('a\\', 'escape');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type bytea
+}
+
+test decode-escape-with-a-bad-octal-fails {
+    SELECT decode('\\400', 'escape');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type bytea
+}
+
+test encode-with-an-unknown-format-fails {
+    SELECT encode('\\x00'::bytea, 'rot13');
+}
+@sqlstate 22023
+expect error {
+    unrecognized encoding: "rot13"
+}
+
+test decode-with-an-unknown-format-fails {
+    SELECT decode('00', '');
+}
+@sqlstate 22023
+expect error {
+    unrecognized encoding: ""
+}
+
+test encode-and-decode-of-null-are-null {
+    SELECT encode(NULL, 'hex') IS NULL, encode('\\x00'::bytea, NULL) IS NULL, decode(NULL, 'hex') IS NULL, decode('00', NULL) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test encode-reads-a-string-literal-as-bytea {
+    SELECT '<' || encode('abc', 'hex') || '>', '<' || encode('abc'::text::bytea, 'escape') || '>';
+}
+expect {
+    <616263>|<abc>
+}
+
+test encode-of-an-integer-does-not-exist {
+    SELECT encode(1, 'hex');
+}
+@sqlstate 42883
+expect error {
+    function encode\\(integer, unknown\\) does not exist
+}
+
+test md5-writes-a-digest-in-hex {
+    SELECT '<' || md5('') || '>', '<' || md5('a') || '>', '<' || md5('abc') || '>', '<' || md5('héllo') || '>', '<' || md5('\\x616263'::bytea) || '>', '<' || md5(''::bytea) || '>', '<' || md5('ab  '::char(4)) || '>';
+}
+expect {
+    <d41d8cd98f00b204e9800998ecf8427e>|<0cc175b9c0f1b6a831c399e269772661>|<900150983cd24fb0d6963f7d28e17f72>|<be50e8478cf24ff3595bc7307fb91b50>|<900150983cd24fb0d6963f7d28e17f72>|<d41d8cd98f00b204e9800998ecf8427e>|<187ef4436122d1cc2f40dc2b92f0eba0>
+}
+
+test md5-of-null-is-null {
+    SELECT (md5(NULL)) IS NULL, (md5(NULL::bytea)) IS NULL;
+}
+expect {
+    t|t
+}
+
+test md5-of-an-integer-does-not-exist {
+    SELECT md5(1);
+}
+@sqlstate 42883
+expect error {
+    function md5\\(integer\\) does not exist
+}

@@ -3,7 +3,9 @@
 use super::text::integer_out_of_range;
 use crate::error::sqlstate_error;
 use turso_core::{LimboError, Result};
-use turso_pg_parser::sqlstate::SQLSTATE_SUBSTRING_ERROR;
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SUBSTRING_ERROR,
+};
 
 /// `bytea_overlay`: replaces `length` bytes from `start` with `replacement`.
 pub(super) fn overlay(
@@ -87,6 +89,27 @@ pub(super) fn reverse(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(reversed)
 }
 
+/// `byteaGetByte`: the byte at the zero-based `index`.
+pub(super) fn get_byte(bytes: &[u8], index: i32) -> Result<i64> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| bytes.get(index))
+        .map(|byte| i64::from(*byte))
+        .ok_or_else(|| index_out_of_range(i64::from(index), bytes.len() as i64 - 1))
+}
+
+/// `byteaSetByte`: `bytes` with the byte at `index` set to `value`.
+pub(super) fn set_byte(bytes: &[u8], index: i32, value: i32) -> Result<Vec<u8>> {
+    let position = usize::try_from(index)
+        .ok()
+        .filter(|position| *position < bytes.len())
+        .ok_or_else(|| index_out_of_range(i64::from(index), bytes.len() as i64 - 1))?;
+    let mut copy = buffer(bytes.len())?;
+    copy.extend_from_slice(bytes);
+    copy[position] = value as u8;
+    Ok(copy)
+}
+
 /// `byteapos`: the one-based position of `needle`, or 0.
 pub(super) fn position(bytes: &[u8], needle: &[u8]) -> i64 {
     if needle.is_empty() {
@@ -98,10 +121,52 @@ pub(super) fn position(bytes: &[u8], needle: &[u8]) -> i64 {
         .map_or(0, |offset| offset as i64 + 1)
 }
 
+/// `byteaGetBit`: the bit at `index`, where bit 0 is the lowest bit of the first byte.
+pub(super) fn get_bit(bytes: &[u8], index: i64) -> Result<i64> {
+    let (byte, bit) = bit_position(bytes, index)?;
+    Ok(i64::from((bytes[byte] >> bit) & 1))
+}
+
+/// `byteaSetBit`: `bytes` with the bit at `index` set to `value`.
+pub(super) fn set_bit(bytes: &[u8], index: i64, value: i32) -> Result<Vec<u8>> {
+    let (byte, bit) = bit_position(bytes, index)?;
+    if value != 0 && value != 1 {
+        return Err(sqlstate_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            "new bit must be 0 or 1",
+            None,
+        ));
+    }
+    let mut copy = buffer(bytes.len())?;
+    copy.extend_from_slice(bytes);
+    if value == 0 {
+        copy[byte] &= !(1 << bit);
+    } else {
+        copy[byte] |= 1 << bit;
+    }
+    Ok(copy)
+}
+
 fn buffer(bytes: usize) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(bytes)?;
     Ok(buffer)
+}
+
+fn bit_position(bytes: &[u8], index: i64) -> Result<(usize, u32)> {
+    let bits = bytes.len() as i64 * 8;
+    if index < 0 || index >= bits {
+        return Err(index_out_of_range(index, bits - 1));
+    }
+    Ok(((index / 8) as usize, (index % 8) as u32))
+}
+
+fn index_out_of_range(index: i64, last: i64) -> LimboError {
+    sqlstate_error(
+        SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+        format!("index {index} out of valid range, 0..{last}"),
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -163,5 +228,31 @@ mod tests {
     fn reverse_reverses_bytes() {
         assert_eq!(reverse(b"abc\xff").unwrap(), b"\xffcba");
         assert!(reverse(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_and_set_byte_check_the_index() {
+        assert_eq!(get_byte(b"abc", 1).unwrap(), 98);
+        assert_eq!(get_byte(b"\xff", 0).unwrap(), 255);
+        assert!(error_of(get_byte(b"abc", 3)).contains("index 3 out of valid range, 0..2"));
+        assert!(error_of(get_byte(b"abc", -1)).contains("index -1 out of valid range, 0..2"));
+        assert!(error_of(get_byte(b"", 0)).contains("index 0 out of valid range, 0..-1"));
+        assert_eq!(set_byte(b"abc", 1, 65).unwrap(), b"aAc");
+        assert_eq!(set_byte(b"abc", 0, 256 + 66).unwrap(), b"Bbc");
+        assert_eq!(set_byte(b"abc", 0, -1).unwrap(), b"\xffbc");
+        assert!(error_of(set_byte(b"abc", 3, 0)).contains("index 3 out of valid range, 0..2"));
+    }
+
+    #[test]
+    fn get_and_set_bit_count_from_the_low_bit_of_the_first_byte() {
+        assert_eq!(get_bit(b"\x01", 0).unwrap(), 1);
+        assert_eq!(get_bit(b"\x01", 1).unwrap(), 0);
+        assert_eq!(get_bit(b"\x00\x80", 15).unwrap(), 1);
+        assert!(error_of(get_bit(b"\x00", 8)).contains("index 8 out of valid range, 0..7"));
+        assert!(error_of(get_bit(b"\x00", -1)).contains("index -1 out of valid range, 0..7"));
+        assert_eq!(set_bit(b"\x00", 3, 1).unwrap(), b"\x08");
+        assert_eq!(set_bit(b"\xff", 7, 0).unwrap(), b"\x7f");
+        assert!(error_of(set_bit(b"\x00", 0, 2)).contains("new bit must be 0 or 1"));
+        assert!(error_of(set_bit(b"\x00", 8, 2)).contains("index 8 out of valid range"));
     }
 }

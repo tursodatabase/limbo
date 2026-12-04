@@ -41,6 +41,10 @@ const NATIVE: &[u32] = &[
     699, // host
     711, // family
     720, // octet_length
+    721, // get_byte
+    722, // set_byte
+    723, // get_bit
+    724, // set_bit
     730, // text
     749, // overlay
     752, // overlay
@@ -116,6 +120,8 @@ const NATIVE: &[u32] = &[
     1608, // degrees
     1609, // radians
     1610, // pi
+    1620, // ascii
+    1621, // chr
     1622, // repeat
     1703, // numeric
     1705, // abs
@@ -136,6 +142,8 @@ const NATIVE: &[u32] = &[
     1741, // log
     1810, // bit_length
     1811, // bit_length
+    1946, // encode
+    1947, // decode
     1973, // div
     2005, // bytealike
     2006, // byteanlike
@@ -155,7 +163,9 @@ const NATIVE: &[u32] = &[
     2308, // ceil
     2309, // floor
     2310, // sign
+    2311, // md5
     2320, // ceiling
+    2321, // md5
     2462, // sinh
     2463, // cosh
     2464, // tanh
@@ -201,6 +211,7 @@ const NATIVE: &[u32] = &[
     5049, // lcm
     6195, // ltrim
     6196, // rtrim
+    6198, // unistr
     6367, // bytea
     6368, // bytea
     6369, // bytea

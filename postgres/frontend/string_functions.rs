@@ -2,6 +2,9 @@
 
 mod bytea;
 mod case;
+mod character;
+mod encode;
+mod md5;
 mod text;
 
 use crate::functions::{pg_stored_value_function, undefined_function, Boolean};
@@ -63,6 +66,17 @@ pub(crate) fn register_string_functions(options: OpenOptions) -> OpenOptions {
         .extension_function(function("bytea_ltrim", two, bytea_ltrim))
         .extension_function(function("bytea_rtrim", two, bytea_rtrim))
         .extension_function(function("bytea_btrim", two, bytea_btrim))
+        .extension_function(function("ascii", one, ascii))
+        .extension_function(function("chr", one, chr))
+        .extension_function(function("unistr", one, unistr))
+        .extension_function(function("get_byte", two, get_byte))
+        .extension_function(function("set_byte", three, set_byte))
+        .extension_function(function("get_bit", two, get_bit))
+        .extension_function(function("set_bit", three, set_bit))
+        .extension_function(function("encode", two, encode))
+        .extension_function(function("decode", two, decode))
+        .extension_function(function("md5", one, md5))
+        .extension_function(function("md5_bytea", one, md5_bytea))
 }
 
 fn function<O: ScalarReturn + 'static>(
@@ -308,10 +322,88 @@ fn trimmed_bytes(call: Call<'_>, at_start: bool, at_end: bool) -> Result<Option<
     bytea(bytea::trim(bytes, set, at_start, at_end)).map(Some)
 }
 
+fn ascii(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i64>> {
+    Ok(Call::new("ascii", args).text(0)?.map(character::ascii))
+}
+
+fn chr(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    Call::new("chr", args)
+        .int4(0)?
+        .map(character::chr)
+        .transpose()
+}
+
+fn unistr(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    Call::new("unistr", args)
+        .text(0)?
+        .map(character::unistr)
+        .transpose()
+}
+
+fn get_byte(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i64>> {
+    let call = Call::new("get_byte", args);
+    let (Some(bytes), Some(index)) = (call.bytes(0)?, call.int4(1)?) else {
+        return Ok(None);
+    };
+    bytea::get_byte(bytes, index).map(Some)
+}
+
+fn set_byte(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<Bytea>> {
+    let call = Call::new("set_byte", args);
+    let (Some(bytes), Some(index), Some(value)) = (call.bytes(0)?, call.int4(1)?, call.int4(2)?)
+    else {
+        return Ok(None);
+    };
+    bytea(&bytea::set_byte(bytes, index, value)?).map(Some)
+}
+
+fn get_bit(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<i64>> {
+    let call = Call::new("get_bit", args);
+    let (Some(bytes), Some(index)) = (call.bytes(0)?, call.int8(1)?) else {
+        return Ok(None);
+    };
+    bytea::get_bit(bytes, index).map(Some)
+}
+
+fn set_bit(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<Bytea>> {
+    let call = Call::new("set_bit", args);
+    let (Some(bytes), Some(index), Some(value)) = (call.bytes(0)?, call.int8(1)?, call.int4(2)?)
+    else {
+        return Ok(None);
+    };
+    bytea(&bytea::set_bit(bytes, index, value)?).map(Some)
+}
+
+fn decode(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<Bytea>> {
+    let call = Call::new("decode", args);
+    let (Some(text), Some(format)) = (call.text(0)?, call.text(1)?) else {
+        return Ok(None);
+    };
+    bytea(&encode::decode(text, format)?).map(Some)
+}
+
 fn bytea(bytes: &[u8]) -> Result<Bytea> {
     let mut blob = ValueBlob::try_with_capacity_ext(bytes.len())?;
     blob.extend_from_slice(bytes);
     Ok(Bytea(blob))
+}
+
+fn encode(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    let call = Call::new("encode", args);
+    let (Some(bytes), Some(format)) = (call.bytes(0)?, call.text(1)?) else {
+        return Ok(None);
+    };
+    encode::encode(bytes, format).map(Some)
+}
+
+fn md5_bytea(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    Ok(Call::new("md5", args).bytes(0)?.map(md5::md5_hex))
+}
+
+fn md5(_: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option<String>> {
+    Ok(Call::new("md5", args)
+        .text(0)?
+        .map(|text| md5::md5_hex(text.as_bytes())))
 }
 
 /// The arguments of a call, read as the types of the row of `pg_proc`.
