@@ -31,7 +31,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             ..
         } => cast_type(type_name, typer.schema()),
         ast::Expr::Unary(op, inner) => match op {
-            ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
+            ast::UnaryOperator::Not => registered(typer, "bool"),
             ast::UnaryOperator::BitwiseNot => {
                 custom_operator_type(expr, &[typer.type_of(inner)], typer)
                     .unwrap_or(ExprType::Builtin(BuiltinType::Integer))
@@ -94,7 +94,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         | ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::Exists { .. } | ast::SubqueryType::In { .. },
             ..
-        } => ExprType::Builtin(BuiltinType::Boolean),
+        } => registered(typer, "bool"),
         // `x REGEXP p` calls regexp(p, x), which an extension may define.
         ast::Expr::Like {
             op: ast::LikeOperator::Regexp,
@@ -208,7 +208,7 @@ fn binary_type(
         | Operator::And
         | Operator::Or
         | Operator::ArrayContains
-        | Operator::ArrayOverlap => ExprType::Builtin(BuiltinType::Boolean),
+        | Operator::ArrayOverlap => registered(typer, "bool"),
         // `||` joins arrays when either side is an array.
         Operator::Concat => {
             let types = [typer.type_of(lhs), typer.type_of(rhs)];
@@ -369,7 +369,7 @@ fn declared_return_type(
 ) -> ExprType {
     match return_type {
         ReturnType::Integer => ExprType::Builtin(BuiltinType::Integer),
-        ReturnType::Boolean => ExprType::Builtin(BuiltinType::Boolean),
+        ReturnType::Boolean => registered(typer, "bool"),
         ReturnType::Real => ExprType::Builtin(BuiltinType::Real),
         ReturnType::Text => ExprType::Builtin(BuiltinType::Text),
         ReturnType::Blob => ExprType::Builtin(BuiltinType::Blob),
