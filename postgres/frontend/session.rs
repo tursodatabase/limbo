@@ -620,6 +620,7 @@ fn translate_statement<'a>(
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
+        .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
         .with_existing_generated_columns(existing_generated);
     let translated = translator
         .translate_with_prereqs(&parse_result)
