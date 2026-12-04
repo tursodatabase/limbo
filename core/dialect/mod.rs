@@ -261,8 +261,8 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Starts the schema a database of this dialect has before its objects
-    /// are read from the file. The default has the catalog tables and
-    /// built-in types that every dialect has. A dialect with catalog tables
+    /// are read from the file. The default has the catalog tables that
+    /// every dialect has. A dialect with catalog tables
     /// of its own adds them to the default (constructed with
     /// [`crate::VirtualTable::new_internal`], which requires no connection).
     ///
@@ -320,7 +320,7 @@ pub trait Dialect: Send + Sync + 'static {
         Err(LimboError::ParseError(format!("no such function: {name}")))
     }
 
-    /// Whether this dialect needs the custom-type machinery (DECODE/ENCODE,
+    /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)
     /// returns true so its databases never open with the machinery off.
@@ -793,9 +793,8 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
-    /// values are decoded before the error is raised. SQLite's messages name
-    /// only the columns, so no decode runs, and a DECODE that fails cannot
-    /// replace the constraint error.
+    /// values are written with their OUTPUT before the error is raised.
+    /// SQLite's messages name only the columns, so no OUTPUT runs.
     fn constraint_errors_show_values(&self) -> bool {
         false
     }

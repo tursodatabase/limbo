@@ -19,7 +19,6 @@ use crate::translate::{
 };
 use crate::turso_assert;
 use crate::util::normalize_ident;
-use crate::vdbe::builder::DmlRowForm;
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, QueryMode, Result};
@@ -41,18 +40,12 @@ pub struct TriggerContext {
     /// This is needed for UPSERT DO UPDATE triggers where SQLite requires
     /// that nested OR IGNORE/REPLACE clauses do not suppress errors.
     pub override_conflict: Option<ast::ResolveType>,
-    /// Which NEW registers hold stored values that the trigger must see
-    /// decoded. A BEFORE UPDATE row has the SET columns' values as written and
-    /// the other columns' stored values, so this is per column. OLD registers
-    /// are always read from the table and so always hold stored values.
-    pub new_form: DmlRowForm,
 }
 
 impl TriggerContext {
     pub fn new(
         table: Arc<BTreeTable>,
         new_registers: Option<Vec<usize>>,
-        new_form: DmlRowForm,
         old_registers: Option<Vec<usize>>,
     ) -> Self {
         Self {
@@ -60,7 +53,6 @@ impl TriggerContext {
             new_registers,
             old_registers,
             override_conflict: None,
-            new_form,
         }
     }
 
@@ -849,17 +841,6 @@ pub fn fire_trigger(
     namespace: NamespaceRef,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
-    // Decode custom type registers so trigger bodies see user-facing values,
-    // not raw encoded blobs from disk.
-    // - OLD registers always come from cursor reads → always encoded → always decode
-    // - NEW registers → decode the columns that `new_form` says hold stored values
-    //
-    // Column affinity for NEW registers is handled by the parent statement:
-    // - Non-STRICT tables: INSERT/UPDATE emit Insn::Affinity before any trigger fires
-    // - STRICT tables: no column affinity needed (apply_new_column_affinity was a no-op)
-    // So we can use the decoded registers directly, skipping N Copy + 1 Affinity per fire.
-    let ctx = &decode_trigger_registers(program, resolver, ctx)?;
-
     let saved_register_columns = std::mem::take(&mut resolver.register_columns);
     populate_trigger_register_columns(resolver, ctx);
     let result = (|| -> Result<()> {
@@ -987,66 +968,6 @@ fn trigger_command_kind(command: &ast::TriggerCmd) -> &'static str {
         ast::TriggerCmd::Delete { .. } => "delete",
         ast::TriggerCmd::Select(_) => "select",
     }
-}
-
-/// Decode encoded custom type registers in a TriggerContext.
-/// OLD registers are always decoded (they always come from cursor reads on disk).
-/// NEW registers are decoded where `ctx.new_form` says they hold stored values.
-fn decode_trigger_registers(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    ctx: &TriggerContext,
-) -> Result<TriggerContext> {
-    if !ctx.table.is_strict {
-        // Non-STRICT tables never have custom type encoding
-        return Ok(TriggerContext {
-            table: ctx.table.clone(),
-            new_registers: ctx.new_registers.clone(),
-            old_registers: ctx.old_registers.clone(),
-            override_conflict: ctx.override_conflict,
-            new_form: DmlRowForm::UserFacing,
-        });
-    }
-
-    let columns = ctx.table.columns();
-
-    let decoded_new = if let Some(new_regs) = &ctx.new_registers {
-        let rowid_reg = *new_regs.last().expect("NEW registers must include rowid");
-        Some(expr::emit_trigger_decode_registers(
-            program,
-            resolver,
-            columns,
-            &|i| new_regs[i],
-            &|i| ctx.new_form.holds_stored_value(i),
-            rowid_reg,
-            true, // is_strict
-        )?)
-    } else {
-        None
-    };
-
-    let decoded_old = if let Some(old_regs) = &ctx.old_registers {
-        let rowid_reg = *old_regs.last().expect("OLD registers must include rowid");
-        Some(expr::emit_trigger_decode_registers(
-            program,
-            resolver,
-            columns,
-            &|i| old_regs[i],
-            &|_| true,
-            rowid_reg,
-            true, // is_strict
-        )?)
-    } else {
-        None
-    };
-
-    Ok(TriggerContext {
-        table: ctx.table.clone(),
-        new_registers: decoded_new,
-        old_registers: decoded_old,
-        override_conflict: ctx.override_conflict,
-        new_form: DmlRowForm::UserFacing, // decoded now
-    })
 }
 
 fn populate_trigger_register_columns(resolver: &mut Resolver, ctx: &TriggerContext) {

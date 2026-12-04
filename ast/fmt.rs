@@ -733,7 +733,6 @@ impl WriteSql for Stmt {
                         base,
                         encode,
                         coerce,
-                        decode,
                         operators,
                         default,
                     } => {
@@ -763,11 +762,6 @@ impl WriteSql for Stmt {
                         if let Some(ref coerce) = coerce {
                             s.text("COERCE")?;
                             coerce.write_sql(s, context)?;
-                        }
-                        // DECODE
-                        if let Some(ref decode) = decode {
-                            s.text("DECODE")?;
-                            decode.write_sql(s, context)?;
                         }
                         // DEFAULT
                         if let Some(ref default) = default {

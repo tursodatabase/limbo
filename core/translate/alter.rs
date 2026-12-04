@@ -2628,7 +2628,7 @@ fn emit_rewrite_table_rows(
 }
 
 /// Convert the stored value of the altered column the same way INSERT
-/// converts a new value: decode it with the old custom type (if any), check it
+/// converts a new value: check it
 /// against the new type, encode it with the new custom type (if any), and check
 /// the encoded value against the storage type. `value_source` is the source of
 /// the value before the conversion.
@@ -2647,14 +2647,6 @@ fn emit_strict_column_conversion(
     column_mask.set(column_index)?;
     let rewritten_table = Arc::new(rewritten_table.clone());
 
-    crate::translate::expr::emit_custom_type_decode_columns(
-        program,
-        resolver,
-        original_table.columns(),
-        start_reg,
-        Some(&column_mask),
-        layout,
-    )?;
     // An array converted to a column that is not an array becomes its text,
     // such as `{1,2}`. A column added by ADD COLUMN is not in the original table.
     let original_column = original_table

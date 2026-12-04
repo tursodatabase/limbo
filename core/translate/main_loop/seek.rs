@@ -76,9 +76,6 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         };
         if let Some(resolved) = read_as {
             crate::translate::expr::emit_untyped_operand_store(program, &resolved, reg, resolver)?;
-            if idx_col.expression().is_some() {
-                crate::translate::expr::emit_expression_form(program, &resolved, reg, resolver)?;
-            }
             continue;
         }
         if let Some(affinities) = in_list_affinity {

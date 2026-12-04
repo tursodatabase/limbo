@@ -85,10 +85,8 @@ pub fn resolve_expr(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Result<usize> {
-    if let Some((reg, needs_decode)) = resolver.resolve_cached_expr_reg(expr) {
-        if !needs_decode {
-            return Ok(reg);
-        }
+    if let Some(reg) = resolver.resolve_cached_expr_reg(expr) {
+        return Ok(reg);
     }
     // As in SQLite, a constant that calls a function is not reused: the
     // translation of some functions depends on where they are called, such as
@@ -148,14 +146,11 @@ pub fn translate_expr(
     }
 
     if let Some(cached) = resolver.resolve_cached_expr_reg(expr) {
-        copy_cached_expr_reg(
-            program,
-            referenced_tables,
-            expr,
-            target_register,
-            resolver,
-            cached,
-        )?;
+        program.emit_insn(Insn::Copy {
+            src_reg: cached,
+            dst_reg: target_register,
+            extra_amount: 0,
+        });
     } else if !try_emit_expression_index_value_if_any(
         program,
         referenced_tables,
@@ -305,14 +300,11 @@ fn translate_expr_by_kind(
                 };
                 crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
             };
-            copy_cached_expr_reg(
-                program,
-                referenced_tables,
-                call,
-                target_register,
-                resolver,
-                cached,
-            )?;
+            program.emit_insn(Insn::Copy {
+                src_reg: cached,
+                dst_reg: target_register,
+                extra_amount: 0,
+            });
             Ok(target_register)
         }
         ast::Expr::Default => {
@@ -322,49 +314,6 @@ fn translate_expr_by_kind(
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
     }
-}
-
-#[inline(never)]
-fn copy_cached_expr_reg(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    expr: &ast::Expr,
-    target_register: usize,
-    resolver: &Resolver,
-    (reg, needs_decode): crate::translate::emitter::CachedExprRegHit,
-) -> Result<()> {
-    program.emit_insn(Insn::Copy {
-        src_reg: reg,
-        dst_reg: target_register,
-        extra_amount: 0,
-    });
-    // Hash join payloads store raw encoded values; apply DECODE for custom
-    // type columns so the result set contains human-readable text.
-    if needs_decode && program.flags.decodes_custom_type_columns() {
-        if let ast::Expr::Column {
-            table: table_ref_id,
-            column,
-            ..
-        } = expr
-        {
-            if let Some(referenced_tables) = referenced_tables {
-                if let Some((_, table)) = referenced_tables.find_table_by_internal_id(*table_ref_id)
-                {
-                    if let Some(col) = table.get_column_at(*column) {
-                        emit_column_expression_form(
-                            program,
-                            target_register,
-                            target_register,
-                            col,
-                            table.is_strict(),
-                            resolver,
-                        )?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Try to read the value of the expression from an expression index.
@@ -1153,9 +1102,7 @@ fn emit_custom_type_cast(
         Coerce::WithArgs(&ty_params),
         resolver,
     )?;
-    emit_expression_form(program, &resolved, reg, resolver)?;
-    // The domain's CHECKs see the value after DECODE, as they do on a
-    // column of the domain.
+    // The domain's CHECKs see the value the column of the domain stores.
     if is_domain {
         emit_domain_cast_constraints(program, &resolved, type_name, reg, resolver)?;
     }
@@ -1951,7 +1898,6 @@ fn translate_function_call_expr(
                 | ScalarFunc::GetByte
                 | ScalarFunc::SetByte
                 | ScalarFunc::TestUintEncode
-                | ScalarFunc::TestUintDecode
                 | ScalarFunc::StringReverse
                 | ScalarFunc::Gcd
                 | ScalarFunc::Lcm
@@ -2345,23 +2291,11 @@ fn translate_self_table_column_expr(
                     crate::bail_parse_error!("column index out of bounds");
                 }
                 let src_reg = dml_ctx.to_column_reg(*column);
-                let table_column = &table.columns()[*column];
-                if dml_ctx.holds_stored_value(*column) {
-                    emit_column_expression_form(
-                        program,
-                        src_reg,
-                        target_register,
-                        table_column,
-                        table.is_strict,
-                        resolver,
-                    )?;
-                } else {
-                    program.emit_insn(Insn::Copy {
-                        src_reg,
-                        dst_reg: target_register,
-                        extra_amount: 0,
-                    });
-                }
+                program.emit_insn(Insn::Copy {
+                    src_reg,
+                    dst_reg: target_register,
+                    extra_amount: 0,
+                });
                 Ok(target_register)
             }
             None => {
@@ -2605,20 +2539,6 @@ fn translate_column_expr(
                         .is_some())
                 {
                     maybe_apply_affinity(column.ty(), target_register, program);
-                }
-
-                // Decode custom type columns (skipped when building ORDER BY sort keys
-                // for types without a `<` operator, so the sorter sorts on encoded values,
-                // and in statements that read stored values)
-                if program.flags.decodes_custom_type_columns() {
-                    emit_column_expression_form(
-                        program,
-                        target_register,
-                        target_register,
-                        column,
-                        table.is_strict(),
-                        resolver,
-                    )?;
                 }
             }
             Ok(target_register)

@@ -20,6 +20,7 @@ use turso_core::type_ordering::{EnumRanks, OrderingDef, RankSource, TypeOrdering
 use turso_core::types::Conversion;
 use turso_core::types::EnumValue;
 use turso_core::types::IOResultOr;
+use turso_core::types::Order;
 use turso_core::types::Type;
 use turso_core::vdbe::Register;
 use turso_core::ConnectOpts;
@@ -748,6 +749,13 @@ impl Dialect for NoMinusForTextDialect {
 
     fn requires_custom_types(&self) -> bool {
         true
+    }
+
+    fn schema_builder(
+        &self,
+        enable_custom_types: bool,
+    ) -> Result<turso_core::schema::SchemaBuilder> {
+        turso_core::schema::builtin::schema_builder(enable_custom_types)?.builtin_type(&Loud)
     }
 
     fn parse_internal(
@@ -1604,7 +1612,6 @@ fn dialect_registers_a_type_written_in_rust() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    // `bool` is another name of the boolean type of core.
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s loud, b boolean, b2 bool) STRICT")
         .unwrap();
     conn.execute("INSERT INTO t VALUES (1, 'Hello', 'si', 'no'), (2, NULL, NULL, NULL)")
@@ -1617,9 +1624,9 @@ fn dialect_registers_a_type_written_in_rust() {
     assert_eq!(
         rows,
         vec![
-            // ENCODE stored HELLO, and DECODE added the question mark.
+            // ENCODE stored HELLO.
             vec![
-                Value::build_text("HELLO?"),
+                Value::build_text("HELLO"),
                 Value::from_i64(1),
                 Value::from_i64(0)
             ],
@@ -1628,8 +1635,7 @@ fn dialect_registers_a_type_written_in_rust() {
         ]
     );
 
-    // The boolean type of the dialect replaced the type of core, which
-    // reads `yes` as true, under both of its names.
+    // The boolean type refuses `yes` under both of its names.
     for values in ["(3, 'x', 'yes', 'no')", "(3, 'x', 'si', 'yes')"] {
         let error = conn
             .execute(format!("INSERT INTO t VALUES {values}"))
@@ -1947,13 +1953,13 @@ fn a_type_with_an_encode_cannot_be_a_rowid_alias() {
     assert!(
         error
             .to_string()
-            .contains("must have BASE integer and no ENCODE or DECODE"),
+            .contains("must have BASE integer and no ENCODE"),
         "{error}"
     );
 }
 
 /// A dialect that registers five types written in Rust: `loud`, a
-/// `boolean` that replaces the type of core, `truth`, the type of
+/// `boolean` that is also named `bool`, `truth`, the type of
 /// conditions, `percent`, whose primary key is the rowid, and
 /// `magnitude_int`, which has an order of its own.
 struct RustTypesDialect;
@@ -2063,14 +2069,8 @@ impl Type for Loud {
         }))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| {
-            Ok(Value::build_text(format!("{value}?")))
-        }))
-    }
-
-    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
-        Some(turso_core::types::StorageClass::Text)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -2082,6 +2082,10 @@ struct SiNoBoolean;
 impl Type for SiNoBoolean {
     fn name(&self) -> &str {
         "boolean"
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &["bool"]
     }
 
     fn params(&self) -> Vec<turso_core::ast::TypeParam> {
@@ -2109,6 +2113,10 @@ impl Type for SiNoBoolean {
             other => Ok(other.clone()),
         }))
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 /// The type of conditions: it stores the integers 1 and 0 as they are.
@@ -2131,6 +2139,10 @@ impl Type for Truth {
     fn is_type_of_conditions(&self) -> bool {
         true
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 /// A second type of conditions, which a schema refuses.
@@ -2152,6 +2164,10 @@ impl Type for Verdict {
 
     fn is_type_of_conditions(&self) -> bool {
         true
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -2182,6 +2198,10 @@ impl Type for Percent {
     fn can_be_rowid_alias(&self) -> bool {
         true
     }
+
+    fn order(&self) -> Order {
+        Order::Stored
+    }
 }
 
 /// A type with BASE real.
@@ -2207,6 +2227,10 @@ impl Type for SignedReal {
             Value::Numeric(Numeric::Float(_)) => Ok(value.clone()),
             other => Err(LimboError::Constraint(format!("{other} is not a number"))),
         }))
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -2234,6 +2258,10 @@ impl Type for EncodedRowid {
 
     fn can_be_rowid_alias(&self) -> bool {
         true
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -2504,7 +2532,7 @@ fn the_catalog_gets_new_and_dropped_types_and_domains() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")
+    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100")
         .unwrap();
     conn.execute("CREATE DOMAIN positive AS integer CHECK (value > 0)")
         .unwrap();
@@ -2632,22 +2660,8 @@ impl Type for MagnitudeInt {
         }))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| match value {
-            Value::Blob(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-                Ok(bytes) => Ok(Value::from_i64(i64::from_be_bytes(bytes))),
-                Err(_) => Err(LimboError::Constraint("not 8 bytes".to_string())),
-            },
-            other => Ok(other.clone()),
-        }))
-    }
-
-    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
-        Some(turso_core::types::StorageClass::Integer)
-    }
-
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::new(&BY_MAGNITUDE))
+    fn order(&self) -> Order {
+        Order::Own(TypeOrdering::new(&BY_MAGNITUDE))
     }
 }
 
@@ -2690,7 +2704,14 @@ fn integers(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<i64>> {
         .run_collect_rows()
         .unwrap()
         .iter()
-        .map(|row| row.iter().map(|value| value.as_int().unwrap()).collect())
+        .map(|row| {
+            row.iter()
+                .map(|value| match value {
+                    Value::Blob(bytes) => i64::from_be_bytes(bytes.as_slice().try_into().unwrap()),
+                    other => other.as_int().unwrap(),
+                })
+                .collect()
+        })
         .collect()
 }
 
@@ -2898,23 +2919,8 @@ impl Type for Labelled {
         }))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(|value, _params| match value {
-            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
-                .iter()
-                .find(|(_, label_id)| label_id == id)
-                .map(|(label, _)| Value::build_text(*label))
-                .ok_or_else(|| LimboError::Constraint(format!("{id} is not a label id"))),
-            other => Ok(other.clone()),
-        }))
-    }
-
-    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
-        Some(turso_core::types::StorageClass::Text)
-    }
-
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(self.0.clone())
+    fn order(&self) -> Order {
+        Order::Own(self.0.clone())
     }
 }
 
@@ -2987,7 +2993,14 @@ fn labelled_order(ranks: &turso_core::type_ordering::EnumRanks, labels: &[&str])
 fn labels(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
     first_column(conn, sql)
         .iter()
-        .map(|value| value.to_string())
+        .map(|value| match value {
+            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
+                .iter()
+                .find(|(_, label_id)| label_id == id)
+                .map(|(label, _)| label.to_string())
+                .unwrap(),
+            other => other.to_string(),
+        })
         .collect()
 }
 

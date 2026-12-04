@@ -28,7 +28,7 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_and_rewrite_expr, emit_constraint_values_decode, emit_returning_results,
+            bind_and_rewrite_expr, emit_constraint_values_output, emit_returning_results,
             emit_returning_scan_back, process_returning_clause,
             restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
             translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
@@ -651,7 +651,6 @@ pub fn translate_insert(
         let trigger_ctx = TriggerContext::new(
             btree_table.clone(),
             Some(new_registers),
-            DmlRowForm::UserFacing,
             None, // No OLD for INSERT
         );
         let trigger_ctx = match program
@@ -1076,12 +1075,8 @@ pub fn translate_insert(
             .chain(std::iter::once(insertion.key_register()))
             .collect();
         // Determine the conflict resolution to propagate to AFTER triggers (same logic as BEFORE)
-        let trigger_ctx_after = TriggerContext::new(
-            btree_table.clone(),
-            Some(new_registers_after),
-            DmlRowForm::Stored,
-            None,
-        );
+        let trigger_ctx_after =
+            TriggerContext::new(btree_table.clone(), Some(new_registers_after), None);
         let trigger_ctx_after = match program
             .trigger_conflict_override
             .or(ctx.statement_on_conflict)
@@ -1272,7 +1267,6 @@ pub(crate) fn emit_returning_subqueries(
         .first()
         .expect("INSERT RETURNING target table must exist");
     let cache_state = seed_returning_row_image_in_cache(
-        program,
         table_references,
         reg_columns_start,
         rowid_reg,
@@ -1986,27 +1980,7 @@ fn emit_notnulls(
             // OR REPLACE but no DEFAULT, fall through to ABORT behavior
         }
 
-        // Determine which register to check: for custom type columns with
-        // a DECODE expression, decode the encoded value into a temp register
-        // and check the *decoded* value. This prevents "ghost NULLs" where
-        // ENCODE produces a non-NULL value but DECODE returns NULL. An array's
-        // DECODE runs on its elements, so it never makes the array NULL.
-        let has_decode = !column_mapping.column.is_array()
-            && resolver
-                .schema()
-                .column_has_decode(column_mapping.column, ctx.table.is_strict);
-        let check_reg = if has_decode {
-            let decoded_reg = program.alloc_register();
-            crate::translate::expr::emit_column_expression_form(
-                program,
-                column_mapping.register,
-                decoded_reg,
-                column_mapping.column,
-                ctx.table.is_strict,
-                resolver,
-            )?;
-            decoded_reg
-        } else if is_key {
+        let check_reg = if is_key {
             insertion.key_register()
         } else {
             column_mapping.register
@@ -2062,7 +2036,7 @@ fn emit_notnulls(
                     reg: check_reg,
                     target_pc: value_not_null,
                 });
-                emit_constraint_values_decode(program, resolver, ctx.table, &mut constraint_info)?;
+                emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
             }
             program.emit_insn(Insn::HaltIfNull {
                 constraint_info: Some(Box::new(constraint_info)),
@@ -3197,7 +3171,7 @@ fn emit_pk_uniqueness_check(
                     .map(|i| pk_regs + i)
                     .collect(),
             );
-            emit_constraint_values_decode(program, resolver, ctx.table, &mut constraint_info)?;
+            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
             program.emit_insn(Insn::Halt {
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
@@ -3422,7 +3396,7 @@ fn emit_unique_index_check(
             index,
             (0..num_cols).map(|i| idx_start_reg + i).collect(),
         );
-        emit_constraint_values_decode(program, resolver, ctx.table, &mut constraint_info)?;
+        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(constraint_info)),

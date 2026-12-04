@@ -1,7 +1,7 @@
 use super::*;
 use crate::dialect::{CastSource, TypeIdentity, TypeRef};
 use crate::schema::{ResolvedType, TypeDefKind};
-use crate::types::{Conversion, Representation, StorageClass, StrictType};
+use crate::types::{Conversion, StorageClass, StrictType};
 
 /// FIXME(pg-catalog): This types literals by the rules of SQLite: TRUE and FALSE are integer and 1.5 is real, where PostgreSQL types them boolean and numeric. The type decides whether an operator of a custom type encodes the literal to that type. A typed expression tree that gives literals the types of the dialect replaces this.
 /// Get the effective type name of a literal expression.
@@ -409,7 +409,6 @@ pub(crate) fn translate_untyped_operand_as(
     let constant_span = (!program.constant_span_is_open()).then(|| program.constant_span_start());
     translate_expr(program, referenced_tables, operand, reg, resolver)?;
     emit_untyped_operand_store(program, resolved, reg, resolver)?;
-    emit_expression_form(program, resolved, reg, resolver)?;
     if let Some(span) = constant_span {
         program.constant_span_end(span);
     }
@@ -448,7 +447,10 @@ fn check_string_literal_against_blob_type(
 ) -> Result<()> {
     let stored_as_blob = matches!(
         &type_def.kind,
-        TypeDefKind::Custom { kinds: Some(kinds), .. } if kinds.stored == BuiltinType::Blob
+        TypeDefKind::Custom {
+            kinds: Some(BuiltinType::Blob),
+            ..
+        }
     );
     if stored_as_blob
         && type_def.ordering().is_none()
@@ -495,7 +497,7 @@ fn untyped_operands_read_as(
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::RowValue
-        // `value` in a type's ENCODE, DECODE or CHECK, which is compiled
+        // `value` in a type's ENCODE or CHECK, which is compiled
         // without its type.
         | ExprType::NotKnownYet => return Ok(None),
     };
@@ -525,16 +527,15 @@ fn is_untyped_operand(expr: &ast::Expr) -> Result<bool> {
 /// Whether a string literal or parameter compared with a value of `resolved`
 /// is converted to the type. A type whose order reads text, such as numeric,
 /// converts the other operand when it compares instead, and a type without
-/// ENCODE or DECODE reads a value as it is written.
+/// ENCODE reads a value as it is written.
 fn converts_untyped_operands(resolved: &ResolvedType) -> bool {
     resolved
         .ordering()
         .is_none_or(|ordering| !ordering.reads_text_operands())
-        && (resolved
+        && resolved
             .chain
             .iter()
             .any(|type_def| type_def.encode().is_some())
-            || !resolved.decode_returns_value_unchanged())
 }
 
 /// Stores the string literal or parameter in `reg` as a value of `resolved`,
@@ -552,8 +553,7 @@ pub(crate) fn emit_untyped_operand_store(
 
 /// Evaluate an index expression in a DML context (INSERT/UPDATE/UPSERT) from
 /// the row's stored values in the registers that `row` gives for each column,
-/// and its rowid in `rowid_reg`. Reading a custom-type column in the
-/// expression decodes it, so the expression sees the user's values.
+/// and its rowid in `rowid_reg`.
 pub(crate) fn emit_dml_expr_index_value<'a>(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -615,54 +615,6 @@ fn with_dml_row<'a>(
     resolver.with_self_table_context(program, Some(&ctx), |program, _| emit(program))
 }
 
-/// Emit bytecode that turns a stored column value into the form expressions
-/// compute with.
-///
-/// For regular columns this is a simple copy (or no-op when source == dest).
-/// A type that computes with decoded values has its DECODE applied. A type
-/// that computes with stored values keeps the stored value, and its OUTPUT
-/// writes the value where it is shown.
-pub(crate) fn emit_column_expression_form(
-    program: &mut ProgramBuilder,
-    source_reg: usize,
-    dest_reg: usize,
-    column: &Column,
-    is_strict: bool,
-    resolver: &Resolver,
-) -> Result<()> {
-    if source_reg != dest_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: source_reg,
-            dst_reg: dest_reg,
-            extra_amount: 0,
-        });
-    }
-    // An array stays a record blob, holding the values its elements read as.
-    // It is turned into text only for output.
-    if column.is_array() {
-        return emit_array_decode(program, dest_reg, column, resolver);
-    }
-    if let Ok(Some(resolved)) = resolver.schema().resolve_type(&column.ty_str, is_strict) {
-        emit_expression_form(program, &resolved, dest_reg, resolver)?;
-    }
-    Ok(())
-}
-
-/// Emits the form of the value in `reg` that expressions compute with. A type
-/// that computes with stored values keeps the stored value. NULL is left as it
-/// is.
-pub(crate) fn emit_expression_form(
-    program: &mut ProgramBuilder,
-    resolved: &ResolvedType,
-    reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    if resolved.representation() == Representation::Decoded {
-        emit_decode_chain(program, resolved, reg, resolver)?;
-    }
-    Ok(())
-}
-
 /// Emits the OUTPUT of the value in `reg` that is written to `column`, when
 /// `source` says the value has a registered type that is not an array (see
 /// `emit_output_for_other_type`).
@@ -689,9 +641,8 @@ pub(crate) fn emit_output_for_assignment(
 
 /// Emits the OUTPUT of the value in `reg`, of type `source`, when the value
 /// becomes a value of the type named `target_name`, a type that reads text
-/// other than `source`. Only a type that computes with stored values has its
-/// OUTPUT run here, so the other type takes the text of the value. A domain
-/// is its base type for both.
+/// other than `source`, so the other type takes the text of the value. A
+/// domain is its base type for both.
 pub(crate) fn emit_output_for_other_type(
     program: &mut ProgramBuilder,
     source: &TypeDef,
@@ -703,9 +654,6 @@ pub(crate) fn emit_output_for_other_type(
     let Some(source) = schema.resolve_type_unchecked(&source.name)? else {
         return Ok(());
     };
-    if source.representation() != Representation::Encoded {
-        return Ok(());
-    }
     let Some(base) = source.base_type() else {
         return Ok(());
     };
@@ -730,35 +678,6 @@ pub(crate) fn emit_output_for_other_type(
     if target_reads_text {
         program.emit_insn(Insn::ValueOutput { reg, output });
     }
-    Ok(())
-}
-
-/// Emits the DECODE of each of `resolved`'s types on the stored value in
-/// `reg`, which turns it into the value a column of the type reads back. NULL
-/// is left as it is.
-fn emit_decode_chain(
-    program: &mut ProgramBuilder,
-    resolved: &ResolvedType,
-    reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    if !resolved.has_decode() {
-        return Ok(());
-    }
-    let skip_label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: skip_label,
-    });
-
-    // Apply decode in reverse order (parent/ancestor first, then child)
-    for td in resolved.chain.iter().rev() {
-        if let Some(decode) = td.decode() {
-            emit_conversion(program, td, "DECODE", decode, reg, resolver)?;
-        }
-    }
-
-    program.preassign_label_to_next_insn(skip_label);
     Ok(())
 }
 
@@ -792,7 +711,7 @@ pub(super) fn emit_domain_cast_constraints(
 
             // `value` reads the CAST's result with the CAST's type, as a
             // column of the domain does, so `value < 100` on a domain over
-            // numeric compares numbers, not numeric's decoded text.
+            // numeric compares numbers, not numeric's text.
             let mut check = dc.check.as_ref().clone();
             walk_expr_mut(&mut check, &mut |e| {
                 if matches!(e, ast::Expr::Id(name) if name.as_str().eq_ignore_ascii_case("value")) {
@@ -999,7 +918,7 @@ pub(crate) fn emit_encode_for_comparison(
     Ok(())
 }
 
-/// Emits `conversion`, which is the ENCODE, DECODE or CAST conversion of
+/// Emits `conversion`, which is the ENCODE or CAST conversion of
 /// `type_def` as `clause` says, on the value in `reg`. A SQL expression is
 /// compiled with `value` referencing `reg`. A Rust function is called, unless
 /// the value is NULL.
@@ -1132,49 +1051,12 @@ fn emit_expr_with_bindings(
     result
 }
 
-/// Decode the custom type columns of a trigger's NEW or OLD row.
-///
-/// For each column that `holds_stored_value` and has a custom type decode
-/// expression, copies the encoded register to a new register and emits the
-/// decode expression. NULL values are skipped. Returns a Vec of registers: one
-/// per column (decoded or original) plus the rowid at the end.
-pub(crate) fn emit_trigger_decode_registers(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    columns: &[Column],
-    source_regs: &dyn Fn(usize) -> usize,
-    holds_stored_value: &dyn Fn(usize) -> bool,
-    rowid_reg: usize,
-    is_strict: bool,
-) -> Result<Vec<usize>> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| -> Result<usize> {
-            if !holds_stored_value(i) || !resolver.schema().column_has_decode(col, is_strict) {
-                return Ok(source_regs(i));
-            }
-            let decoded_reg = program.alloc_register();
-            emit_column_expression_form(
-                program,
-                source_regs(i),
-                decoded_reg,
-                col,
-                is_strict,
-                resolver,
-            )?;
-            Ok(decoded_reg)
-        })
-        .chain(std::iter::once(Ok(rowid_reg)))
-        .collect::<Result<Vec<usize>>>()
-}
-
-/// Decode the custom type and array values a constraint error reports, so the
-/// error shows the values the user wrote instead of their stored encoding.
+/// Writes the array and typed values a constraint error reports with their
+/// OUTPUT, so the error shows text instead of the stored form.
 ///
 /// Emit this right before the instruction that raises the error, so only rows
-/// that fail the constraint run the decode.
-pub(crate) fn emit_constraint_values_decode(
+/// that fail the constraint run the OUTPUT.
+pub(crate) fn emit_constraint_values_output(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &BTreeTable,
@@ -1194,33 +1076,27 @@ pub(crate) fn emit_constraint_values_decode(
         };
         let column_type = expr_type::column_type(column, table.is_strict, resolver.schema());
         let scalar_output = column_type.output(resolver.schema());
-        if !column.is_array()
-            && scalar_output.is_none()
-            && !resolver.schema().column_has_decode(column, table.is_strict)
-        {
+        if !column.is_array() && scalar_output.is_none() {
             continue;
         }
-        let decoded_reg = program.alloc_register();
-        emit_column_expression_form(
-            program,
-            info.violation_regs[i],
-            decoded_reg,
-            column,
-            table.is_strict,
-            resolver,
-        )?;
+        let output_reg = program.alloc_register();
+        program.emit_insn(Insn::Copy {
+            src_reg: info.violation_regs[i],
+            dst_reg: output_reg,
+            extra_amount: 0,
+        });
         if column.is_array() {
             program.emit_insn(Insn::ArrayDecode {
-                reg: decoded_reg,
+                reg: output_reg,
                 element_output: column_type.element_output(resolver.schema()),
             });
         } else if let Some(output) = scalar_output {
             program.emit_insn(Insn::ValueOutput {
-                reg: decoded_reg,
+                reg: output_reg,
                 output,
             });
         }
-        info.violation_regs[i] = decoded_reg;
+        info.violation_regs[i] = output_reg;
     }
     Ok(())
 }

@@ -1053,7 +1053,7 @@ pub enum Insn {
 
     /// Replaces the value in `reg` with what `function` gives for it and for
     /// the `param_count` values that start at `params_reg`. NULL is left as it
-    /// is. `function` is the ENCODE, COERCE or DECODE of a type that is written
+    /// is. `function` is the ENCODE or COERCE of a type that is written
     /// in Rust, and `description` names the type and the conversion.
     TypeConversion {
         function: crate::types::ConversionFn,

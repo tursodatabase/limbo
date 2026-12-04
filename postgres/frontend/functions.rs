@@ -604,10 +604,9 @@ impl ScalarReturn for Jsonb {
     }
 }
 
-/// A `boolean` value. Its stored form is the integer 0 or 1, which is also the
-/// form the type's DECODE gives, so a function can return it directly. Returning
-/// one gives the function the type `boolean`, as in PostgreSQL, instead of
-/// integer.
+/// A `boolean` value. Its stored form is the integer 0 or 1, so a function can
+/// return it directly. Returning one gives the function the type `boolean`, as
+/// in PostgreSQL, instead of integer.
 pub(crate) struct Boolean(pub(crate) bool);
 
 impl ScalarReturn for Boolean {

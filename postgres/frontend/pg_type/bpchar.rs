@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use turso_core::ast;
 use turso_core::type_ordering::{OrderingDef, TypeOrdering};
-use turso_core::types::{StorageClass, TextInput, Type};
+use turso_core::types::{Order, TextInput, Type};
 use turso_core::{Value, ValueRef};
 
 /// Text that is padded with spaces to `maxlen` characters. A column declared
@@ -47,12 +47,8 @@ impl Type for BpChar {
         true
     }
 
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
-    }
-
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(TypeOrdering::new(&BPCHAR_ORDER))
+    fn order(&self) -> Order {
+        Order::Own(TypeOrdering::new(&BPCHAR_ORDER))
     }
 
     fn accepts_collate(&self) -> bool {

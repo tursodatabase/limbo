@@ -192,8 +192,8 @@ pub enum ColumnTypeKind {
     /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
     Builtin,
     /// A user- or built-in custom type defined with
-    /// `CREATE TYPE name BASE primitive ENCODE ... DECODE ...`. Has an
-    /// underlying primitive (see `base_type`) and an encode/decode pipeline.
+    /// `CREATE TYPE name BASE primitive ENCODE ...`. Has an
+    /// underlying primitive (see `base_type`) and an encode pipeline.
     /// Built-in types like `uuid`, `boolean`, `numeric` register through
     /// this path too.
     Custom,

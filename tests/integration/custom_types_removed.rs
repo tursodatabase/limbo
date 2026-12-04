@@ -85,7 +85,7 @@ fn custom_type_features_are_refused() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     for sql in [
-        "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+        "CREATE TYPE cents BASE integer ENCODE value * 100",
         "CREATE TYPE mood AS ENUM ('sad', 'ok')",
         "CREATE TYPE point AS STRUCT(x INT, y INT)",
         "CREATE TYPE id AS UNION(a INT, b TEXT)",
@@ -112,18 +112,13 @@ fn a_database_with_custom_types_is_refused() {
     let temp_dir = TempDir::new().unwrap();
     let cases = [
         (
-            "builtin_type.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, n smallint) STRICT",
-            "column t.n has a custom type",
-        ),
-        (
             "array.db",
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a integer[]) STRICT",
             "column t.a has a custom type",
         ),
         (
             "created_type.db",
-            "CREATE TYPE neg BASE integer ENCODE -value DECODE -value",
+            "CREATE TYPE neg BASE integer ENCODE -value",
             "the database has a table of custom types",
         ),
     ];

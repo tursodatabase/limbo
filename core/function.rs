@@ -287,8 +287,7 @@ impl ExtFunc {
 
 impl ExternalFunc {
     /// `return_type` is the kind of value the function returns, when it
-    /// declares one, so that the type of a call to it is known, as in a
-    /// custom type's DECODE.
+    /// declares one, so that the type of a call to it is known.
     #[allow(clippy::too_many_arguments)]
     pub fn new_scalar(
         name: String,
@@ -1088,7 +1087,6 @@ pub enum ScalarFunc {
     SequenceWatermark,
     // Test type functions (for custom type system testing)
     TestUintEncode,
-    TestUintDecode,
     /// Test-only: returns a monotonically increasing 64-bit integer on every
     /// evaluation. Used to verify that the planner does not deduplicate
     /// equivalent SQL calls that contain nondeterministic functions.
@@ -1212,9 +1210,7 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::ConnTxnId => false, // depends on connection state
             ScalarFunc::IsAutocommit => false, // depends on connection state
             ScalarFunc::SequenceWatermark => false, // depends on active MVCC transactions
-            ScalarFunc::TestUintEncode | ScalarFunc::TestUintDecode | ScalarFunc::StringReverse => {
-                true
-            }
+            ScalarFunc::TestUintEncode | ScalarFunc::StringReverse => true,
             ScalarFunc::Gcd
             | ScalarFunc::Lcm
             | ScalarFunc::Repeat
@@ -1263,8 +1259,7 @@ impl ScalarFunc {
             Self::Nullif
             | Self::Likely
             | Self::Unlikely
-            | Self::Likelihood
-            | Self::TestUintDecode => ResultType::FirstArgument,
+            | Self::Likelihood => ResultType::FirstArgument,
             Self::Abs => ResultType::AbsOfTheFirstArgument,
             // A real for a real argument; see MathFunc::result_type.
             Self::Round => ResultType::RealForARealArgument,
@@ -1459,7 +1454,6 @@ impl ScalarFunc {
             | Self::IsAutocommit
             | Self::SequenceWatermark
             | Self::TestUintEncode
-            | Self::TestUintDecode
             | Self::StringReverse
             | Self::Gcd
             | Self::Lcm
@@ -1582,7 +1576,6 @@ impl Display for ScalarFunc {
             Self::IsAutocommit => "is_autocommit",
             Self::SequenceWatermark => "sequence_watermark_experimental",
             Self::TestUintEncode => "test_uint_encode",
-            Self::TestUintDecode => "test_uint_decode",
             #[cfg(feature = "test_helper")]
             Self::TestNondetCounter => "test_nondet_counter",
             Self::StringReverse => "string_reverse",
@@ -1753,7 +1746,7 @@ impl ScalarFunc {
             Self::Gcd | Self::Lcm | Self::Repeat => &[2],
             Self::Lpad | Self::Rpad => &[2, 3],
             // Test functions for custom types
-            Self::TestUintEncode | Self::TestUintDecode | Self::StringReverse => &[1],
+            Self::TestUintEncode | Self::StringReverse => &[1],
             // Built-in type functions
             Self::BooleanToInt | Self::IntToBoolean => &[1],
             Self::EnumInvalidLabel => &[2],
@@ -2066,8 +2059,7 @@ pub enum ReturnType {
     Text,
     Blob,
     /// A type created with CREATE TYPE, such as `date` or `uuid`. The function
-    /// returns the value the way reading a column of that type gives it, after
-    /// the type's DECODE: a uuid is returned as text, not as its stored blob.
+    /// returns the value the way reading a column of that type gives it.
     Custom(&'static str),
     /// An array. Its elements have the type of the elements of the function's
     /// array argument.
@@ -2077,9 +2069,7 @@ pub enum ReturnType {
 /// How the type of a function's result follows from the types of its
 /// arguments. Query typing (`type_of`) and the STRICT CHECK checker
 /// (`resolve_func_return_type`) both read it, so each function states its rule
-/// once. They still read a few rules differently, because a CHECK constraint
-/// sees a custom-type column as its stored value, such as numeric's blob, while
-/// a query sees the decoded value.
+/// once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultType {
     /// Every non-NULL result has this type, whatever the arguments.
