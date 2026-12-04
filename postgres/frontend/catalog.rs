@@ -3737,7 +3737,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         "pg_json_each",
         VTabKind::TableValuedFunction,
         crate::options::TwoColumnFunction {
-            schema: "CREATE TABLE pg_json_each (key TEXT, value TEXT, input TEXT HIDDEN)",
+            schema: "CREATE TABLE pg_json_each (key TEXT, value json, input json HIDDEN)",
             append_rows: crate::functions::exec_json_each,
         },
     );
