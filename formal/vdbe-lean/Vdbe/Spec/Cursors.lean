@@ -95,8 +95,11 @@ structure Tracked where
   /-- Cursors with a tracked `unpos` flag. See `unposCursors`. -/
   unpos : List Nat := []
   /-- Cursors with tracked order flags (`noRow`, `hasRow`, `first`, `le`,
-  `ne`, `gap`, `eof`). See `tracked`. -/
+  `ne`, `gap`, `fwd`, `endAt`, `eof`). See `tracked`. -/
   ord : List Nat := []
+  /-- The pairs `(classRep q, r)` of each `NewRowid` on a cursor `q` in `ord`
+  with `rowid_reg` `r`. Each pair has a tracked `newKey` flag. -/
+  keys : List (Nat × Nat) := []
 
 /-- The accumulator and the `minmax_keeps_best_reg` of an `AggStep` for MIN or MAX. -/
 def minMaxStep (t : Tree) : Option (Nat × Nat) := do
@@ -159,6 +162,9 @@ def dupClass (tr : Tracked) (c : Nat) : List Nat := Id.run do
       if cls.contains b && !cls.contains a then cls := a :: cls
   return cls
 
+/-- The smallest cursor of the `OpenDup` class of `c`. -/
+def classRep (tr : Tracked) (c : Nat) : Nat := (dupClass tr c).foldl min c
+
 /-- The id of the hash table that the opcode `t` names. -/
 def hashId (t : Tree) : Option Nat :=
   (nat (opFields t) "hash_table_id").toOption <|>
@@ -196,8 +202,10 @@ def tracked (ts : Array Tree) : Tracked := Id.run do
   let accs := (ts.toList.filterMap fun t => (minMaxStep t).map (·.1)).eraseDups
   let tr : Tracked := { nullRow, empty := em.eraseDups, accs, dups, quiet := quietCursors ts }
   let own := ownTrees ts
-  -- A b-tree that loses rows (a window buffer) gets no `nonEmpty` flag: the flag
-  -- adds states to the search, and a delete clears it before most `Rewind`s.
+  -- A b-tree that loses rows gets no `nonEmpty` flag: the flag adds states to
+  -- the search, and a delete clears it before most `Rewind`s. A window buffer
+  -- (`ord`) gets the flag: its `Rewind` comes right after an `Insert`, and
+  -- without the flag a peer can stay on a row while the `Rewind` finds no row.
   let dels := (ts.toList.filter fun t => ["Delete", "IdxDelete", "ResetSorter"].contains (opName t)).flatMap
     fun t => (cursorIds t).toList
   let ids (n : String) := ts.toList.filterMap fun t => if opName t == n then hashId t else none
@@ -219,11 +227,16 @@ def tracked (ts : Array Tree) : Tracked := Id.run do
     let cls := dupClass tr c
     cls.length ≥ 2 && cls.all (fun d => own.contains d && oneTree d) &&
       cls.any dels.contains
-  -- A window buffer gets the flag: its order flags need the `Rewind` after an
-  -- `Insert` to have no jump.
+  let keys := ts.toList.filterMap fun t => do
+    guard (opName t == "NewRowid")
+    let q ← (nat (opFields t) "cursor").toOption
+    let r ← (nat (opFields t) "rowid_reg").toOption
+    guard (ord.contains q)
+    pure (classRep tr q, r)
   return { tr with
+    keys := keys.eraseDups,
     nonEmpty := em.eraseDups.filter fun c =>
-      ord.contains c || (dupClass tr c).all fun d => own.contains d && !dels.contains d,
+      (dupClass tr c).all fun d => own.contains d && (!dels.contains d || ord.contains d),
     hashes := (ids "HashClear").eraseDups.filter (ids "HashDistinct").contains
     ord }
 
@@ -455,7 +468,8 @@ def ordFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
   let st (l : Loc) (v : Option Val) : Op := .set l v
   let rels (c : Nat) : List Loc := (peers c).flatMap fun b => [le c b, le b c, neL c b]
   let clrAll (c : Nat) : List Op :=
-    ([F .noRow c, F .hasRow c, F .first c, F .gap c, F .eof c] ++ rels c).map (st · none)
+    ([F .noRow c, F .hasRow c, F .first c, F .gap c, F .fwd c, F .endAt c, F .eof c] ++ rels c).map
+      (st · none)
   let cls (c : Nat) := (dupClass tr c).filter isO
   let add (ops : List Op) := bs.map fun b => { b with ops := b.ops ++ ops }
   let byTgt (j : Nat) (jo fo : List Op) := bs.map fun b =>
@@ -511,6 +525,10 @@ def ordFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
   -- deleted row, the jump goes to the next row and keeps the order to the
   -- peers on other rows, and the fall-through leaves no record. From any other
   -- state the cursor can miss rows that a peer added, so its relations go.
+  -- With `fwd` or `endAt`, the jump goes to a row after a row that a peer that
+  -- was not after the cursor is not after, so the peer is still not after it.
+  -- For the same reason a cursor that moves loses its order to a peer with
+  -- `endAt`. The fall-through from a row gives `endAt`.
   -- When `c` was before a peer `b` on another row and finds no row, `b` is at
   -- the end, and `Column` on `b` gives NULL.
   | "Next" => do
@@ -520,23 +538,30 @@ def ordFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
     if j == pc + 1 || tr.nullRow.contains c then return add (clrAll c)
     let noMove : List Cond := [.flagUnset (F .hasRow c), .flagUnset (F .gap c)]
     let ps := peers c
-    let jo := ps.flatMap (fun b => [le c b, le b c, neL c b].map (.when noMove · none)) ++
+    let jo := ps.flatMap (fun b => [le c b, neL c b].map (.when noMove · none)) ++
+      ps.map (fun b => .when (noMove ++ [.flagUnset (F .fwd c), .flagUnset (F .endAt c)]) (le b c) none) ++
       ps.map (fun b => .when [.flagUnset (neL c b)] (le c b) none) ++
+      ps.map (fun b => .when [.flagSet (F .endAt b)] (le c b) none) ++
       ps.map (fun b => st (neL c b) none) ++
       ps.map (fun b => .when [.flagSet (F .noRow b)] (neL c b) one) ++
-      [st (F .first c) none, st (F .gap c) none, st (F .noRow c) none, st (F .eof c) none,
-       st (F .hasRow c) one]
+      [st (F .first c) none, st (F .gap c) none, st (F .fwd c) none, st (F .endAt c) none,
+       st (F .noRow c) none, st (F .eof c) none, st (F .hasRow c) one]
     let fo := ps.flatMap (fun b => [le c b, neL c b].map (.when noMove · none)) ++
       ps.map (fun b => .when [.flagSet (le c b), .flagSet (neL c b)] (F .noRow b) one) ++
       ps.map (fun b => .when [.flagUnset (F .noRow b)] (le c b) none) ++
+      ps.map (fun b => .when [.flagSet (F .endAt b)] (le c b) none) ++
       ps.map (fun b => st (neL c b) none) ++
-      [st (F .first c) none, st (F .gap c) none, st (F .hasRow c) none,
+      [st (F .endAt c) none, .when [.flagSet (F .hasRow c)] (F .endAt c) one,
+       st (F .first c) none, st (F .gap c) none, st (F .fwd c) none, st (F .hasRow c) none,
        st (F .noRow c) one, st (F .eof c) one]
     pure (byTgt j jo fo)
   -- execute.rs op_delete; btree.rs delete. A peer on the deleted row moves to
   -- the next row when it reads again, so it loses `hasRow`, `noRow` and the
   -- relations that its move can break. The cursor stays in the gap of the row,
   -- which is not the row of any peer. `Column` on it reads the old bytes.
+  -- A peer with a row gets `fwd`: the delete saved its rowid first (btree.rs
+  -- save_peer_positions). A peer loses `endAt`: the delete can merge and free
+  -- the leaf that the peer reads at its next `Next`.
   -- Without a row, delete does nothing.
   | "Delete" => do
     let d ← nat fs "cursor_id"
@@ -545,27 +570,39 @@ def ordFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
     let onRow (y : Nat) : List Cond := [.flagUnset (neL d y), .flagUnset (F .eof y)]
     let gapRel (y : Nat) := (rels y).map (.when [.flagSet (F .gap y)] · none)
     let ops := ps.flatMap (fun y =>
-        [.when (onRow y) (F .hasRow y) none, .when (onRow y) (F .noRow y) none] ++ gapRel y ++
+        [st (F .endAt y) none, .when [.flagSet (F .hasRow y)] (F .fwd y) one,
+         .when (onRow y) (F .hasRow y) none, .when (onRow y) (F .noRow y) none] ++ gapRel y ++
         [st (F .gap y) none]) ++
       ps.flatMap (fun x => ps.filterMap fun y => if x < y then some (st (neL x y) none) else none) ++
       ps.map (fun y => st (le y d) none) ++
       (cls d).map (fun y => st (F .first y) none) ++
       ps.flatMap (fun y => [.when [.flagUnset (F .hasRow d)] (neL d y) none,
         .when [.flagUnset (F .hasRow d)] (le d y) none, .when [.flagSet (F .hasRow d)] (neL d y) one]) ++
-      [st (F .gap d) none, .when [.flagSet (F .hasRow d)] (F .gap d) one,
+      [st (F .gap d) none, st (F .fwd d) none, st (F .endAt d) none, .when [.flagSet (F .hasRow d)] (F .gap d) one,
        st (F .hasRow d) none, st (F .noRow d) none]
     pure (add ops)
   -- execute.rs op_insert, op_idx_insert. A peer on a row keeps it: the write
   -- saves its rowid (btree.rs try_save_position_for_external_balance). A peer
   -- with no saved position keeps no record (`eof`), but it can miss the new
   -- row, so it loses its relations. Only `le y x` stays: the end of the b-tree
-  -- is after the new row too.
+  -- is after the new row too. A peer with `fwd` keeps its saved rowid (btree.rs
+  -- try_save_position_for_external_balance saves nothing for a cursor that is
+  -- not on a valid row), so it keeps `le y x` and `fwd`. An insert with a
+  -- `newKey` key keeps `endAt`; other inserts clear it and set `anyKey`. After
+  -- the insert no register holds a `newKey` key of the class.
   | "Insert" | "IdxInsert" => do
     let p ← nat fs (if name == "Insert" then "cursor" else "cursor_id")
     if !isO p then return bs
-    let ops := (peers p).flatMap (fun x =>
+    let q := classRep tr p
+    let app : List Cond ← if name == "Insert" then do
+        pure [.flagUnset (.cur (.newKey q) (← nat fs "key_reg"))]
+      else pure []
+    let keyOps := [.when app (F .anyKey q) one] ++ (peers p).map (fun x => .when app (F .endAt x) none) ++
+      (tr.keys.filter (·.1 == q)).map fun (_, r) => st (.cur (.newKey q) r) none
+    let ops := keyOps ++ (peers p).flatMap (fun x =>
         ((peers x).flatMap fun b => [le x b, neL x b]).map (.when [.flagUnset (F .hasRow x)] · none) ++
-        (peers x).map (fun b => .when [.flagUnset (F .hasRow x), .flagUnset (F .eof x)] (le b x) none) ++
+        (peers x).map (fun b => .when [.flagUnset (F .hasRow x), .flagUnset (F .eof x),
+          .flagUnset (F .fwd x)] (le b x) none) ++
         [.when [.flagUnset (F .eof x)] (F .noRow x) none, st (F .gap x) none]) ++
       (cls p).map (fun y => st (F .first y) none) ++ clrAll p
     pure (add ops)
@@ -577,7 +614,12 @@ def ordFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
     else if ["OpenEphemeral", "OpenAutoindex", "OpenDup", "ResetSorter"].contains name then
       pure (add (cs.flatMap fun c => (cls c).flatMap clrAll))
     else if moveOps.contains name || openOps.contains name then pure (add (cs.flatMap clrAll))
-    else pure (add (tr.ord.flatMap clrAll))
+    -- An opcode that names no cursor of a class does not write its b-tree: the
+    -- b-tree has its own pager (execute.rs op_open_ephemeral), and only a cursor
+    -- reaches it.
+    else pure (add (tr.ord.flatMap clrAll ++
+      (tr.keys.filter fun (q, _) => cs.any (classRep tr · == q)).flatMap fun (q, r) =>
+        [st (.cur (.newKey q) r) none, st (F .anyKey q) one]))
 
 /-- Adds the cursor flags and the `nullAcc` flags to the branches `bs` of
 the instruction `t`. -/
@@ -595,7 +637,19 @@ def curFlags (tr : Tracked) (pc : Nat) (t : Tree) (bs : Array Branch) :
     if nullRegs.contains a then some (.set (.cur .nullAcc a) (some (.int 1)))
     else if b.ops.any (Op.writesReg a) then some (.set (.cur .nullAcc a) none)
     else none
-  let bs := bs.map fun b => { b with ops := b.ops ++ flagOps b }
+  -- `newKey`: see the flag. `NewRowid` writes `rowid_reg` (execute.rs
+  -- new_rowid_inner), and any other write to the register clears the flag.
+  let newRowid : Option (Nat × Nat) := do
+    guard (opName t == "NewRowid")
+    let c ← (nat fs "cursor").toOption
+    guard (tr.ord.contains c)
+    pure (classRep tr c, ← (nat fs "rowid_reg").toOption)
+  let keyOps (b : Branch) : List Op := tr.keys.flatMap fun (q, r) =>
+    let l := .cur (.newKey q) r
+    if newRowid == some (q, r) then [.set l none, .when [.flagUnset (.cur .anyKey q)] l (some (.int 1))]
+    else if b.ops.any (Op.writesReg r) then [.set l none]
+    else []
+  let bs := bs.map fun b => { b with ops := b.ops ++ flagOps b ++ keyOps b }
   match minMaxStep t, bs.toList with
   -- execute.rs op_agg_step_min_max: when the accumulator is not a
   -- `Register::Aggregate` (read_and_aggregate, registers.rs), it stores 0.

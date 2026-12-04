@@ -84,6 +84,38 @@ inductive CurFlag where
   the deleted row, and `Next` goes to the first row after it (execute.rs
   op_delete, op_next; btree.rs delete, next_row). -/
   | gap
+  /-- The ephemeral cursor was on a row when a peer deleted a row, and it did not
+  move after that. The write saved the rowid of its row (btree.rs
+  save_peer_positions, try_save_position_for_external_balance), and a later
+  write does not change the saved rowid, because the cursor is not on a valid
+  row. So `Next` goes to a row after the saved rowid or to the end, and never
+  to a row before it (btree.rs restore_context, next). -/
+  | fwd
+  /-- The ephemeral cursor was on its last row L, and `Next` found no row after
+  it. After that, the only writes to its b-tree were inserts of keys above each
+  key in the b-tree. So L is still in the b-tree, and `Next` goes to a row after
+  L or finds no row: the cursor has no record and no saved position, so `Next`
+  reads the leaf of L again (btree.rs next, try_save_position_for_external_balance).
+  An append to a rightmost leaf that is not the root does not change that leaf
+  (btree.rs balance_quick). A peer delete can merge and free the leaf, so a delete clears
+  the flag. The test
+  `next_from_end_after_peer_append_goes_after_last_row` (btree.rs) checks this
+  also when the inserts split the leaf or the root. -/
+  | endAt
+  /-- Register `c` holds a key above each key of the b-tree of cursor `q` and of
+  each `OpenDup` peer of `q`. `NewRowid` stores the largest rowid plus 1, or 1
+  for an empty b-tree (execute.rs new_rowid_inner). An ephemeral cursor is a
+  `BTreeCursor` also in MVCC mode, so `NewRowid` uses this path. The random
+  rowid of that function comes only when the largest rowid is `i64::MAX`, so
+  the flag is set only when `anyKey` is not set: then each key came from
+  `NewRowid`, and the largest key is the number of inserts. `q` is the smallest
+  cursor of the `OpenDup` class. -/
+  | newKey (q : Nat)
+  /-- Flag of the smallest cursor `c` of an `OpenDup` class: an insert into the
+  b-tree of the class used a key without `newKey`. At the start of the program
+  no b-tree exists, and `OpenEphemeral` makes an empty one (execute.rs
+  op_open_ephemeral). -/
+  | anyKey
   /-- The ephemeral cursor has no record and no saved position: `Next` did not
   find a row, or `Rewind` found an empty b-tree. A write through another cursor
   does not change it (btree.rs try_save_position_for_external_balance). -/
