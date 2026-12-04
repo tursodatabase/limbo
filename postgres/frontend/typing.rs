@@ -8,11 +8,12 @@ use turso_core::dialect::{
 use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
 use turso_core::schema::{Schema, TypeDef};
 use turso_core::sync::Arc;
+use turso_core::{Numeric, Value};
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
-        ast::Expr::Literal(literal) => literal_type(literal),
+        ast::Expr::Literal(literal) => literal_type(literal, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -30,7 +31,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             ..
         } => cast_type(type_name, typer.schema()),
         ast::Expr::Unary(op, inner) => match op {
-            ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
+            ast::UnaryOperator::Not => registered(typer, "bool"),
             ast::UnaryOperator::BitwiseNot => {
                 custom_operator_type(expr, &[typer.type_of(inner)], typer)
                     .unwrap_or(ExprType::Builtin(BuiltinType::Integer))
@@ -93,7 +94,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         | ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::Exists { .. } | ast::SubqueryType::In { .. },
             ..
-        } => ExprType::Builtin(BuiltinType::Boolean),
+        } => registered(typer, "bool"),
         // `x REGEXP p` calls regexp(p, x), which an extension may define.
         ast::Expr::Like {
             op: ast::LikeOperator::Regexp,
@@ -139,19 +140,33 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     }
 }
 
-fn literal_type(literal: &ast::Literal) -> ExprType {
+fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
     match literal {
         ast::Literal::Null => ExprType::Null,
         ast::Literal::String(_) => ExprType::Untyped,
-        ast::Literal::Blob(_) => ExprType::Builtin(BuiltinType::Blob),
-        ast::Literal::True | ast::Literal::False => ExprType::Builtin(BuiltinType::Boolean),
-        _ => match literal_default_value(literal).map(|v| v.value_type()) {
-            Ok(turso_core::types::ValueType::Integer) => ExprType::Builtin(BuiltinType::Integer),
-            Ok(turso_core::types::ValueType::Float) => ExprType::Builtin(BuiltinType::Decimal),
-            Ok(turso_core::types::ValueType::Text) => ExprType::Builtin(BuiltinType::Text),
-            _ => ExprType::Builtin(BuiltinType::Any),
+        ast::Literal::Blob(_) => registered(typer, "bytea"),
+        ast::Literal::True | ast::Literal::False => registered(typer, "bool"),
+        ast::Literal::Numeric(_) => match literal_default_value(literal) {
+            Ok(Value::Numeric(Numeric::Integer(value))) => registered(
+                typer,
+                if i32::try_from(value).is_ok() {
+                    "int4"
+                } else {
+                    "int8"
+                },
+            ),
+            _ => registered(typer, "numeric"),
         },
+        ast::Literal::CurrentDate => registered(typer, "date"),
+        ast::Literal::CurrentTimestamp => registered(typer, "timestamptz"),
+        ast::Literal::CurrentTime | ast::Literal::Keyword(_) => ExprType::Unknown,
     }
+}
+
+fn registered(typer: &ExprTyper, name: &str) -> ExprType {
+    typer
+        .registered_type(name)
+        .unwrap_or_else(|| panic!("the schema registers {name}"))
 }
 
 fn binary_type(
@@ -193,7 +208,7 @@ fn binary_type(
         | Operator::And
         | Operator::Or
         | Operator::ArrayContains
-        | Operator::ArrayOverlap => ExprType::Builtin(BuiltinType::Boolean),
+        | Operator::ArrayOverlap => registered(typer, "bool"),
         // `||` joins arrays when either side is an array.
         Operator::Concat => {
             let types = [typer.type_of(lhs), typer.type_of(rhs)];
@@ -354,7 +369,7 @@ fn declared_return_type(
 ) -> ExprType {
     match return_type {
         ReturnType::Integer => ExprType::Builtin(BuiltinType::Integer),
-        ReturnType::Boolean => ExprType::Builtin(BuiltinType::Boolean),
+        ReturnType::Boolean => registered(typer, "bool"),
         ReturnType::Real => ExprType::Builtin(BuiltinType::Real),
         ReturnType::Text => ExprType::Builtin(BuiltinType::Text),
         ReturnType::Blob => ExprType::Builtin(BuiltinType::Blob),

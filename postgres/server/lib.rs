@@ -1788,16 +1788,19 @@ mod tests {
             }
         }
         // A value that the column's binary type cannot hold is refused.
-        for sql in [
-            "SELECT abs(i) * 100000000 FROM t",
-            "SELECT 1 UNION ALL SELECT 12.5",
+        for (sql, expected) in [
+            ("SELECT abs(i) * 100000000 FROM t", "22003"),
+            (
+                "SELECT 1 UNION ALL SELECT 12.5",
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ),
         ] {
             let mut stmt = conn.prepare(sql).unwrap();
             let fields = Arc::new(build_field_info(&stmt, &Format::UnifiedBinary).unwrap());
             let Err(error) = execute_query(&mut stmt, fields) else {
                 panic!("{sql}: no error");
             };
-            assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED, "{sql}");
+            assert_eq!(sqlstate(error), expected, "{sql}");
         }
     }
 
@@ -2086,9 +2089,7 @@ mod tests {
         assert_ne!(first[0], second[0], "COMMIT ends the transaction");
     }
 
-    // The result of abs() has no registered type, so the product is not
-    // checked against the range of int4 but is described as int4.
-    // 4000000000 doesn't fit it, so the second row is refused after the first
+    // 4000000000 doesn't fit int4, so the second row fails after the first
     // row is inserted.
     const INSERT_RETURNING_MISFIT: &str =
         "INSERT INTO r VALUES (1), (2) RETURNING abs(i) * 2000000000";
@@ -2098,7 +2099,7 @@ mod tests {
         let (mut client, _conn) = copy_test_client();
         client.simple_query("CREATE TABLE r (i int)").unwrap();
         let events = execute_with_binary_result(&mut client, INSERT_RETURNING_MISFIT);
-        assert_refused(&events, b'I');
+        assert_failed(&events, "22003", b'I');
         assert_row_count(&mut client, "r", "0");
     }
 
@@ -2108,7 +2109,7 @@ mod tests {
         client.simple_query("CREATE TABLE r (i int)").unwrap();
         client.simple_query("BEGIN").unwrap();
         let events = execute_with_binary_result(&mut client, INSERT_RETURNING_MISFIT);
-        assert_refused(&events, b'E');
+        assert_failed(&events, "22003", b'E');
         let events = client.simple_query("COMMIT").unwrap();
         assert!(matches!(&events[0], BackendEvent::CommandComplete(tag) if tag == "ROLLBACK"));
         assert_row_count(&mut client, "r", "0");
@@ -2190,11 +2191,17 @@ mod tests {
     /// Checks that Execute got 0A000 and no rows, followed by ReadyForQuery
     /// with the transaction status `status`.
     fn assert_refused(events: &[BackendEvent], status: u8) {
+        assert_failed(events, SQLSTATE_FEATURE_NOT_SUPPORTED, status);
+    }
+
+    /// Checks that Execute got `sqlstate` and no rows, followed by ReadyForQuery
+    /// with the transaction status `status`.
+    fn assert_failed(events: &[BackendEvent], sqlstate: &str, status: u8) {
         let [_, _, BackendEvent::ErrorResponse(fields), BackendEvent::ReadyForQuery(got)] = events
         else {
             panic!("{events:?}");
         };
-        assert_eq!(fields[&b'C'], SQLSTATE_FEATURE_NOT_SUPPORTED);
+        assert_eq!(fields[&b'C'], sqlstate);
         assert_eq!(*got, status, "{events:?}");
     }
 

@@ -749,7 +749,7 @@ test in-values-mixing-integer-and-timestamp {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # tursopg refuses at compile time with 0A000 because it cannot tell which types
