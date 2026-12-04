@@ -1,4 +1,5 @@
 mod catalog;
+mod char_foreign_keys;
 mod classes;
 mod copy;
 mod cross_schema_foreign_keys;
