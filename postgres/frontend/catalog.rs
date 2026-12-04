@@ -596,6 +596,14 @@ impl Dialect for PostgresDialect {
         ForeignKeyColumnCountCheck::AfterTargetLookup
     }
 
+    fn foreign_key_comparison_cast(
+        &self,
+        child: &turso_core::dialect::TypeRef,
+        parent: &turso_core::dialect::TypeRef,
+    ) -> Option<turso_core::ast::Type> {
+        crate::cast_planning::foreign_key_comparison_cast(child, parent)
+    }
+
     fn mod_of_integers_is_integer(&self) -> bool {
         true
     }

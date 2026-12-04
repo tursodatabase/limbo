@@ -324,6 +324,8 @@ Foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys =
 
 The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that references a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns that have no PRIMARY KEY or UNIQUE constraint, or a different number of columns than the foreign key has, as PostgreSQL does. It reports these errors in the same order as PostgreSQL, so a missing table is reported before a wrong number of columns.
 
+When the PostgreSQL frontend checks a foreign key from a `char(n)` column to a `text` or `varchar` column, it compares the two keys as `text`, as PostgreSQL does. The cast to `text` removes the spaces at the end of the `char(n)` value, so the child key `'ab'` matches the parent key `'ab'` and does not match the parent key `'ab '`.
+
 #### Syntax
 
 ```sql
