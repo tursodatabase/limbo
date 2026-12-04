@@ -266,18 +266,7 @@ pub(crate) fn plan_index_method_predicate<'a>(
     // table, and not all the indexes of all the tables as
     // [AvailableIndexes::for_table_references] does.
     for table in table_references.joined_tables() {
-        if !AvailableIndexes::table_can_have_indexes(table) {
-            continue;
-        }
-        let indexes: Vec<Arc<Index>> =
-            resolver.with_schema(table.namespace.database_id, |schema| {
-                schema
-                    .indices_including_backing(table.namespace.id, &table.table.legacy_name())
-                    .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
-                    .cloned()
-                    .collect()
-            });
-        for index in &indexes {
+        for index in &index_method_indexes(table, resolver) {
             let Some(module) = &index.index_method else {
                 unreachable!("the filter keeps only the indexes with an index method");
             };
@@ -311,6 +300,34 @@ pub(crate) fn plan_index_method_predicate<'a>(
         }
     }
     None
+}
+
+/// Whether a table of `table_references` has an index that
+/// [plan_index_method_predicate] can use.
+pub(crate) fn any_table_has_index_method(
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> bool {
+    table_references
+        .joined_tables()
+        .iter()
+        .any(|table| !index_method_indexes(table, resolver).is_empty())
+}
+
+/// The indexes of `table` that have an index method, without the B-tree
+/// indexes that back them, in the order of the schema. These are the indexes
+/// of [AvailableIndexes::for_table_references] that have an index method.
+fn index_method_indexes(table: &JoinedTable, resolver: &Resolver) -> Vec<Arc<Index>> {
+    if !AvailableIndexes::table_can_have_indexes(table) {
+        return Vec::new();
+    }
+    resolver.with_schema(table.namespace.database_id, |schema| {
+        schema
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
+            .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
+            .cloned()
+            .collect()
+    })
 }
 
 /// Try to match an index method pattern against a query's clauses.
