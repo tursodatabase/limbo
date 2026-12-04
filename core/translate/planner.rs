@@ -774,18 +774,7 @@ fn between_lhs_can_be_copied(
 
     // A correlated reference can record a column read or an aggregate in an
     // enclosing clause. Keep the names of those clauses and isolate their outputs.
-    let mut scopes: Vec<_> = scopes
-        .map(|scope| BindScope {
-            parent: None,
-            query: None,
-            held_error: None,
-            outer_reads: None,
-            subquery_reads_aggregate: None,
-            allows_windows: false,
-            computes_aggregates: false,
-            ..*scope
-        })
-        .collect();
+    let mut scopes: Vec<_> = scopes.map(BindScope::detached).collect();
     let mut parent = None;
     for scope in scopes.iter_mut().rev() {
         scope.parent = parent;
