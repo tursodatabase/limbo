@@ -95,16 +95,24 @@ struct UnreliableIoState {
     /// simulated power-loss point.
     armed_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
-    /// When set, the next fsync of this file fails with an I/O error and
-    /// makes none of its writes durable.
+    /// When set, the next fsync of this file fails or is aborted and makes
+    /// none of its writes durable.
     failing_sync: Mutex<Option<(String, SyncFailure)>>,
+    /// The fsync that the next `step` fails and its error, for
+    /// [`SyncFailure::Deferred`] and [`SyncFailure::Aborted`].
+    deferred_sync_failure: Mutex<Option<(Completion, CompletionError)>>,
 }
 
 /// How an injected fsync failure reaches the caller.
 #[derive(Clone, Copy, Debug)]
 pub enum SyncFailure {
-    /// The fsync fails its completion, as with io_uring.
+    /// The fsync fails its completion before `File::sync` returns.
     Completion,
+    /// The fsync fails its completion at the next `IO::step`, as with io_uring.
+    Deferred,
+    /// The fsync completion is aborted at the next `IO::step`, as when
+    /// `IO::cancel` runs before the fsync reports a result.
+    Aborted,
     /// `File::sync` returns the error, as with UnixIO, WindowsIO and GenericIO.
     Returned,
     /// `File::sync` returns an error that is not an I/O error, as with a VFS
@@ -168,6 +176,7 @@ impl UnreliableIo {
                 armed_path: Mutex::new(None),
                 snapshot: Mutex::new(None),
                 failing_sync: Mutex::new(None),
+                deferred_sync_failure: Mutex::new(None),
             }),
         }
     }
@@ -186,7 +195,7 @@ impl UnreliableIo {
         *self.state.armed_path.lock().unwrap() = Some(path.to_string());
     }
 
-    /// Makes the next fsync of `path` fail with an I/O error. The fsync makes
+    /// Makes the next fsync of `path` fail as `failure` says. The fsync makes
     /// none of the unsynced writes of the file durable.
     pub fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
         *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
@@ -290,6 +299,9 @@ impl IO for UnreliableIo {
     }
 
     fn step(&self) -> turso_core::Result<()> {
+        if let Some((c, err)) = self.state.deferred_sync_failure.lock().unwrap().take() {
+            c.error(err);
+        }
         self.inner.step()
     }
 
@@ -380,6 +392,15 @@ impl File for UnreliableFile {
                 return match failure {
                     SyncFailure::Completion => {
                         c.error(err);
+                        Ok(c)
+                    }
+                    SyncFailure::Deferred => {
+                        *self.state.deferred_sync_failure.lock().unwrap() = Some((c.clone(), err));
+                        Ok(c)
+                    }
+                    SyncFailure::Aborted => {
+                        *self.state.deferred_sync_failure.lock().unwrap() =
+                            Some((c.clone(), CompletionError::Aborted));
                         Ok(c)
                     }
                     SyncFailure::Returned => Err(LimboError::CompletionError(err)),
