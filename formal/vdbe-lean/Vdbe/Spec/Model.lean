@@ -60,6 +60,25 @@ inductive CurFlag where
   (btree.rs). So `rowid` reads only the null row flag and changes
   nothing (btree.rs; mvcc/cursor.rs). -/
   | unpos
+  /-- Column on the ephemeral cursor gives NULL: `Next` did not find a row,
+  or `Rewind` found an empty b-tree (execute.rs op_next, op_rewind,
+  op_column; btree.rs next_row, rewind). -/
+  | noRow
+  /-- The ephemeral cursor is on a row of its b-tree, and `Column` reads that
+  row (execute.rs op_next, op_rewind; btree.rs next_row, rewind). -/
+  | hasRow
+  /-- The ephemeral cursor is on the first row of its b-tree (execute.rs
+  op_rewind; btree.rs rewind). -/
+  | first
+  /-- The cursor is not after its peer cursor `b` on the same b-tree. The
+  position of a cursor is its rowid, and the end of the b-tree is after all
+  rowids. Cursor `b` is on a row of the b-tree or at its end (execute.rs op_next,
+  op_rewind, op_delete; btree.rs next_row, delete, save_context). -/
+  | le (b : Nat)
+  /-- The cursor and its peer cursor `b` are not on the same row (execute.rs
+  op_delete; btree.rs delete). The flag of the pair `(a, b)` with `a < b` is
+  at cursor `a`. -/
+  | ne (b : Nat)
   deriving DecidableEq, Hashable, Repr, Inhabited
 
 inductive Loc where
@@ -71,30 +90,6 @@ inductive Loc where
   /-- Flag `k` of cursor `c`, or of register `c` for `nullAcc`. -/
   | cur (k : CurFlag) (c : Nat)
   deriving DecidableEq, Hashable, Repr, Inhabited
-
-inductive Op where
-  /-- Reads register `r`. An undefined `r` is a bug. -/
-  | sink (r : Nat)
-  /-- Stores any defined value in `r`. -/
-  | write (r : Nat)
-  /-- Stores any defined value in `dst` when all `srcs` are defined, else any
-  value or `none`. -/
-  | derive (dst : Nat) (srcs : List Nat)
-  /-- Stores the constant `c` in `l`. -/
-  | set (l : Loc) (c : Option Val)
-  /-- Stores the contents of register `src` in register `dst`. -/
-  | copy (dst src : Nat)
-  /-- Clears each once flag `p` with `lo < p < hi` (execute.rs, op_reset_once). -/
-  | clearOnce (lo hi : Nat)
-  /-- Subtracts `d` from the integer in register `r` (execute.rs op_if_pos).
-  When `r` does not hold an integer, it stores any defined value. -/
-  | dec (r d : Nat)
-  deriving Repr, BEq, Inhabited
-
-/-- `o` can change register `a`. -/
-def Op.writesReg (a : Nat) : Op → Bool
-  | .write r | .derive r _ | .copy r _ | .set (.reg r) _ | .dec r _ => r == a
-  | _ => false
 
 inductive Cond where
   | always
@@ -118,6 +113,32 @@ inductive Cond where
   `IfPos`. -/
   | nonPos (r : Nat)
   deriving Repr, BEq, Inhabited
+
+inductive Op where
+  /-- Reads register `r`. An undefined `r` is a bug. -/
+  | sink (r : Nat)
+  /-- Stores any defined value in `r`. -/
+  | write (r : Nat)
+  /-- Stores any defined value in `dst` when all `srcs` are defined, else any
+  value or `none`. -/
+  | derive (dst : Nat) (srcs : List Nat)
+  /-- Stores the constant `c` in `l`. -/
+  | set (l : Loc) (c : Option Val)
+  /-- Stores the contents of register `src` in register `dst`. -/
+  | copy (dst src : Nat)
+  /-- Clears each once flag `p` with `lo < p < hi` (execute.rs, op_reset_once). -/
+  | clearOnce (lo hi : Nat)
+  /-- Subtracts `d` from the integer in register `r` (execute.rs op_if_pos).
+  When `r` does not hold an integer, it stores any defined value. -/
+  | dec (r d : Nat)
+  /-- Stores `c` in `l` when all conditions `cs` hold, else changes nothing. -/
+  | when (cs : List Cond) (l : Loc) (c : Option Val)
+  deriving Repr, BEq, Inhabited
+
+/-- `o` can change register `a`. -/
+def Op.writesReg (a : Nat) : Op → Bool
+  | .write r | .derive r _ | .copy r _ | .set (.reg r) _ | .dec r _ | .when _ (.reg r) _ => r == a
+  | _ => false
 
 inductive Target where
   | pc (n : Nat)
@@ -213,6 +234,8 @@ inductive OpStep : Op → Store → Store → Prop
         | _ => s l)
   | dec : s (.reg r) = some (.int k) → OpStep (.dec r d) s (s.upd (.reg r) (some (.int (k - d))))
   | decAny (v : Val) : (∀ k, s (.reg r) ≠ some (.int k)) → OpStep (.dec r d) s (s.upd (.reg r) (some v))
+  | whenAll : (∀ c ∈ cs, c.holds s = true) → OpStep (.when cs l v) s (s.upd l v)
+  | whenNot : (∃ c ∈ cs, c.holds s = false) → OpStep (.when cs l v) s s
 
 inductive OpsStep : List Op → Store → Store → Prop
   | nil : OpsStep [] s s

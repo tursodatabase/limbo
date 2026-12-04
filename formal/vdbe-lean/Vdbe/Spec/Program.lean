@@ -21,6 +21,9 @@ def branchRegs (b : Branch) : List Nat :=
     | .sink r | .write r | .set (.reg r) _ | .set (.ended r) _ | .dec r _ => [r]
     | .derive d s => d :: s
     | .copy d s => [d, s]
+    | .when cs l _ => (l :: cs.filterMap (·.loc)).filterMap fun
+      | .reg r | .ended r => some r
+      | _ => none
     | _ => []
   c ++ t ++ o
 

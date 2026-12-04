@@ -35,6 +35,12 @@ theorem op_total (o : Op) (s : Store) : ∃ t, OpStep o s t := by
   | set l v => exact ⟨_, .set⟩
   | copy d x => exact ⟨_, .copy⟩
   | clearOnce lo hi => exact ⟨_, .clearOnce⟩
+  | when cs l v =>
+    by_cases h : ∀ c ∈ cs, c.holds s = true
+    · exact ⟨_, .whenAll h⟩
+    · simp only [Classical.not_forall, Bool.not_eq_true] at h
+      obtain ⟨x, hx, hn⟩ := h
+      exact ⟨_, .whenNot ⟨x, hx, hn⟩⟩
   | dec r d =>
     by_cases h : ∃ k, s (.reg r) = some (.int k)
     · obtain ⟨k, hk⟩ := h; exact ⟨_, .dec hk⟩

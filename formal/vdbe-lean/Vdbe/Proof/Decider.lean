@@ -128,9 +128,12 @@ def gloc : Loc → Loc
 
 def guardLocs (b : Branch) : List Loc :=
   let c := match b.cond.loc with | some l => [gloc l] | none => []
+  let w := b.ops.flatMap fun
+    | .when cs _ _ => cs.filterMap fun cd => cd.loc.map gloc
+    | _ => []
   match b.tgt with
-  | .dyn r _ => .reg r :: c
-  | _ => c
+  | .dyn r _ => .reg r :: c ++ w
+  | _ => c ++ w
 
 def buildCtx (p : Program) : Ctx := Id.run do
   let mut guards : Array Loc := #[]
@@ -147,7 +150,10 @@ def buildCtx (p : Program) : Ctx := Id.run do
   for bs in p.code do
     for b in bs do
       for o in b.ops do
-        if let .set l (some v) := o then
+        let lv : Option (Loc × Val) := match o with
+          | .set l (some v) | .when _ l (some v) => some (l, v)
+          | _ => none
+        if let some (l, v) := lv then
           if !(l matches .ended _) then
             if let some g := gidx[l]? then
               if !seen[g]!.contains (.val v) then
@@ -319,31 +325,6 @@ def setLoc (c : Ctx) (a : Abs) (l : Loc) (v : Option Val) : Abs :=
   | _, some g => setGuard a g (bit (c.idx g (c.av g v) false))
   | _, none => a
 
-/-- Applies one operation. Returns `(pc, r)` for a sink that may read an
-undefined register `r`, and then assumes that `r` is defined. -/
-def applyOp (c : Ctx) (pc : Nat) (a : Abs) : Op → Option Abs × List (Nat × Nat)
-  | .sink r =>
-    if tb a.defs r then (some a, [])
-    else match normalize c a with
-      | none => (none, [])
-      | some a =>
-        if tb a.defs r then (some a, [])
-        else (some { a with defs := a.defs ||| bit r }, [(pc, r)])
-  | .write r | .dec r _ => (some (defReg c a r), [])
-  | .derive d srcs => (some (deriveReg c a d srcs), [])
-  | .copy d s => (some (copyReg c a d s), [])
-  | .set l v => (some (setLoc c a l v), [])
-  | .clearOnce lo hi =>
-    (some { a with ge := a.ge.mapIdx fun g e => match c.guards[g]! with
-      | .once p => if lo < p && p < hi then { pv := bit 0, ex := #[] } else e
-      | _ => e }, [])
-
-def applyOps (c : Ctx) (pc : Nat) (a : Abs) : List Op → Option Abs × List (Nat × Nat)
-  | [] => (some a, [])
-  | o :: os => match applyOp c pc a o with
-    | (some a, e1) => let r := applyOps c pc a os; (r.1, e1 ++ r.2)
-    | (none, e1) => (none, e1)
-
 def mayHoldV (cd : Cond) : AV → Bool
   | .undef => cd.on none
   | .any => match cd with
@@ -358,6 +339,67 @@ def condMask (c : Ctx) (g : Nat) (cd : Cond) : Nat :=
   | .flagSet (.ended _) => c.flagM[g]!
   | .flagUnset (.ended _) => andNot c.fullM[g]! c.flagM[g]!
   | _ => maskOf c.dom[g]! (mayHoldV cd ·.1)
+
+/-- The condition that holds exactly when `cd` does not hold. -/
+def _root_.Vdbe.Cond.neg? : Cond → Option Cond
+  | .flagSet l => some (.flagUnset l)
+  | .flagUnset l => some (.flagSet l)
+  | _ => none
+
+/-- `some true` when `cd` holds in each store of `a`, `some false` when it
+holds in none of them. -/
+def condSure (c : Ctx) (a : Abs) (cd : Cond) : Option Bool :=
+  match cd.loc with
+  | none => some true
+  | some l => match c.gOf l with
+    | none => none
+    | some g =>
+      let pv := a.ge[g]!.pv
+      if pv &&& condMask c g cd == 0 then some false
+      else match cd.neg? with
+        | some n => if pv &&& condMask c g n == 0 then some true else none
+        | none => none
+
+/-- Adds the entry of `v` to the guard of `l`, for an operation that can keep
+`l` or store `v` in it. -/
+def widen (c : Ctx) (a : Abs) (l : Loc) (v : Option Val) : Abs :=
+  match c.gOf l with
+  | none => a
+  | some g => setGuard a g (a.ge[g]!.pv ||| bit (c.idx g (c.av g v) false))
+
+/-- Applies one operation. Returns `(pc, r)` for a sink that may read an
+undefined register `r`, and then assumes that `r` is defined. -/
+def applyOp (c : Ctx) (pc : Nat) (a : Abs) : Op → Option Abs × List (Nat × Nat)
+  | .sink r =>
+    if tb a.defs r then (some a, [])
+    else match normalize c a with
+      | none => (none, [])
+      | some a =>
+        if tb a.defs r then (some a, [])
+        else (some { a with defs := a.defs ||| bit r }, [(pc, r)])
+  | .write r | .dec r _ => (some (defReg c a r), [])
+  | .derive d srcs => (some (deriveReg c a d srcs), [])
+  | .copy d s => (some (copyReg c a d s), [])
+  | .set l v => (some (setLoc c a l v), [])
+  | .when cs l v =>
+    let r := cs.map (condSure c a)
+    if r.any (· == some false) then (some a, [])
+    else if r.all (· == some true) then (some (setLoc c a l v), [])
+    else match l with
+      | .once _ | .cur _ _ => (some (widen c a l v), [])
+      -- The decoder makes no such operation on a register, so the error
+      -- rejects the program.
+      | .reg _ | .ended _ => (some a, [(pc, c.nregs)])
+  | .clearOnce lo hi =>
+    (some { a with ge := a.ge.mapIdx fun g e => match c.guards[g]! with
+      | .once p => if lo < p && p < hi then { pv := bit 0, ex := #[] } else e
+      | _ => e }, [])
+
+def applyOps (c : Ctx) (pc : Nat) (a : Abs) : List Op → Option Abs × List (Nat × Nat)
+  | [] => (some a, [])
+  | o :: os => match applyOp c pc a o with
+    | (some a, e1) => let r := applyOps c pc a os; (r.1, e1 ++ r.2)
+    | (none, e1) => (none, e1)
 
 def refine (c : Ctx) (a : Abs) (cd : Cond) : Option Abs :=
   match cd.loc with

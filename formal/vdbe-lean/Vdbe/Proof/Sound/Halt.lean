@@ -31,6 +31,11 @@ theorem op_frame {o : Op} {s t : Store} {r : Nat} (hs : OpStep o s t) (hw : o.wr
   cases hs with
   | sink => rfl
   | clearOnce => rfl
+  | whenNot _ => rfl
+  | whenAll _ =>
+    simp only [Store.upd]; split
+    · next he => subst he; simp [Op.writesReg] at hw
+    · rfl
   | @set l => cases l <;> simp_all [Op.writesReg, Store.upd] <;> exact ne hw
   | _ => simp only [Op.writesReg] at hw; simp only [Store.upd]; rw [if_neg fun e => ne hw (Loc.reg.inj e)]
 

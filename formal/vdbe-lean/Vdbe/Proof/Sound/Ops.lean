@@ -428,6 +428,119 @@ theorem clearOnce_sound {c : Ctx} {p : Program} (hw : Wf c p) {a : Abs} {s : Sto
       exact hE.frame rfl (by simp [hq]) (fun _ hh => by cases hh) (fun i y hy hx => hx y hy)
   | cur k q => exact hE.frame rfl rfl (fun _ hh => by cases hh) (fun i y hy hx => hx y hy)
 
+/-! ## Conditional stores -/
+
+/-- A guard entry that `pv &&& condMask` leaves out is not the entry of `s`. -/
+theorem mask_off {c : Ctx} {p : Program} (hw : Wf c p) {a : Abs} {s : Store} (h : Gamma c a s)
+    {cd : Cond} {l : Loc} {g : Nat} (hl : cd.loc = some l) (hg : c.gOf l = some g)
+    (hz : (a.ge[g]!.pv &&& condMask c g cd == 0) = true) : cd.on (s l) = false := by
+  have hgl := gOf_some hg
+  obtain ⟨e, _, he!, i, av, fl, hi, hd, hv, hf, _⟩ := ge_get h hgl
+  cases hon : cd.on (s l)
+  · rfl
+  · have hm := condMask_spec (hw.g g _ hgl) hl hon hd hv hf
+    have : tb (a.ge[g]!.pv &&& condMask c g cd) i = true := by rw [he!]; simp [hi, hm]
+    rw [beq_iff_eq.1 hz] at this; simp at this
+
+theorem neg?_spec {cd n : Cond} (h : cd.neg? = some n) : n.loc = cd.loc ∧ ∀ v, n.on v = !cd.on v := by
+  cases cd <;> simp [Cond.neg?] at h <;> subst h <;> simp [Cond.loc, Cond.on]
+
+theorem condSure_spec {c : Ctx} {p : Program} (hw : Wf c p) {a : Abs} {s : Store} (h : Gamma c a s)
+    {cd : Cond} {b : Bool} (hc : condSure c a cd = some b) : cd.holds s = b := by
+  unfold condSure at hc
+  cases hl : cd.loc with
+  | none => rw [hl] at hc; cases hc; simp [Cond.holds, hl]
+  | some l =>
+    rw [hl] at hc
+    dsimp only at hc
+    cases hg : c.gOf l with
+    | none => rw [hg] at hc; cases hc
+    | some g =>
+      rw [hg] at hc
+      dsimp only at hc
+      simp only [Cond.holds, hl]
+      by_cases hz : (a.ge[g]!.pv &&& condMask c g cd == 0) = true
+      · rw [if_pos hz] at hc; cases hc; exact mask_off hw h hl hg hz
+      · rw [if_neg hz] at hc
+        cases hn : cd.neg? with
+        | none => rw [hn] at hc; cases hc
+        | some n =>
+          rw [hn] at hc
+          dsimp only at hc
+          by_cases hz2 : (a.ge[g]!.pv &&& condMask c g n == 0) = true
+          · rw [if_pos hz2] at hc
+            cases hc
+            obtain ⟨hnl, hnv⟩ := neg?_spec hn
+            have := mask_off hw h (hnl.trans hl) hg hz2
+            rw [hnv] at this; simpa using this
+          · rw [if_neg hz2] at hc; cases hc
+
+theorem widen_sound {c : Ctx} {p : Program} (hw : Wf c p) {a : Abs} {s : Store} (h : Gamma c a s)
+    {l : Loc} (hl : (∃ q, l = .once q) ∨ ∃ k q, l = .cur k q) (v : Option Val) :
+    Gamma c (widen c a l v) s ∧ Gamma c (widen c a l v) (s.upd l v) := by
+  have hnr : ∀ r, l ≠ .reg r := by intro r hh; subst hh; rcases hl with ⟨_, hh⟩ | ⟨_, _, hh⟩ <;> cases hh
+  have hne : ∀ r, l ≠ .ended r := by intro r hh; subst hh; rcases hl with ⟨_, hh⟩ | ⟨_, _, hh⟩ <;> cases hh
+  have hgl0 : gloc l = l := by rcases hl with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl
+  have hfl : ∀ fl t, FlagOk l fl t := by intro fl t; rcases hl with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> trivial
+  have hupd : ∀ g' l' e', c.guards[g']? = some l' → l' ≠ l → a.ge[g']? = some e' →
+      EntryIn c g' l' e' (s.upd l v) := fun g' l' e' hl' hn he' =>
+    entryIn_other (h.ge g' l' e' hl' he') hnr hn (fun r _ => hne r)
+  unfold widen
+  cases hg : c.gOf l with
+  | none =>
+    refine ⟨h, h.defs.upd_nonreg hnr, h.size, fun g' l' e' hl' he' => hupd g' l' e' hl' ?_ he'⟩
+    intro hh; subst hh; exact gOf_none hw hg g' (by rw [hgl0]; exact hl')
+  | some g =>
+    have hgl : c.guards[g]? = some l := hgl0 ▸ gOf_some hg
+    have gw := hw.g g _ hgl
+    obtain ⟨e, _, he!, i, av, fl, hi, hd, hv, hf, _⟩ := ge_get h hgl
+    have hpv : tb (a.ge[g]!.pv ||| bit (c.idx g (c.av g v) false)) (c.idx g (c.av g v) false) = true := by
+      simp
+    refine ⟨Gamma.set' h.defs h.size (fun g' l' e' _ hl' he' => h.ge g' l' e' hl' he') hgl
+      ⟨i, av, fl, by rw [he!]; simp [hi], hd, hv, hf, by simp⟩, ?_⟩
+    refine Gamma.set' (h.defs.upd_nonreg hnr) h.size (fun g' l' e' hn hl' he' => hupd g' l' e' hl' ?_ he')
+      hgl ⟨_, _, false, hpv, idx_spec (inDom_av gw v).1, ?_, hfl _ _, by simp⟩
+    · intro hh; subst hh; exact hn (guard_uniq hw hl' hgl)
+    · simpa [Store.upd] using (inDom_av gw v).2
+
+theorem applyOp_when {c : Ctx} {p : Program} (hw : Wf c p) {pc : Nat} {a : Abs} {s t : Store}
+    (h : Gamma c a s) {cs : List Cond} {l : Loc} {v : Option Val} (hs : OpStep (.when cs l v) s t)
+    (he : (applyOp c pc a (.when cs l v)).2 = []) :
+    ∃ a', (applyOp c pc a (.when cs l v)).1 = some a' ∧ Gamma c a' t := by
+  simp only [applyOp] at he ⊢
+  by_cases h1 : (cs.map (condSure c a)).any (· == some false) = true
+  · rw [if_pos h1]
+    refine ⟨a, rfl, ?_⟩
+    cases hs with
+    | whenNot => exact h
+    | whenAll hall =>
+      exfalso
+      obtain ⟨x, hx, hx2⟩ := List.any_eq_true.1 h1
+      obtain ⟨cd, hcd, rfl⟩ := List.mem_map.1 hx
+      have := condSure_spec hw h (beq_iff_eq.1 hx2)
+      rw [hall cd hcd] at this; cases this
+  · rw [if_neg h1] at he ⊢
+    by_cases h2 : (cs.map (condSure c a)).all (· == some true) = true
+    · rw [if_pos h2]
+      cases hs with
+      | whenAll => exact ⟨_, rfl, setLoc_sound hw h _ _⟩
+      | whenNot hex =>
+        exfalso
+        obtain ⟨cd, hcd, hf⟩ := hex
+        have := condSure_spec hw h (beq_iff_eq.1 (List.all_eq_true.1 h2 _ (List.mem_map_of_mem hcd)))
+        rw [hf] at this; cases this
+    · rw [if_neg h2] at he ⊢
+      have key : ∀ (hl : (∃ q, l = .once q) ∨ ∃ k q, l = .cur k q),
+          Gamma c (widen c a l v) t := fun hl => by
+        cases hs with
+        | whenAll => exact (widen_sound hw h hl v).2
+        | whenNot => exact (widen_sound hw h hl v).1
+      cases l with
+      | reg r => cases he
+      | ended r => cases he
+      | once q => exact ⟨_, rfl, key (.inl ⟨q, rfl⟩)⟩
+      | cur k q => exact ⟨_, rfl, key (.inr ⟨k, q, rfl⟩)⟩
+
 /-! ## One operation and a list of operations -/
 
 theorem applyOp_sound {c : Ctx} {p : Program} (hw : Wf c p) {pc : Nat} {a : Abs} {s t : Store}
@@ -457,6 +570,8 @@ theorem applyOp_sound {c : Ctx} {p : Program} (hw : Wf c p) {pc : Nat} {a : Abs}
   | clearOnce => exact ⟨_, rfl, clearOnce_sound hw h _ _⟩
   | dec _ => exact ⟨_, rfl, defReg_sound hw h rfl⟩
   | decAny v _ => exact ⟨_, rfl, defReg_sound hw h rfl⟩
+  | whenAll hall => exact applyOp_when hw h (.whenAll hall) he
+  | whenNot hex => exact applyOp_when hw h (.whenNot hex) he
 
 theorem applyOps_sound {c : Ctx} {p : Program} (hw : Wf c p) (pc : Nat) {os : List Op} {s u : Store}
     (hs : OpsStep os s u) : ∀ {a : Abs}, Gamma c a s → (applyOps c pc a os).2 = [] →
