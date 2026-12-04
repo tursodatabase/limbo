@@ -30,7 +30,7 @@
   <rect class="box" x="235" y="140" width="290" height="78"/>
   <text class="title" x="251" y="164">Resolver</text>
   <text class="label" x="251" y="184">first namespace of the path that has users</text>
-  <text class="mono" x="251" y="206">users → (2, "users")</text>
+  <text class="mono" x="251" y="206">users → (16384, "users")</text>
 
   <path class="arrow" d="M 155 90 L 155 179 L 233 179"/>
   <path class="arrow" d="M 605 90 L 605 179 L 527 179"/>
@@ -39,10 +39,10 @@
   <rect class="box" x="40" y="270" width="680" height="110"/>
   <text class="title" x="56" y="294">Schema in memory, keyed by (namespace id, name)</text>
   <rect class="ns" x="56" y="308" width="320" height="56"/>
-  <text class="title" x="70" y="330">namespace 1: public</text>
+  <text class="title" x="70" y="330">namespace 2200: public</text>
   <text class="mono" x="70" y="352">users</text>
   <rect class="ns" x="392" y="308" width="312" height="56"/>
-  <text class="title" x="406" y="330">namespace 2: app</text>
+  <text class="title" x="406" y="330">namespace 16384: app</text>
   <text class="mono" x="406" y="352">users</text>
 
   <path class="arrow" d="M 380 218 L 380 268"/>

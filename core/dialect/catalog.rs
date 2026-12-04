@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema, TURSO_NAMESPACES_TABLE_NAME},
+    schema::{load::LoadStep, BTreeTable, Index, Schema},
     translate::{
         emitter::Resolver,
         schema::{
@@ -81,11 +81,12 @@ pub trait Catalog: Send + Sync {
     /// the default namespaces of the dialect. None when the database stores
     /// no namespaces.
     ///
-    /// The default reads the namespaces table of the engine.
+    /// The engine has no table for namespaces, so the default is None. A
+    /// catalog that accepts [`CatalogCmd::CreateSchema`] stores the
+    /// namespaces in a table of its own and reads them here.
     fn namespace_rows_query(&self, schema: &Schema) -> Option<String> {
-        schema
-            .has_table(NamespaceId::ROOT, TURSO_NAMESPACES_TABLE_NAME)
-            .then(|| format!("SELECT id, name FROM {TURSO_NAMESPACES_TABLE_NAME}"))
+        let _ = schema;
+        None
     }
 
     /// Steps that read this catalog's own tables while a schema is loaded.

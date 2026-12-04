@@ -320,7 +320,7 @@ impl LoadStep for SchemaRows {
     }
 }
 
-/// Reads the names of the namespaces from the namespaces table.
+/// Reads the names of the namespaces that the catalog of the dialect stores.
 pub(crate) struct NamespaceNames {
     conn: Arc<Connection>,
     queried: bool,
@@ -345,8 +345,6 @@ impl LoadStep for NamespaceNames {
             return Ok(None);
         }
         self.queried = true;
-        // Under a dialect without namespaces, a table of that name is an
-        // ordinary table.
         if load.schema().supports_namespaces() {
             let query = self
                 .conn

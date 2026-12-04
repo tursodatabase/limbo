@@ -163,9 +163,6 @@ pub const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
 pub const TEMP_SCHEMA_TABLE_NAME_ALT: &str = "sqlite_temp_master";
 pub const SQLITE_SEQUENCE_TABLE_NAME: &str = "sqlite_sequence";
 pub const TURSO_TYPES_TABLE_NAME: &str = "__turso_internal_types";
-/// The table of the main database that keeps the id and name of each
-/// namespace.
-pub const TURSO_NAMESPACES_TABLE_NAME: &str = "__turso_internal_namespaces";
 pub const DBSP_TABLE_PREFIX: &str = "__turso_internal_dbsp_state_v";
 /// Hidden per-view value-multiset table backing MIN/MAX and DISTINCT
 /// aggregates.
@@ -1249,12 +1246,13 @@ pub struct Schema {
     /// under their mangled names, as the dialect of the database says.
     supports_namespaces: bool,
 
-    /// The namespaces of a database without a namespaces table, as the
+    /// The namespaces of a database that stores no namespaces yet, as the
     /// dialect of the database says.
     default_namespaces: &'static [(NamespaceId, &'static str)],
 
     /// Whether the names of the namespaces are loaded. They come from the
-    /// namespaces table, which is read after the schema rows.
+    /// table that the catalog of the dialect stores them in, which is read
+    /// after the schema rows.
     namespace_names_loaded: bool,
 
     /// The views met before the names of the namespaces were
@@ -1319,20 +1317,6 @@ pub struct NamespaceSchema {
 
     /// Named sequences (CREATE SEQUENCE)
     sequences: HashMap<String, Arc<Sequence>>,
-}
-
-impl NamespaceSchema {
-    /// Whether any object is stored under the namespace.
-    fn has_objects(&self) -> bool {
-        !self.tables.is_empty()
-            || !self.views.is_empty()
-            || !self.incremental_views.is_empty()
-            || !self.triggers.is_empty()
-            || !self.indexes.is_empty()
-            || !self.sequences.is_empty()
-            || !self.incompatible_views.is_empty()
-            || !self.broken_views.is_empty()
-    }
 }
 
 impl Default for Schema {
@@ -1564,7 +1548,7 @@ impl Schema {
     }
 
     /// The namespaces of the schema, with their names: the ones
-    /// that have a row in the namespaces table.
+    /// that the catalog of the dialect stores.
     pub fn namespaces(&self) -> impl Iterator<Item = (NamespaceId, &str)> {
         self.namespaces
             .iter()
@@ -1572,7 +1556,7 @@ impl Schema {
     }
 
     /// The name of namespace `id`. None for the root and for a
-    /// namespace that has objects but no row in the namespaces table.
+    /// namespace that has objects but that the catalog does not store.
     pub fn namespace_name(&self, id: NamespaceId) -> Option<&str> {
         self.namespaces.get(&id)?.name.as_deref()
     }
@@ -1590,23 +1574,9 @@ impl Schema {
         demangle_name(self.supports_namespaces, mangled)
     }
 
-    /// The id for the next namespace: one more than the largest id
-    /// that a namespace or any object stored under a namespace has,
-    /// so that an id whose objects are still stored is not given out again.
-    pub fn next_namespace_id(&self) -> NamespaceId {
-        let largest = self
-            .namespaces
-            .iter()
-            .filter(|(_, objects)| objects.name.is_some() || objects.has_objects())
-            .map(|(id, _)| id.as_u32())
-            .max()
-            .unwrap_or(0);
-        NamespaceId::new(largest + 1)
-    }
-
     /// Makes sure namespace `id` exists before an object stored under it is
     /// added, since the schema rows of a namespace's objects are read
-    /// before the namespaces table.
+    /// before the names of the namespaces.
     fn add_namespace_of_object(&mut self, id: NamespaceId) {
         self.namespaces.entry(id).or_default();
     }

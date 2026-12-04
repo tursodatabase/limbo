@@ -1880,8 +1880,8 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
 }
 
 /// Translates `CREATE SCHEMA name`: a new namespace of the main
-/// database, recorded as a row of the namespaces table, under the next
-/// free id. Only a dialect that supports namespaces has them.
+/// database. The catalog of the dialect stores it and gives it its id.
+/// Only a dialect that supports namespaces has them.
 pub fn translate_create_schema(
     name: &ast::Name,
     resolver: &Resolver,
@@ -1926,8 +1926,8 @@ pub fn translate_create_schema(
     Ok(())
 }
 
-/// Translates `DROP SCHEMA name`: removes the namespace's row from the
-/// namespaces table and forgets its name. The objects stored under its id
+/// Translates `DROP SCHEMA name`: the catalog of the dialect removes the
+/// namespace that it stores, and the schema forgets its name. The objects stored under its id
 /// stay until they are dropped, so the caller drops them first.
 pub fn translate_drop_schema(
     name: &ast::Name,
