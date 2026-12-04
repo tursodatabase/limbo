@@ -411,7 +411,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "pg_catalog.interval" is not supported
+    checking the input of type interval\[\] is not supported
 }
 
 # Autofixer #12562: pg_class is also a composite row type. PostgreSQL's
@@ -2271,7 +2271,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2283,7 +2283,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2296,7 +2296,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2309,7 +2309,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2321,7 +2321,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2335,7 +2335,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2347,7 +2347,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2359,7 +2359,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2373,7 +2373,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2387,7 +2387,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2399,7 +2399,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2414,7 +2414,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2427,7 +2427,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2440,7 +2440,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2453,7 +2453,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2466,7 +2466,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2479,7 +2479,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2494,7 +2494,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2507,7 +2507,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 @compat-gap "function:age"
@@ -2520,7 +2520,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
+    age\(\) is not supported
 }
 
 test check-constraint-calls-a-text-function {

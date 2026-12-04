@@ -1,0 +1,442 @@
+//! PostgreSQL's arithmetic on intervals, ported from timestamp.c: sums,
+//! differences, products with a float, justifying, and adding an interval
+//! to a date or a timestamp.
+
+use super::super::arithmetic::{
+    date_to_timestamp, is_infinite_timestamp, timestamp_out_of_range, timestamp_plus_interval,
+};
+use super::super::calendar::USECS_PER_DAY;
+use super::Interval;
+use crate::error::sqlstate_error;
+use turso_core::Result;
+use turso_pg_parser::sqlstate::{SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_DIVISION_BY_ZERO};
+
+const DAYS_PER_MONTH: i32 = 30;
+const SECS_PER_DAY: f64 = 86_400.0;
+const MICROSECONDS_PER_SECOND: f64 = 1_000_000.0;
+
+pub(crate) fn interval_out_of_range() -> turso_core::LimboError {
+    sqlstate_error(
+        SQLSTATE_DATETIME_FIELD_OVERFLOW,
+        "interval out of range",
+        None,
+    )
+}
+
+/// Fails with "interval out of range" when `interval` is not finite: the
+/// result of a computation on finite intervals must not be.
+fn finite(interval: Interval) -> Result<Interval> {
+    if interval.is_finite() {
+        Ok(interval)
+    } else {
+        Err(interval_out_of_range())
+    }
+}
+
+/// `interval_um`.
+pub(crate) fn interval_negate(interval: Interval) -> Result<Interval> {
+    if interval.is_nobegin() {
+        return Ok(Interval::NOEND);
+    }
+    if interval.is_noend() {
+        return Ok(Interval::NOBEGIN);
+    }
+    finite(Interval {
+        month: 0i32
+            .checked_sub(interval.month)
+            .ok_or_else(interval_out_of_range)?,
+        day: 0i32
+            .checked_sub(interval.day)
+            .ok_or_else(interval_out_of_range)?,
+        time: 0i64
+            .checked_sub(interval.time)
+            .ok_or_else(interval_out_of_range)?,
+    })
+}
+
+/// `interval_pl`.
+pub(crate) fn interval_plus(left: Interval, right: Interval) -> Result<Interval> {
+    if left.is_nobegin() {
+        return if right.is_noend() {
+            Err(interval_out_of_range())
+        } else {
+            Ok(Interval::NOBEGIN)
+        };
+    }
+    if left.is_noend() {
+        return if right.is_nobegin() {
+            Err(interval_out_of_range())
+        } else {
+            Ok(Interval::NOEND)
+        };
+    }
+    if !right.is_finite() {
+        return Ok(right);
+    }
+    finite(Interval {
+        month: left
+            .month
+            .checked_add(right.month)
+            .ok_or_else(interval_out_of_range)?,
+        day: left
+            .day
+            .checked_add(right.day)
+            .ok_or_else(interval_out_of_range)?,
+        time: left
+            .time
+            .checked_add(right.time)
+            .ok_or_else(interval_out_of_range)?,
+    })
+}
+
+/// `interval_mi`.
+pub(crate) fn interval_minus(left: Interval, right: Interval) -> Result<Interval> {
+    if left.is_nobegin() {
+        return if right.is_nobegin() {
+            Err(interval_out_of_range())
+        } else {
+            Ok(Interval::NOBEGIN)
+        };
+    }
+    if left.is_noend() {
+        return if right.is_noend() {
+            Err(interval_out_of_range())
+        } else {
+            Ok(Interval::NOEND)
+        };
+    }
+    if right.is_nobegin() {
+        return Ok(Interval::NOEND);
+    }
+    if right.is_noend() {
+        return Ok(Interval::NOBEGIN);
+    }
+    finite(Interval {
+        month: left
+            .month
+            .checked_sub(right.month)
+            .ok_or_else(interval_out_of_range)?,
+        day: left
+            .day
+            .checked_sub(right.day)
+            .ok_or_else(interval_out_of_range)?,
+        time: left
+            .time
+            .checked_sub(right.time)
+            .ok_or_else(interval_out_of_range)?,
+    })
+}
+
+fn fits_in_i32(value: f64) -> bool {
+    value >= f64::from(i32::MIN) && value < -f64::from(i32::MIN)
+}
+
+fn fits_in_i64(value: f64) -> bool {
+    value >= i64::MIN as f64 && value < -(i64::MIN as f64)
+}
+
+/// `TSROUND`: the value rounded to a microsecond.
+fn round_to_microsecond(value: f64) -> f64 {
+    (value * MICROSECONDS_PER_SECOND).round_ties_even() / MICROSECONDS_PER_SECOND
+}
+
+/// `interval_mul`.
+pub(crate) fn interval_multiply(span: Interval, factor: f64) -> Result<Interval> {
+    if factor.is_nan() {
+        return Err(interval_out_of_range());
+    }
+    if !span.is_finite() {
+        if factor == 0.0 {
+            return Err(interval_out_of_range());
+        }
+        return if factor < 0.0 {
+            interval_negate(span)
+        } else {
+            Ok(span)
+        };
+    }
+    if factor.is_infinite() {
+        let sign = span.sign();
+        if sign.is_eq() {
+            return Err(interval_out_of_range());
+        }
+        let negative = (factor < 0.0) != sign.is_lt();
+        return Ok(if negative {
+            Interval::NOBEGIN
+        } else {
+            Interval::NOEND
+        });
+    }
+    scale(span, |value| value * factor, |time| time * factor)
+}
+
+/// `interval_div`.
+pub(crate) fn interval_divide(span: Interval, factor: f64) -> Result<Interval> {
+    if factor == 0.0 {
+        return Err(sqlstate_error(
+            SQLSTATE_DIVISION_BY_ZERO,
+            "division by zero",
+            None,
+        ));
+    }
+    if factor.is_nan() {
+        return Err(interval_out_of_range());
+    }
+    if !span.is_finite() {
+        if factor.is_infinite() {
+            return Err(interval_out_of_range());
+        }
+        return if factor < 0.0 {
+            interval_negate(span)
+        } else {
+            Ok(span)
+        };
+    }
+    scale(span, |value| value / factor, |time| time / factor)
+}
+
+/// What `interval_mul` and `interval_div` share: the months and days are
+/// scaled, and the fraction of a month goes down to days and the fraction of a
+/// day to microseconds. `by_factor` applies the factor to a number of months,
+/// days or microseconds.
+fn scale(
+    span: Interval,
+    by_factor: impl Fn(f64) -> f64,
+    time_by_factor: impl Fn(f64) -> f64,
+) -> Result<Interval> {
+    let out_of_range = interval_out_of_range;
+    let months = by_factor(f64::from(span.month));
+    if months.is_nan() || !fits_in_i32(months) {
+        return Err(out_of_range());
+    }
+    let month = months as i32;
+    let days = by_factor(f64::from(span.day));
+    if days.is_nan() || !fits_in_i32(days) {
+        return Err(out_of_range());
+    }
+    let mut day = days as i32;
+    let month_remainder_days =
+        round_to_microsecond((months - f64::from(month)) * f64::from(DAYS_PER_MONTH));
+    let mut sec_remainder = round_to_microsecond(
+        (days - f64::from(day) + month_remainder_days - f64::from(month_remainder_days as i32))
+            * SECS_PER_DAY,
+    );
+    if sec_remainder.abs() >= SECS_PER_DAY {
+        day = day
+            .checked_add((sec_remainder / SECS_PER_DAY) as i32)
+            .ok_or_else(out_of_range)?;
+        sec_remainder -= f64::from((sec_remainder / SECS_PER_DAY) as i32) * SECS_PER_DAY;
+    }
+    day = day
+        .checked_add(month_remainder_days as i32)
+        .ok_or_else(out_of_range)?;
+    let time = (time_by_factor(span.time as f64) + sec_remainder * MICROSECONDS_PER_SECOND)
+        .round_ties_even();
+    if time.is_nan() || !fits_in_i64(time) {
+        return Err(out_of_range());
+    }
+    finite(Interval {
+        month,
+        day,
+        time: time as i64,
+    })
+}
+
+/// `interval_justify_hours`: whole days of the time go to the days.
+pub(crate) fn interval_justify_hours(span: Interval) -> Result<Interval> {
+    if !span.is_finite() {
+        return Ok(span);
+    }
+    let mut result = span;
+    let whole_days = result.time / USECS_PER_DAY;
+    result.time -= whole_days * USECS_PER_DAY;
+    result.day = result
+        .day
+        .checked_add(i32::try_from(whole_days).map_err(|_| interval_out_of_range())?)
+        .ok_or_else(interval_out_of_range)?;
+    if result.day > 0 && result.time < 0 {
+        result.time += USECS_PER_DAY;
+        result.day -= 1;
+    } else if result.day < 0 && result.time > 0 {
+        result.time -= USECS_PER_DAY;
+        result.day += 1;
+    }
+    Ok(result)
+}
+
+/// `interval_justify_days`: whole months of 30 days go to the months.
+pub(crate) fn interval_justify_days(span: Interval) -> Result<Interval> {
+    if !span.is_finite() {
+        return Ok(span);
+    }
+    let mut result = span;
+    let whole_months = result.day / DAYS_PER_MONTH;
+    result.day -= whole_months * DAYS_PER_MONTH;
+    result.month = result
+        .month
+        .checked_add(whole_months)
+        .ok_or_else(interval_out_of_range)?;
+    if result.month > 0 && result.day < 0 {
+        result.day += DAYS_PER_MONTH;
+        result.month -= 1;
+    } else if result.month < 0 && result.day > 0 {
+        result.day -= DAYS_PER_MONTH;
+        result.month += 1;
+    }
+    Ok(result)
+}
+
+/// `interval_justify_interval`: the months, days and time within their
+/// customary bounds, all of one sign.
+pub(crate) fn interval_justify_interval(span: Interval) -> Result<Interval> {
+    if !span.is_finite() {
+        return Ok(span);
+    }
+    let mut result = span;
+    if (result.day > 0 && result.time > 0) || (result.day < 0 && result.time < 0) {
+        let whole_months = result.day / DAYS_PER_MONTH;
+        result.day -= whole_months * DAYS_PER_MONTH;
+        result.month = result
+            .month
+            .checked_add(whole_months)
+            .ok_or_else(interval_out_of_range)?;
+    }
+    let whole_days = result.time / USECS_PER_DAY;
+    result.time -= whole_days * USECS_PER_DAY;
+    result.day += i32::try_from(whole_days).map_err(|_| interval_out_of_range())?;
+    let whole_months = result.day / DAYS_PER_MONTH;
+    result.day -= whole_months * DAYS_PER_MONTH;
+    result.month = result
+        .month
+        .checked_add(whole_months)
+        .ok_or_else(interval_out_of_range)?;
+    if result.month > 0 && (result.day < 0 || (result.day == 0 && result.time < 0)) {
+        result.day += DAYS_PER_MONTH;
+        result.month -= 1;
+    } else if result.month < 0 && (result.day > 0 || (result.day == 0 && result.time > 0)) {
+        result.day -= DAYS_PER_MONTH;
+        result.month += 1;
+    }
+    if result.day > 0 && result.time < 0 {
+        result.time += USECS_PER_DAY;
+        result.day -= 1;
+    } else if result.day < 0 && result.time > 0 {
+        result.time -= USECS_PER_DAY;
+        result.day += 1;
+    }
+    Ok(result)
+}
+
+/// `timestamp_mi` and `timestamptz_mi`: the difference of two timestamps, with
+/// the whole days of the time moved to the days.
+pub(crate) fn interval_difference(first: i64, second: i64) -> Result<Interval> {
+    let nobegin = |timestamp: i64| timestamp == i64::MIN;
+    let noend = |timestamp: i64| timestamp == i64::MAX;
+    if is_infinite_timestamp(first) || is_infinite_timestamp(second) {
+        if nobegin(first) {
+            return if nobegin(second) {
+                Err(interval_out_of_range())
+            } else {
+                Ok(Interval::NOBEGIN)
+            };
+        }
+        if noend(first) {
+            return if noend(second) {
+                Err(interval_out_of_range())
+            } else {
+                Ok(Interval::NOEND)
+            };
+        }
+        return Ok(if nobegin(second) {
+            Interval::NOEND
+        } else {
+            Interval::NOBEGIN
+        });
+    }
+    let time = first
+        .checked_sub(second)
+        .ok_or_else(interval_out_of_range)?;
+    interval_justify_hours(Interval {
+        month: 0,
+        day: 0,
+        time,
+    })
+}
+
+/// `timestamp_pl_interval` and `timestamptz_pl_interval` in the time zone UTC.
+pub(crate) fn timestamp_plus_interval_of(timestamp: i64, span: Interval) -> Result<i64> {
+    if span.is_nobegin() {
+        return if timestamp == i64::MAX {
+            Err(timestamp_out_of_range())
+        } else {
+            Ok(i64::MIN)
+        };
+    }
+    if span.is_noend() {
+        return if timestamp == i64::MIN {
+            Err(timestamp_out_of_range())
+        } else {
+            Ok(i64::MAX)
+        };
+    }
+    timestamp_plus_interval(
+        timestamp,
+        i64::from(span.month),
+        i64::from(span.day),
+        span.time,
+    )
+}
+
+/// `timestamp_mi_interval` and `timestamptz_mi_interval`.
+pub(crate) fn timestamp_minus_interval(timestamp: i64, span: Interval) -> Result<i64> {
+    timestamp_plus_interval_of(timestamp, interval_negate(span)?)
+}
+
+/// `date_pl_interval`: the date as a timestamp, plus the interval.
+pub(crate) fn date_plus_interval(days: i32, span: Interval) -> Result<i64> {
+    timestamp_plus_interval_of(date_to_timestamp(days)?, span)
+}
+
+/// `date_mi_interval`.
+pub(crate) fn date_minus_interval(days: i32, span: Interval) -> Result<i64> {
+    timestamp_minus_interval(date_to_timestamp(days)?, span)
+}
+
+/// `make_interval`: an interval from years, months, weeks, days, hours,
+/// minutes and seconds.
+pub(crate) fn make_interval(
+    years: i32,
+    months: i32,
+    weeks: i32,
+    days: i32,
+    hours: i32,
+    mins: i32,
+    secs: f64,
+) -> Result<Interval> {
+    if secs.is_nan() {
+        return Err(interval_out_of_range());
+    }
+    if secs.is_infinite() {
+        return Err(interval_out_of_range());
+    }
+    let month = years
+        .checked_mul(12)
+        .and_then(|months_of_years| months_of_years.checked_add(months))
+        .ok_or_else(interval_out_of_range)?;
+    let day = weeks
+        .checked_mul(7)
+        .and_then(|days_of_weeks| days_of_weeks.checked_add(days))
+        .ok_or_else(interval_out_of_range)?;
+    let micros = secs * MICROSECONDS_PER_SECOND;
+    let time = i64::from(hours)
+        .checked_mul(3_600_000_000)
+        .and_then(|time| time.checked_add(i64::from(mins) * 60_000_000))
+        .ok_or_else(interval_out_of_range)?;
+    if !fits_in_i64(micros.round_ties_even()) {
+        return Err(interval_out_of_range());
+    }
+    let time = time
+        .checked_add(micros.round_ties_even() as i64)
+        .ok_or_else(interval_out_of_range)?;
+    finite(Interval { month, day, time })
+}

@@ -8,6 +8,7 @@
 mod arithmetic;
 mod calendar;
 mod input;
+pub(super) mod interval;
 mod operators;
 mod zones;
 
@@ -15,8 +16,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 pub(crate) use arithmetic::{
     date_out_of_range, date_to_timestamp, time_out_of_range, timestamp_from_unix,
-    timestamp_out_of_range, timestamp_plus_interval, timestamp_to_date, timestamp_to_time,
-    truncate_timestamp,
+    timestamp_out_of_range, timestamp_to_date, timestamp_to_time, truncate_timestamp,
 };
 use calendar::{
     days_to_tm, timestamp_to_tm, tm_to_days, tm_to_timestamp, Tm, DATE_NOBEGIN, DATE_NOEND,

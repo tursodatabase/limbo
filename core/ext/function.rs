@@ -54,7 +54,7 @@ impl ExternalFunc {
         self
     }
 
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval and date_trunc in
+    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc and age in
     /// postgres/frontend/functions.rs. It stands in for PostgreSQL choosing an
     /// operator or function by its argument types from pg_operator or pg_proc
     /// when it plans the statement, which tursopg cannot do yet. A pg_proc and
@@ -81,8 +81,7 @@ impl ExternalFunc {
         self
     }
 
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval (index 0),
-    /// date_trunc (index 1), and jsonb_field, jsonb_extract_path and
+    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc (index 1), and jsonb_field, jsonb_extract_path and
     /// jsonb_extract_path_op (index 0) in postgres/frontend/functions.rs. PostgreSQL takes
     /// a result type from prorettype in pg_proc or oprresult in pg_operator,
     /// not from an argument. A pg_proc and pg_operator lookup replaces it;

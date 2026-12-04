@@ -129,14 +129,14 @@ pub enum ExtFunc {
         receives_argument_types: bool,
         /// FIXME(pg-catalog): HACK. Set only by
         /// `ExternalFunc::checking_argument_types`, for
-        /// pg_timestamp_plus_interval and date_trunc. Called at compile time
+        /// date_trunc and age. Called at compile time
         /// with the type name of each argument, with a domain replaced by its
         /// base type, as `receives_argument_types` passes it; an error refuses
         /// the statement.
         check_argument_types: Option<ArgumentTypeCheck>,
         /// FIXME(pg-catalog): HACK. Set only by
         /// `ExternalFunc::returning_argument_type`, for
-        /// pg_timestamp_plus_interval and date_trunc. The index of the argument
+        /// date_trunc. The index of the argument
         /// whose type the result has, instead of `return_type`.
         returns_argument_type: Option<usize>,
         function: Arc<dyn crate::native_ext::ScalarFactory>,
@@ -149,7 +149,7 @@ pub enum ExtFunc {
 
 /// FIXME(pg-catalog): HACK. The type of the check that
 /// `ExternalFunc::checking_argument_types` sets, for
-/// pg_timestamp_plus_interval and date_trunc. A function called at
+/// date_trunc and age. A function called at
 /// compile time with the type name of each argument, with a domain replaced
 /// by its base type;
 /// an error refuses the statement. A pg_proc and pg_operator lookup replaces
@@ -2077,7 +2077,7 @@ pub enum ResultType {
     /// The first argument, unchanged: `nullif(x, y)` and `likely(x)` return x.
     FirstArgument,
     /// FIXME(pg-catalog): HACK. Only `ExternalFunc::returning_argument_type`
-    /// gives it, for pg_timestamp_plus_interval (index 0), date_trunc
+    /// gives it, for date_trunc
     /// (index 1), and jsonb_field, jsonb_extract_path and
     /// jsonb_extract_path_op (index 0); a pg_proc and pg_operator lookup
     /// replaces it. The argument at this index, unchanged.

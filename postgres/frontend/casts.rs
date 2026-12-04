@@ -16,9 +16,9 @@ use crate::pg_type::{
     int_to_bytea, name_input, type_input, IntegerType, NumericType,
 };
 use crate::pg_type::{
-    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, mac_address_text, network_text,
-    regtype_text, time_out_of_range, time_text, timestamp_out_of_range, timestamp_text,
-    timestamp_to_date, timestamp_to_time, timestamptz_text, vector_text,
+    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, interval_text, mac_address_text,
+    network_text, regtype_text, time_out_of_range, time_text, timestamp_out_of_range,
+    timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_text, vector_text, Interval,
 };
 use crate::text::encode_bytea;
 use std::sync::Arc;
@@ -59,6 +59,7 @@ pub(crate) enum CastType {
     Time,
     Timestamp,
     TimestampTz,
+    Interval,
     Json,
     Jsonb,
     MacAddr,
@@ -99,6 +100,7 @@ impl CastType {
             Self::Time => "time",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
+            Self::Interval => "interval",
             Self::Json => "json",
             Self::Jsonb => "jsonb",
             Self::MacAddr => "macaddr",
@@ -144,6 +146,7 @@ impl CastType {
             "time" => Self::Time,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
+            "interval" => Self::Interval,
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
             "macaddr" => Self::MacAddr,
@@ -788,6 +791,7 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Blob(bytes), CastType::MacAddr | CastType::MacAddr8) => mac_address_text(bytes),
         (Value::Blob(_), CastType::Inet | CastType::Cidr) => network_text(value)?,
         (Value::Blob(_), CastType::Uuid) => crate::pg_type::uuid_output(value)?,
+        (Value::Blob(_), CastType::Interval) => interval_text(Interval::from_value(value)?),
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,

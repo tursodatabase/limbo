@@ -61,6 +61,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_float_operator_functions(options);
     let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_date_operator_functions(options);
+    let options = crate::pg_type::register_interval_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
     let options = crate::pg_type::register_network_functions(options);
@@ -132,53 +133,6 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             .checking_argument_types(check_date_trunc_types)
             .returning_argument_type(1),
         )
-        // FIXME(pg-interval): PostgreSQL has no function of this name. It exists
-        // because tursopg has no interval type: the translator rewrites
-        // `timestamp ± interval literal` into a call of it, and users can also
-        // call it by name. An interval type with the pg_operator rows
-        // timestamp_pl_interval and timestamptz_pl_interval replaces it.
-        .extension_function(
-            pg_scalar_function(
-                turso_pg_parser::TIMESTAMP_PLUS_INTERVAL_FUNCTION,
-                FunctionArity::Exact(4),
-                true,
-                |_, args| exec_timestamp_plus_interval(args),
-            )
-            .receiving_argument_types()
-            .checking_argument_types(check_timestamp_plus_interval_types)
-            .returning_argument_type(0),
-        )
-}
-
-/// Refuses the left side of `+ interval` when it is not timestamp or
-/// timestamptz. `types` are the argument type names, with a domain replaced by
-/// its base type; the first is the left side. Every other type gets 0A000, including the ones that have no operator
-/// in PostgreSQL (which gives 42883), because the type name does not say
-/// whether PostgreSQL has one. The translator turns `-` into `+` of the
-/// negated interval, so the message always says `+`.
-// FIXME(pg-catalog): tursopg refuses every other left type with 0A000 because
-// it cannot tell which have a PostgreSQL operator. Some do, such as date, and
-// an untyped literal or NULL is resolved by PostgreSQL to a type that does. A
-// pg_operator lookup replaces this.
-fn check_timestamp_plus_interval_types(types: &[String]) -> Result<()> {
-    let time_type = types[0].as_str();
-    match time_type {
-        "timestamp" | "timestamptz" => Ok(()),
-        "date" => Err(sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "adding an interval is supported only for timestamp and timestamptz, not {time_type}"
-            ),
-            "Cast the date to timestamp first: d::timestamp + interval.",
-        )),
-        _ => Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "adding an interval is supported only for timestamp and timestamptz, not {time_type}"
-            ),
-            None,
-        )),
-    }
 }
 
 /// Refuses date_trunc when its second argument is not timestamp or
@@ -206,39 +160,6 @@ fn check_date_trunc_types(types: &[String]) -> Result<()> {
             None,
         )),
     }
-}
-
-/// `timestamp + interval` and `timestamptz + interval` for an interval
-/// literal, which the translator passes as its months, days and microseconds:
-/// `(time, months, days, microseconds)`. The result has the type of `time`.
-/// The parts are added as PostgreSQL's timestamp_pl_interval adds them: the
-/// months first, moving a day past the end of the month back to its last day,
-/// then the days, then the microseconds. Only UTC is supported, so timestamptz
-/// is computed like timestamp. The type of `time` is checked when the
-/// statement is compiled.
-fn exec_timestamp_plus_interval(args: &[Register]) -> Result<Value> {
-    let (args, types) = args.split_at(args.len() / 2);
-    let time_type = types[0].get_value().to_string();
-    let not_supported = |what: String| sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, what, None);
-    let timestamp = match args[0].get_value() {
-        Value::Null => return Ok(Value::Null),
-        Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
-        other => {
-            return Err(not_supported(format!(
-                "adding an interval to the {time_type} value {other} is not supported"
-            )))
-        }
-    };
-    let integer = |register: &Register| match register.get_value() {
-        Value::Numeric(Numeric::Integer(value)) => Ok(*value),
-        other => Err(not_supported(format!(
-            "an interval part that is not an integer, {other}, is not supported"
-        ))),
-    };
-    let (months, days, micros) = (integer(&args[1])?, integer(&args[2])?, integer(&args[3])?);
-    Ok(Value::from_i64(crate::pg_type::timestamp_plus_interval(
-        timestamp, months, days, micros,
-    )?))
 }
 
 /// date_trunc(field, timestamp) and date_trunc(field, timestamptz). The result
@@ -2020,6 +1941,8 @@ enum JsonElement {
     Timestamp,
     /// Like Timestamp, followed by the UTC offset `+00:00`.
     Timestamptz,
+    /// A JSON string with the interval as `1 day 02:00:00`.
+    Interval,
     /// The value's text, as a JSON string.
     Text,
     /// The argument's type doesn't say: numbers are written as numbers, text as
@@ -2046,6 +1969,7 @@ impl JsonElement {
             "time" => Self::Time,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::Timestamptz,
+            "interval" => Self::Interval,
             "anyarray" | "any" | "unknown" | "null" => Self::Unknown,
             _ => Self::Text,
         }
@@ -2160,6 +2084,11 @@ fn write_json_element(
                 LimboError::InternalError(format!("{micros} is not a timestamptz"))
             })?;
             write_json_string(&text, json)
+        }
+        (JsonElement::Interval, Value::Blob(stored)) => {
+            let interval = crate::pg_type::Interval::from_bytes(stored)
+                .ok_or_else(|| LimboError::InternalError("a stored interval is 16 bytes".into()))?;
+            write_json_string(&crate::pg_type::interval_text(interval), json)
         }
         // A numeric value is read as its text, such as `1.50`, and written as
         // numeric writes it, which is also a JSON number. NaN and the

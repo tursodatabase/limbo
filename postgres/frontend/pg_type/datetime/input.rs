@@ -29,7 +29,7 @@ pub(super) enum Decoded {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldType {
+pub(super) enum FieldType {
     Number,
     String,
     Date,
@@ -38,9 +38,9 @@ enum FieldType {
     Special,
 }
 
-struct Field {
-    kind: FieldType,
-    text: String,
+pub(super) struct Field {
+    pub(super) kind: FieldType,
+    pub(super) text: String,
 }
 
 const MAX_DATE_FIELDS: usize = 25;
@@ -170,6 +170,24 @@ const TOKENS: &[(&str, Token)] = &[
     ("yesterday", Token::Yesterday),
 ];
 
+/// What a word of `datetktbl` stands for in an interval.
+pub(super) enum Special {
+    Late,
+    Early,
+    Ignore,
+    Other,
+}
+
+/// The kind of `word` in `datetktbl`, or None when the table has no such word.
+pub(super) fn special_word(word: &str) -> Option<Special> {
+    lookup_token(word).map(|token| match token {
+        Token::Late => Special::Late,
+        Token::Early => Special::Early,
+        Token::Ignore => Special::Ignore,
+        _ => Special::Other,
+    })
+}
+
 fn lookup_token(word: &str) -> Option<Token> {
     TOKENS
         .binary_search_by(|(name, _)| (*name).cmp(word))
@@ -197,7 +215,7 @@ fn is_c_punct(byte: u8) -> bool {
     byte.is_ascii_punctuation()
 }
 
-fn parse_fields(text: &str, buffer_len: usize) -> Parsed<Vec<Field>> {
+pub(super) fn parse_fields(text: &str, buffer_len: usize) -> Parsed<Vec<Field>> {
     if text.contains('\0') {
         return Err(DateTimeError::BadFormat);
     }
@@ -844,15 +862,15 @@ fn set_time_of_day(parts: &mut Parts, micros: f64) {
     parts.fsec = (time % USECS_PER_SEC) as i32;
 }
 
-struct Scanned<'a> {
-    value: i32,
-    overflow: bool,
-    rest: &'a str,
-    parsed: bool,
+pub(super) struct Scanned<'a> {
+    pub(super) value: i32,
+    pub(super) overflow: bool,
+    pub(super) rest: &'a str,
+    pub(super) parsed: bool,
 }
 
 /// C's `strtoint(text, &rest, 10)`.
-fn strtoint(text: &str) -> Scanned<'_> {
+pub(super) fn strtoint(text: &str) -> Scanned<'_> {
     let scanned = strtoi64(text);
     let overflow = scanned.overflow || i32::try_from(scanned.value).is_err();
     Scanned {
@@ -863,14 +881,14 @@ fn strtoint(text: &str) -> Scanned<'_> {
     }
 }
 
-struct Scanned64<'a> {
-    value: i64,
-    overflow: bool,
-    rest: &'a str,
-    parsed: bool,
+pub(super) struct Scanned64<'a> {
+    pub(super) value: i64,
+    pub(super) overflow: bool,
+    pub(super) rest: &'a str,
+    pub(super) parsed: bool,
 }
 
-fn strtoi64(text: &str) -> Scanned64<'_> {
+pub(super) fn strtoi64(text: &str) -> Scanned64<'_> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() && is_c_space(bytes[i]) {
@@ -910,7 +928,7 @@ fn atoi(text: &str) -> i32 {
 }
 
 /// `ParseFraction`: the value of a text that is a `.` and digits.
-fn parse_fraction(text: &str) -> Parsed<f64> {
+pub(super) fn parse_fraction(text: &str) -> Parsed<f64> {
     let digits = &text[1..];
     if digits.is_empty() {
         return Ok(0.0);

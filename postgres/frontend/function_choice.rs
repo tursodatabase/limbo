@@ -84,7 +84,7 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("acos", NumericRow::CastToFloat8),
     ("atan", NumericRow::CastToFloat8),
     ("to_char", NumericRow::CastToFloat8),
-    ("pg_timestamp_plus_interval", NumericRow::CastToFloat8),
+    ("make_interval", NumericRow::CastToFloat8),
 ];
 
 fn numeric_row(name: &str) -> Option<NumericRow> {
@@ -173,6 +173,28 @@ pub(crate) fn choose_function(
             FunctionChoice::Chosen(ChosenFunction {
                 function: Some("to_char_of_time_type".to_string()),
                 cast_args: vec![],
+                cast_result: None,
+            })
+        }
+        "sum" | "avg" if args.first().and_then(registered_time_type) == Some("interval") => {
+            // FIXME(pg-catalog): PostgreSQL has sum(interval) and avg(interval), whose
+            // aggregates are not ported, so the engine would add the stored bytes. The pg_proc
+            // rows interval_sum and interval_avg replace this.
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!("function {name}(interval) is not supported"),
+                None,
+            ));
+        }
+        "justify_days" | "justify_hours" | "justify_interval"
+            if matches!(
+                args.as_slice(),
+                [OperandType::StringLiteral(_) | OperandType::Untyped]
+            ) =>
+        {
+            FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![Some(type_named("interval"))],
                 cast_result: None,
             })
         }
@@ -504,7 +526,7 @@ fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice 
     })
 }
 
-/// The registered date, timestamp or timestamptz type of an operand.
+/// The registered date, timestamp, timestamptz or interval type of an operand.
 fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
     let OperandType::Registered(ty) = arg else {
         return None;
@@ -517,12 +539,13 @@ fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
         "time" => Some("time"),
         "timestamp" => Some("timestamp"),
         "timestamptz" => Some("timestamptz"),
+        "interval" => Some("interval"),
         _ => None,
     }
 }
 
-/// Fails with 42883 for the function `name` of a date, timestamp or
-/// timestamptz, which PostgreSQL has no such function for.
+/// Fails with 42883 for the function `name` of a date, timestamp,
+/// timestamptz or interval, which PostgreSQL has no such function for.
 ///
 /// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg`, `abs` and `length` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
 fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
