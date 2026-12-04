@@ -184,9 +184,11 @@ pub(crate) fn choose_function(
         },
         // The translator writes `greatest` and `least` as the `max` and `min` of several
         // arguments.
-        "min" | "max" if args.len() > 1 => common_float_type(args),
+        // The translator writes ARRAY[...] as a call of `array`.
+        "array" if args.len() > 1 => common_type_choice(&name, args)?,
+        "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" => aggregate_of_floats(args, None),
-        "coalesce" | "ifnull" | "greatest" | "least" => common_float_type(args),
+        "coalesce" | "ifnull" | "greatest" | "least" => common_type_choice(&name, args)?,
         _ => FunctionChoice::LeftToTheEngine,
     })
 }
@@ -282,7 +284,9 @@ fn choose_numeric_call(
     Ok(match row {
         NumericRow::PassThrough => match name {
             "min" | "max" if args.len() == 1 => FunctionChoice::LeftToTheEngine,
-            "coalesce" | "ifnull" | "greatest" | "least" | "min" | "max" => common_float_type(args),
+            "coalesce" | "ifnull" | "greatest" | "least" | "min" | "max" => {
+                common_type_choice(name, args)?
+            }
             _ => FunctionChoice::LeftToTheEngine,
         },
         NumericRow::CastToText => cast_numbers_to_text(args, name),
@@ -525,19 +529,32 @@ fn aggregate_of_floats(args: Vec<OperandType>, result: Option<&str>) -> Function
 }
 
 /// `coalesce`, `ifnull`, `greatest` and `least` give the common type of their
-/// arguments, which the call is cast to.
-fn common_float_type(args: Vec<OperandType>) -> FunctionChoice {
-    let Some(float) = crate::operators::common_float_type(&args) else {
-        return FunctionChoice::LeftToTheEngine;
+/// arguments (`select_common_type`), which the call is cast to, and the elements of
+/// an `array` are cast to it. The arguments of
+/// another type are cast to it too: a numeric is cast to a float, and a string
+/// type to the string type that PostgreSQL gives the call.
+fn common_type_choice(name: &str, args: Vec<OperandType>) -> Result<FunctionChoice> {
+    let construct = match name {
+        "array" => "ARRAY",
+        "coalesce" | "ifnull" => "COALESCE",
+        "greatest" | "max" => "GREATEST",
+        _ => "LEAST",
     };
-    let numeric_to_float = |arg: &OperandType| {
-        matches!(registered_number(arg), Some("numeric")).then(|| type_named(float))
+    let Some(common) = crate::operators::common_type_name(construct, &args)? else {
+        return Ok(FunctionChoice::LeftToTheEngine);
     };
-    FunctionChoice::Chosen(ChosenFunction {
+    let casts_to_common = |arg: &OperandType| match common {
+        "float4" | "float8" => matches!(registered_number(arg), Some("numeric")),
+        _ => crate::operators::is_string_operand(arg),
+    };
+    Ok(FunctionChoice::Chosen(ChosenFunction {
         function: None,
-        cast_args: args.iter().map(numeric_to_float).collect(),
-        cast_result: Some(type_named(float)),
-    })
+        cast_args: args
+            .iter()
+            .map(|arg| casts_to_common(arg).then(|| type_named(common)))
+            .collect(),
+        cast_result: (name != "array").then(|| type_named(common)),
+    }))
 }
 
 fn cast_result(float: &str) -> FunctionChoice {

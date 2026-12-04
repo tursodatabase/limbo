@@ -817,9 +817,6 @@ expect error {
     operator does not exist: double precision % integer
 }
 
-# tursopg gives the type text to a uuid that a cast returns, so it compares a
-# uuid with text.
-@compat-gap "operator:uuid = text"
 @setup operands
 test uuid-equals-text-errors {
     SELECT u = s FROM operands;
@@ -827,9 +824,6 @@ test uuid-equals-text-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: uuid = text
-}
-expect @tursopg {
-    f
 }
 
 # An oid has comparisons and no arithmetic. An integer converts to oid, and

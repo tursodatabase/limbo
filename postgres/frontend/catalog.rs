@@ -311,14 +311,16 @@ impl Dialect for PostgresDialect {
 
     fn choose_common_type(
         &self,
-        _construct: &str,
-        results: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
+        construct: &str,
+        inputs: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
     ) -> Result<Option<turso_core::ast::Type>> {
         Ok(
-            crate::operators::common_float_type(&results()).map(|float| turso_core::ast::Type {
-                name: float.to_string(),
-                size: None,
-                array_dimensions: 0,
+            crate::operators::common_type_name(construct, &inputs())?.map(|name| {
+                turso_core::ast::Type {
+                    name: name.to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }
             }),
         )
     }
