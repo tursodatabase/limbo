@@ -311,13 +311,16 @@ impl Dialect for PostgresDialect {
 
     fn choose_common_type(
         &self,
-        results: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
+        construct: &str,
+        inputs: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
     ) -> Result<Option<turso_core::ast::Type>> {
         Ok(
-            crate::operators::common_float_type(&results()).map(|float| turso_core::ast::Type {
-                name: float.to_string(),
-                size: None,
-                array_dimensions: 0,
+            crate::operators::common_type_name(construct, &inputs())?.map(|name| {
+                turso_core::ast::Type {
+                    name: name.to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }
             }),
         )
     }
@@ -353,7 +356,7 @@ impl Dialect for PostgresDialect {
             .map(|name| {
                 pg_type_oid(name).map_or_else(
                     || name.clone(),
-                    |oid| crate::functions::format_type(oid, -1),
+                    |oid| crate::functions::format_type(oid, None),
                 )
             })
             .collect();
@@ -874,7 +877,7 @@ fn sqlite_type_to_pg_oid(ty_str: &str) -> i64 {
     pg_type_oid(ty_str).unwrap_or(25) // default to text
 }
 
-/// FIXME(pg-catalog): This maps type names to pg_type oids by hand, and a type it does not list reads as text elsewhere. It maps CHAR to varchar (1043), where PostgreSQL's char is bpchar (1042). A lookup in a pg_type table replaces this.
+/// FIXME(pg-catalog): This maps type names to pg_type oids by hand, and a type it does not list reads as text elsewhere. A lookup in a pg_type table replaces this.
 /// The oid of the PostgreSQL type of a column declared as `ty_str`, or None
 /// for a type name tursopg does not know.
 pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
@@ -888,7 +891,8 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         "BIGINT" | "INT8" => 20,
         "TINYINT" | "MEDIUMINT" => 23,
         "TEXT" => 25,
-        "VARCHAR" | "CHAR" | "CLOB" | "NCHAR" | "NVARCHAR" | "CHARACTER VARYING" => 1043,
+        "VARCHAR" | "CLOB" | "NVARCHAR" | "CHARACTER VARYING" => 1043,
+        "BPCHAR" | "CHAR" | "NCHAR" => 1042,
         "REAL" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT" | "FLOAT8" => 701,
         "FLOAT4" => 700,
         "BLOB" | "BYTEA" => 17,
@@ -1608,9 +1612,9 @@ fn column_type(
         |row: &[Value], column: usize| row[column].as_int().expect("pg_type holds integers");
     let Some(row) = types.get(&type_oid) else {
         return ColumnType {
-            data_type: crate::functions::format_type(type_oid, -1),
+            data_type: crate::functions::format_type(type_oid, None),
             udt_schema: "pg_catalog".to_string(),
-            udt_name: crate::functions::format_type(type_oid, -1),
+            udt_name: crate::functions::format_type(type_oid, None),
             true_type_oid: type_oid,
             domain: None,
             domain_is_not_null: false,
@@ -1629,7 +1633,7 @@ fn column_type(
     let data_type = if is_array {
         "ARRAY".to_string()
     } else if schema_of(namespace) == "pg_catalog" {
-        crate::functions::format_type(integer(resolved, columns.oid), -1)
+        crate::functions::format_type(integer(resolved, columns.oid), None)
     } else {
         "USER-DEFINED".to_string()
     };
@@ -2067,28 +2071,23 @@ fn simple_attribute_row(
     ]
 }
 
-/// FIXME(pg-catalog): This hand-codes how varchartypmodin and numerictypmodin pack a modifier, and which types have one. A lookup of the typmodin function in pg_type replaces it.
 /// The type modifier of a column, which is -1 when the type has none.
 fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
-    const VARHDRSZ: i64 = 4;
-    const NUMERIC_SCALE_MASK: i64 = 0x7ff;
     let parameters: Option<Vec<i64>> = column
         .ty_params
         .iter()
         .map(|parameter| type_parameter_value(parameter))
         .collect();
-    match (sqlite_type_to_pg_oid(&column.ty_str), parameters.as_deref()) {
-        (1043, Some(&[length])) => length + VARHDRSZ,
-        (1700, Some(&[precision, scale])) => {
-            ((precision << 16) | (scale & NUMERIC_SCALE_MASK)) + VARHDRSZ
-        }
-        _ => -1,
-    }
+    parameters
+        .and_then(|parameters| {
+            crate::pg_type::type_modifier(sqlite_type_to_pg_oid(&column.ty_str), &parameters)
+        })
+        .unwrap_or(-1)
 }
 
 /// The value of a type parameter, which the schema holds as a number or, after
 /// the table SQL is read again, as a number with a sign.
-fn type_parameter_value(parameter: &ast::Expr) -> Option<i64> {
+pub(crate) fn type_parameter_value(parameter: &ast::Expr) -> Option<i64> {
     match parameter {
         ast::Expr::Literal(ast::Literal::Numeric(text)) => text.parse().ok(),
         ast::Expr::Unary(ast::UnaryOperator::Negative, inner) => {

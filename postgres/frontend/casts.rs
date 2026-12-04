@@ -43,6 +43,8 @@ pub(crate) enum CastType {
     Float8,
     Numeric,
     Text,
+    Varchar,
+    BpChar,
     Name,
     Bool,
     Oid,
@@ -66,8 +68,8 @@ pub(crate) enum CastType {
 impl CastType {
     /// Whether the type is one of the string types, which a value of any type
     /// casts to through its text.
-    fn is_string(self) -> bool {
-        matches!(self, Self::Text | Self::Name)
+    pub(crate) fn is_string(self) -> bool {
+        matches!(self, Self::Text | Self::Varchar | Self::BpChar | Self::Name)
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -79,6 +81,8 @@ impl CastType {
             Self::Float8 => "float8",
             Self::Numeric => "numeric",
             Self::Text => "text",
+            Self::Varchar => "varchar",
+            Self::BpChar => "bpchar",
             Self::Name => "name",
             Self::Bool => "bool",
             Self::Oid => "oid",
@@ -103,7 +107,7 @@ impl CastType {
     /// The name of the type as PostgreSQL's format_type() writes it in an
     /// error, such as `integer` for int4.
     fn formatted_name(self) -> String {
-        format_type(self.oid(), -1)
+        format_type(self.oid(), None)
     }
 
     pub(crate) fn oid(self) -> i64 {
@@ -120,6 +124,8 @@ impl CastType {
             "float8" => Self::Float8,
             "numeric" => Self::Numeric,
             "text" => Self::Text,
+            "varchar" => Self::Varchar,
+            "bpchar" => Self::BpChar,
             "name" => Self::Name,
             "bool" => Self::Bool,
             "oid" => Self::Oid,
@@ -197,8 +203,22 @@ use CastContext::{Assignment as A, Explicit as E, Implicit as I};
 use CastType::*;
 
 const CASTS: &[Cast] = &[
+    cast_by(BpChar, BpChar, I, 668),
+    cast_by(Varchar, Varchar, I, 669),
+    cast_by(Numeric, Numeric, I, 1703),
     cast(Name, Text, I),
     cast(Text, Name, I),
+    cast(Name, BpChar, A),
+    cast(Name, Varchar, A),
+    cast(BpChar, Name, I),
+    cast(Varchar, Name, I),
+    cast(Text, BpChar, I),
+    cast(Text, Varchar, I),
+    cast(BpChar, Text, I),
+    cast(BpChar, Varchar, I),
+    cast(Varchar, Text, I),
+    cast(Varchar, BpChar, I),
+    cast(Varchar, RegClass, I),
     cast(Int2, Int4, I),
     cast(Int2, Int8, I),
     cast(Int4, Int8, I),
@@ -277,6 +297,19 @@ const CASTS: &[Cast] = &[
     cast_by(Inet, Cidr, A, 1715),
 ];
 
+/// The row of `pg_proc` of the function that the row of `pg_cast` from `ty` to
+/// `ty` names, such as `varchar(varchar, int4, bool)` for varchar: the function
+/// that casts a value to the type with a type modifier. `None` for a type
+/// without such a row, or whose function pg_proc does not have.
+pub(crate) fn modifier_coercion_function(ty: CastType) -> Option<&'static crate::procs::Proc> {
+    let row = CASTS
+        .iter()
+        .find(|cast| cast.source == ty && cast.target == ty && cast.function != 0)?;
+    crate::procs::PROCS
+        .iter()
+        .find(|proc| proc.oid == row.function)
+}
+
 /// The `oid` of the first row of `pg_cast`.
 pub(crate) const FIRST_CAST_OID: i64 = 10_000;
 
@@ -303,6 +336,8 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
         let method = match (cast.source, cast.target) {
             (Json, Jsonb) | (Jsonb, Json) => "i",
             (Cidr, Inet) => "b",
+            (Varchar, Varchar) | (BpChar, BpChar) | (Numeric, Numeric) => "f",
+            (Text | Varchar, Text | Varchar | BpChar) => "b",
             _ => "f",
         };
         CastRow {
@@ -374,11 +409,15 @@ pub(crate) fn convert(
     source: CastType,
     target: CastType,
 ) -> Result<Value> {
-    let stored_numeric_text;
+    let converted_text;
     let value = match (source, value) {
         (CastType::Numeric, Value::Blob(stored)) => {
-            stored_numeric_text = Value::build_text(turso_core::stored_numeric_text(stored)?);
-            &stored_numeric_text
+            converted_text = Value::build_text(turso_core::stored_numeric_text(stored)?);
+            &converted_text
+        }
+        (CastType::BpChar, Value::Text(text)) if target.is_string() && target != BpChar => {
+            converted_text = Value::build_text(text.as_str().trim_end_matches(' ').to_string());
+            &converted_text
         }
         _ => value,
     };
@@ -422,7 +461,7 @@ pub(crate) fn convert(
         return to_oid(value, source);
     }
     match target {
-        Text => to_text(connection, value, source),
+        Text | Varchar | BpChar => to_text(connection, value, source),
         Name => to_name(connection, value, source),
         Bool => to_bool(value),
         Numeric => to_numeric(value, source),

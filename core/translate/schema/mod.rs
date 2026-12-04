@@ -1875,6 +1875,7 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
     let column_type = crate::translate::expr::expr_type::type_ref_of_name(
         &column.ty_str,
         column.array_dimensions(),
+        crate::translate::expr::expr_type::column_modifiers(column),
         resolver.schema(),
     );
     resolver.catalog.dialect.checks().check_column_default(

@@ -1080,7 +1080,7 @@ pub(crate) fn apply_dialect_cast(
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
-    use super::expr_type::{cast_source_of, type_ref_of_name};
+    use super::expr_type::{cast_source_of, type_ref_of_name, written_type_params};
     let source = || {
         cast_source_of(
             operand,
@@ -1091,6 +1091,10 @@ pub(crate) fn apply_dialect_cast(
     let target = type_ref_of_name(
         &crate::util::dequote(&type_name.name),
         type_name.array_dimensions,
+        written_type_params(type_name)
+            .into_iter()
+            .map(|param| *param)
+            .collect(),
         resolver.schema(),
     );
     resolver
@@ -1126,7 +1130,9 @@ fn emit_custom_type_cast(
     let is_domain = chain[0].is_domain;
     for type_def in chain {
         if let Some(cast) = type_def.cast() {
-            emit_conversion(program, type_def, "CAST", cast, reg, resolver)?;
+            emit_conversion_with_params(
+                program, type_def, "CAST", cast, reg, &ty_params, resolver,
+            )?;
         }
     }
     // The CAST first converts the value to the type's input type as a

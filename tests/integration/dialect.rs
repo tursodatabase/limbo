@@ -824,9 +824,10 @@ impl Dialect for NoMinusForTextDialect {
 
     fn choose_common_type(
         &self,
-        results: &dyn Fn() -> Vec<OperandType>,
+        _construct: &str,
+        inputs: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<Option<turso_core::ast::Type>> {
-        let has_integer = results().iter().any(|result| {
+        let has_integer = inputs().iter().any(|result| {
             matches!(
                 result,
                 OperandType::Engine {

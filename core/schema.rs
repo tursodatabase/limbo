@@ -1067,6 +1067,13 @@ impl TypeDef {
         }
     }
 
+    /// Whether this is a built-in type that takes the plain type of its own
+    /// name, as the registered `text` takes TEXT. It is the type that a
+    /// plain value of that storage class has.
+    pub fn is_storage_class_type(&self) -> bool {
+        self.is_builtin && self.value_input_type().eq_ignore_ascii_case(&self.name)
+    }
+
     /// The expected input type for `value` in this custom type.
     /// Looks for a `value` parameter with a type annotation.
     /// Falls back to base type if `value` is not declared.
@@ -2540,6 +2547,9 @@ impl Schema {
         let mut input_type = value_type.to_string();
         let mut seen = vec![type_name.to_lowercase()];
         loop {
+            if self.names_its_own_storage_class(&input_type) {
+                break;
+            }
             if seen.contains(&input_type.to_lowercase()) {
                 return Err(LimboError::ParseError(format!(
                     "the value types of type {type_name} lead back to type {input_type}"
@@ -2558,6 +2568,13 @@ impl Schema {
                 "type {type_name} takes values of type {input_type}, which is not INTEGER, REAL, TEXT, BLOB, ANY or a custom type"
             ))
         })
+    }
+
+    /// Whether `type_name` is a built-in type that takes the plain type of
+    /// its own name, as the registered `text` takes TEXT.
+    fn names_its_own_storage_class(&self, type_name: &str) -> bool {
+        self.get_type_def_unchecked(type_name)
+            .is_some_and(|type_def| type_def.is_storage_class_type())
     }
 
     /// `type_def` itself, or the type a domain is based on: a domain stores,
@@ -2638,7 +2655,11 @@ impl Schema {
             match self.type_registry.get(&current) {
                 Some(td) => {
                     chain.try_push(Arc::clone(td))?;
-                    current = type_registry_key(td.base());
+                    let base = type_registry_key(td.base());
+                    if td.is_storage_class_type() {
+                        return Ok((current, chain));
+                    }
+                    current = base;
                 }
                 None => {
                     // current is not in the registry — it's a primitive

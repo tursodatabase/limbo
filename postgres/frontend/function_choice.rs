@@ -31,7 +31,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 52] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -42,6 +42,7 @@ const NUMERIC_ROWS: [(&str, NumericRow); 52] = [
     ("least", NumericRow::PassThrough),
     ("count", NumericRow::PassThrough),
     ("pg_cast", NumericRow::PassThrough),
+    ("numeric", NumericRow::PassThrough),
     ("typeof", NumericRow::PassThrough),
     ("unlikely", NumericRow::PassThrough),
     ("to_json", NumericRow::PassThrough),
@@ -131,8 +132,20 @@ pub(crate) fn choose_function(
         return Ok(cast_result("numeric"));
     }
     let args = args();
+    if name == "~~*" {
+        return crate::operators::choose_ilike(&args);
+    }
     if PROCS.iter().any(|row| row.name == name) {
         check_arguments_that_never_cast(&name, &args)?;
+    }
+    // `numeric(numeric, int4)` gives a numeric.
+    if name == "numeric" && args.len() == 2 {
+        return Ok(cast_result("numeric"));
+    }
+    if args.iter().any(is_bpchar) {
+        if let Some(choice) = cast_bpchar_to_text(&name, &args) {
+            return Ok(choice);
+        }
     }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
@@ -174,9 +187,11 @@ pub(crate) fn choose_function(
         },
         // The translator writes `greatest` and `least` as the `max` and `min` of several
         // arguments.
-        "min" | "max" if args.len() > 1 => common_float_type(args),
+        // The translator writes ARRAY[...] as a call of `array`.
+        "array" if args.len() > 1 => common_type_choice(&name, args)?,
+        "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" => aggregate_of_floats(args, None),
-        "coalesce" | "ifnull" | "greatest" | "least" => common_float_type(args),
+        "coalesce" | "ifnull" | "greatest" | "least" => common_type_choice(&name, args)?,
         _ => FunctionChoice::LeftToTheEngine,
     })
 }
@@ -197,6 +212,55 @@ fn engine_has_function(name: &str, arg_count: usize) -> bool {
         .flatten()
         .is_some()
         || PERCENTILE_EXTENSION.contains(&name)
+}
+
+/// Casts each bpchar argument to text that a function of PostgreSQL takes as
+/// text, as the implicit cast of bpchar to text does, which drops the spaces at
+/// the end. A function that takes the bpchar itself (`octet_length`, `min`,
+/// `max`) or an argument of any type (`concat`, `format`, `to_json`) gets it as
+/// it is, with its spaces.
+fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+    let cast_args: Vec<Option<ast::Type>> = args
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            (is_bpchar(arg) && takes_text_at(name, args.len(), index)).then(|| type_named("text"))
+        })
+        .collect();
+    if cast_args.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
+}
+
+/// FIXME(pg-catalog): `length`, `char_length` and `character_length` of a bpchar are `bpcharlen`, which counts the characters without the spaces at the end. This takes it for the length of the text that the cast gives, because the functions of pg_proc are not run under their oids yet. The function of the row replaces the exception.
+/// Whether PostgreSQL has a function `name` of `arg_count` arguments that
+/// takes text at `index` and no bpchar there. `length`, `char_length` and
+/// `character_length` have a row for bpchar, but it counts the characters
+/// without the spaces at the end, as the length of the text does.
+fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
+    const TEXT: turso_pg_catalog::Oid = 25;
+    const BPCHAR: turso_pg_catalog::Oid = 1042;
+    if matches!(name, "length" | "char_length" | "character_length") {
+        return true;
+    }
+    let takes = |ty: turso_pg_catalog::Oid| {
+        turso_pg_catalog::PG_PROC.iter().any(|row| {
+            row.proname == name
+                && usize::try_from(row.pronargs) == Ok(arg_count)
+                && row.proargtypes.get(index) == Some(&ty)
+        })
+    };
+    takes(TEXT) && !takes(BPCHAR)
+}
+
+fn is_bpchar(arg: &OperandType) -> bool {
+    matches!(arg, OperandType::Registered(ty)
+        if ty.array_dimensions == 0 && ty.name.eq_ignore_ascii_case("bpchar"))
 }
 
 fn is_numeric(arg: &OperandType) -> bool {
@@ -223,7 +287,9 @@ fn choose_numeric_call(
     Ok(match row {
         NumericRow::PassThrough => match name {
             "min" | "max" if args.len() == 1 => FunctionChoice::LeftToTheEngine,
-            "coalesce" | "ifnull" | "greatest" | "least" | "min" | "max" => common_float_type(args),
+            "coalesce" | "ifnull" | "greatest" | "least" | "min" | "max" => {
+                common_type_choice(name, args)?
+            }
             _ => FunctionChoice::LeftToTheEngine,
         },
         NumericRow::CastToText => cast_numbers_to_text(args, name),
@@ -425,7 +491,7 @@ fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
     };
     let type_name = crate::functions::format_type(
         crate::catalog::pg_type_oid(time_type).expect("a time type has a pg_type oid"),
-        -1,
+        None,
     );
     Err(crate::functions::undefined_function(name, &[&type_name]))
 }
@@ -466,19 +532,32 @@ fn aggregate_of_floats(args: Vec<OperandType>, result: Option<&str>) -> Function
 }
 
 /// `coalesce`, `ifnull`, `greatest` and `least` give the common type of their
-/// arguments, which the call is cast to.
-fn common_float_type(args: Vec<OperandType>) -> FunctionChoice {
-    let Some(float) = crate::operators::common_float_type(&args) else {
-        return FunctionChoice::LeftToTheEngine;
+/// arguments (`select_common_type`), which the call is cast to, and the elements of
+/// an `array` are cast to it. The arguments of
+/// another type are cast to it too: a numeric is cast to a float, and a string
+/// type to the string type that PostgreSQL gives the call.
+fn common_type_choice(name: &str, args: Vec<OperandType>) -> Result<FunctionChoice> {
+    let construct = match name {
+        "array" => "ARRAY",
+        "coalesce" | "ifnull" => "COALESCE",
+        "greatest" | "max" => "GREATEST",
+        _ => "LEAST",
     };
-    let numeric_to_float = |arg: &OperandType| {
-        matches!(registered_number(arg), Some("numeric")).then(|| type_named(float))
+    let Some(common) = crate::operators::common_type_name(construct, &args)? else {
+        return Ok(FunctionChoice::LeftToTheEngine);
     };
-    FunctionChoice::Chosen(ChosenFunction {
+    let casts_to_common = |arg: &OperandType| match common {
+        "float4" | "float8" => matches!(registered_number(arg), Some("numeric")),
+        _ => crate::operators::is_string_operand(arg),
+    };
+    Ok(FunctionChoice::Chosen(ChosenFunction {
         function: None,
-        cast_args: args.iter().map(numeric_to_float).collect(),
-        cast_result: Some(type_named(float)),
-    })
+        cast_args: args
+            .iter()
+            .map(|arg| casts_to_common(arg).then(|| type_named(common)))
+            .collect(),
+        cast_result: (name != "array").then(|| type_named(common)),
+    }))
 }
 
 fn cast_result(float: &str) -> FunctionChoice {

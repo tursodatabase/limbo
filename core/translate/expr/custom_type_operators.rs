@@ -191,11 +191,10 @@ fn choose_case_type(
     dialect: &dyn Dialect,
 ) -> Result<Option<ast::Type>> {
     let env = context.type_env();
-    dialect.choose_common_type(&|| {
-        when_then_pairs
-            .iter()
-            .map(|(_, then)| then.as_ref())
-            .chain(else_expr)
+    dialect.choose_common_type("CASE", &|| {
+        else_expr
+            .into_iter()
+            .chain(when_then_pairs.iter().map(|(_, then)| then.as_ref()))
             .map(|result| operand_type(result, &env, OperandType::Untyped))
             .collect()
     })
@@ -347,6 +346,12 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
         ExprType::Null => null,
         ty => dialect_operand_type(expr, ty, env),
     }
+}
+
+/// The type of `expr` as the dialect sees an input of a construct that gives
+/// one value from several: a NULL has no type.
+pub(crate) fn common_type_input(expr: &ast::Expr, env: &TypeEnv) -> OperandType {
+    operand_type(expr, env, OperandType::Untyped)
 }
 
 fn record_chosen_types(

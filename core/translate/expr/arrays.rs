@@ -238,13 +238,36 @@ pub(super) fn emit_array_encode_as(
     target: ArrayEncodeTarget,
 ) -> Result<()> {
     if let Some(resolved) = resolved {
-        if resolved.has_encode_or_coerce() || resolved.is_domain() {
+        let dialect_converts_elements =
+            crate::translate::emitter::new_values::element_assignment_cast(
+                &ast::Expr::register(reg),
+                col,
+                resolver,
+            )?
+            .is_some();
+        if resolved.has_encode_or_coerce() || resolved.is_domain() || dialect_converts_elements {
             emit_array_leaf_loop(
                 program,
                 reg,
                 col.array_dimensions(),
                 ArrayInput::Text(&target),
                 |program, leaf_reg| {
+                    if let Some(converted) =
+                        crate::translate::emitter::new_values::element_assignment_cast(
+                            &ast::Expr::register(leaf_reg),
+                            col,
+                            resolver,
+                        )?
+                    {
+                        translate_expr_no_constant_opt(
+                            program,
+                            None,
+                            &converted,
+                            leaf_reg,
+                            resolver,
+                            NoConstantOptReason::RegisterReuse,
+                        )?;
+                    }
                     emit_store_value(
                         program,
                         resolved,

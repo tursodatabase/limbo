@@ -676,6 +676,7 @@ pub(crate) fn emit_output_for_assignment(
     let CastSource::Typed(TypeRef {
         identity: TypeIdentity::Registered(source_type),
         array_dimensions: 0,
+        ..
     }) = source
     else {
         return Ok(());
@@ -893,7 +894,15 @@ pub(crate) fn emit_store_value(
         };
         if let Some(coerce) = coerce_to_run(type_def, type_params) {
             program.emit_insn(convert.clone());
-            emit_coerce(program, type_def, coerce, reg, type_params, resolver)?;
+            emit_conversion_with_params(
+                program,
+                type_def,
+                "COERCE",
+                coerce,
+                reg,
+                type_params,
+                resolver,
+            )?;
         }
     }
     program.emit_insn(convert);
@@ -1031,11 +1040,13 @@ fn coerce_to_run<'a>(
     Some(coerce)
 }
 
-/// Emits `coerce`, the type's COERCE, on the value in `reg`, with the type's
-/// parameters bound to `type_params` by position. NULL is left as it is.
-fn emit_coerce(
+/// Emits `conversion`, which is the type's COERCE or CAST conversion as `clause`
+/// says, on the value in `reg`, with the type's parameters bound to
+/// `type_params` by position. NULL is left as it is.
+pub(crate) fn emit_conversion_with_params(
     program: &mut ProgramBuilder,
     type_def: &TypeDef,
+    clause: &str,
     coerce: &Conversion,
     reg: usize,
     type_params: &[Box<ast::Expr>],
@@ -1068,7 +1079,7 @@ fn emit_coerce(
                 reg,
                 params_reg,
                 param_count: bindings.len(),
-                description: format!("{} COERCE", type_def.name),
+                description: format!("{} {clause}", type_def.name),
             });
         }
         Conversion::Expr(expr) => {
