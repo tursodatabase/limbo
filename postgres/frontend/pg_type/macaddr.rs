@@ -66,7 +66,7 @@ impl Type for MacAddress {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(mac_address_output)
+        Some(TextOutput::from_fn(mac_address_output))
     }
 
     fn encode(&self) -> Option<Conversion> {

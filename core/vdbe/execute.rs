@@ -3045,7 +3045,7 @@ pub fn op_array_decode(
     let text = match val {
         Value::Blob(b) if b.is_empty() => "{}".to_string(),
         Value::Blob(b) => {
-            serialize_array_from_blob(b, connection.dialect().as_ref(), *element_output)?
+            serialize_array_from_blob(b, connection.dialect().as_ref(), element_output.clone())?
         }
         _ => {
             // Not a blob — leave as-is (might be text from a function result)
@@ -3070,7 +3070,7 @@ pub fn op_value_output(
 
     let val = state.registers[*reg].get_value();
     if !matches!(val, Value::Null) {
-        let text = output(val)?;
+        let text = output.write(val)?;
         state.registers.set_text(*reg, Text::new(text))?;
     }
 

@@ -123,6 +123,13 @@ pub(crate) fn emit_assignment_cast(
 ) -> Result<()> {
     let Some(converted) = assignment_cast(&ast::Expr::register(reg), source, column, resolver)?
     else {
+        crate::translate::expr::emit_output_for_assignment(
+            program,
+            source(),
+            column,
+            reg,
+            resolver,
+        )?;
         return Ok(());
     };
     translate_expr_no_constant_opt(

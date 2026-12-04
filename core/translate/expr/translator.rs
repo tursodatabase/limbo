@@ -932,6 +932,7 @@ fn translate_cast_expr(
         let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
         let target = custom_type_cast_chain(tn, resolver.schema())?;
         check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
+        emit_output_before_cast(program, &source, tn, target_register, resolver)?;
     }
 
     let cast_type_name = type_name.as_ref().map(|tn| crate::util::dequote(&tn.name));
@@ -1002,6 +1003,44 @@ fn translate_cast_expr(
         affinity: type_affinity,
     });
     Ok(target_register)
+}
+
+/// Emits the OUTPUT of the value in `reg`, of type `source`, or of each of its
+/// elements when it is an array, before a CAST to `type_name` (see
+/// `emit_output_for_other_type`).
+fn emit_output_before_cast(
+    program: &mut ProgramBuilder,
+    source: &ExprType,
+    type_name: &ast::Type,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let (element, dimensions) = match source {
+        ExprType::Array {
+            element,
+            dimensions,
+        } => (&**element, *dimensions),
+        element => (element, 0),
+    };
+    let ExprType::Custom { type_def, .. } = element else {
+        return Ok(());
+    };
+    if dimensions != type_name.array_dimensions {
+        return Ok(());
+    }
+    let target = crate::util::dequote(&type_name.name);
+    if dimensions == 0 {
+        return emit_output_for_other_type(program, type_def, &target, reg, resolver);
+    }
+    emit_array_leaf_loop(
+        program,
+        reg,
+        dimensions,
+        ArrayInput::Blob,
+        |program, leaf_reg| {
+            emit_output_for_other_type(program, type_def, &target, leaf_reg, resolver)
+        },
+    )
 }
 
 /// Whether `expr` is a call that reads an element of an array, written without parentheses.

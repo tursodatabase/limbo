@@ -2364,7 +2364,7 @@ impl Schema {
     /// Fails when `element_type` is neither a STRICT type nor a custom type,
     /// or when it has its own order, as numeric does. Array elements compare
     /// by their stored form, which does not sort in the type's order. An enum
-    /// is allowed: its array elements compare as their labels do, as text.
+    /// is allowed: its array elements compare as their ids do, as integers.
     pub fn check_array_element_type(&self, element_type: &str) -> crate::Result<()> {
         let Some(type_def) = self.get_type_def_unchecked(element_type) else {
             return match StrictType::named(element_type) {
@@ -2424,7 +2424,7 @@ impl Schema {
                 .is_some_and(|type_def| self.type_is_enum(type_def))
         {
             crate::bail_parse_error!(
-                "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as texts, not in the order of the enum",
+                "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as their ids, not in the order of the enum",
                 column.name.as_deref().unwrap_or_default(),
                 column.ty_str
             );
@@ -2482,6 +2482,7 @@ impl Schema {
             .flatten()?
             .base_type()?
             .output
+            .clone()
     }
 
     /// The type that a comparison and the other conditions give a value of,

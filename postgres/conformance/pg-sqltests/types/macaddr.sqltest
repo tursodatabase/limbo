@@ -422,3 +422,10 @@ expect {
     1|08:00:2b:01:02:03|08:00:2b:01:02:03:04:05
     2|\N|\N
 }
+
+test macaddr-in-json-is-its-canonical-text {
+    SELECT to_json('08-00-2b-01-02-03'::macaddr), to_json('08002b0102030405'::macaddr8);
+}
+expect {
+    "08:00:2b:01:02:03"|"08:00:2b:01:02:03:04:05"
+}

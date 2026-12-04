@@ -880,7 +880,7 @@ fn execute_query(
                 val,
                 &pg_type,
                 format,
-                text_types[i],
+                &text_types[i],
                 &connection,
             )
             .inspect_err(|_| {
@@ -1107,7 +1107,7 @@ fn encode_value(
     val: &Value,
     pg_type: &Type,
     format: FieldFormat,
-    text_type: turso_pg::TextType,
+    text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     match format {
@@ -1121,7 +1121,7 @@ fn encode_value(
 fn encode_text(
     encoder: &mut DataRowEncoder,
     val: &Value,
-    text_type: turso_pg::TextType,
+    text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
 ) -> PgWireResult<()> {
     let text = turso_pg::value_text(val, text_type, connection);
@@ -1143,7 +1143,7 @@ fn encode_binary(
     encoder: &mut DataRowEncoder,
     val: &Value,
     pg_type: &Type,
-    text_type: turso_pg::TextType,
+    text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     use turso_core::Numeric::{Float, Integer};
@@ -1780,7 +1780,7 @@ mod tests {
                     &rows[0][0],
                     fields[0].datatype(),
                     fields[0].format(),
-                    turso_pg::TextType::of_column(&stmt, 0),
+                    &turso_pg::TextType::of_column(&stmt, 0),
                     stmt.connection(),
                 )
                 .unwrap();
@@ -2256,7 +2256,7 @@ mod tests {
                     &rows[0][0],
                     fields[0].datatype(),
                     fields[0].format(),
-                    turso_pg::TextType::of_column(&stmt, 0),
+                    &turso_pg::TextType::of_column(&stmt, 0),
                     stmt.connection(),
                 )
                 .unwrap();
@@ -2380,7 +2380,7 @@ mod tests {
             &rows[0][0],
             fields[0].datatype(),
             fields[0].format(),
-            turso_pg::TextType::of_column(&stmt, 0),
+            &turso_pg::TextType::of_column(&stmt, 0),
             stmt.connection(),
         )
         .unwrap();

@@ -14,7 +14,7 @@ use turso_core::security::roles::RoleId;
 
 use crate::roles::{connection_roles, RoleCatalog};
 use turso_core::dialect::ScalarFuncContext;
-use turso_core::types::IOResultOr;
+use turso_core::types::{IOResultOr, TextOutput};
 use turso_core::{
     exec_temporal_encode, Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric,
     OpenOptions, Register, Result, Value, WallClockInstant,
@@ -63,6 +63,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_float_operator_functions(options);
     let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
+    let options = crate::text_functions::register_text_functions(options);
     options
         .extension_function(
             pg_scalar_function(
@@ -1914,7 +1915,8 @@ fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Opti
     if matches!(array, Value::Null) {
         return Ok(None);
     }
-    let (element, dimensions) = json_array_layout(&types[0].get_value().to_string());
+    let (element, dimensions, output) =
+        json_array_layout(connection, &types[0].get_value().to_string());
     let mut json = String::new();
     write_json_array(
         connection,
@@ -1922,6 +1924,7 @@ fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Opti
         &JsonArrayLayout {
             element,
             dimensions,
+            output,
             separator: if pretty { ",\n " } else { "," },
         },
         &mut json,
@@ -1969,22 +1972,27 @@ fn write_json_of_type(
     type_name: &str,
     json: &mut String,
 ) -> Result<()> {
-    let (element, dimensions) = json_array_layout(type_name);
+    let (element, dimensions, output) = json_array_layout(connection, type_name);
     if dimensions > 0 || (matches!(element, JsonElement::Unknown) && holds_array(value)) {
         let layout = JsonArrayLayout {
             element,
             dimensions,
+            output,
             separator: ",",
         };
         return write_json_array(connection, value, &layout, json);
     }
-    write_json_element(connection, value, element, json)
+    write_json_element(connection, value, element, output.as_ref(), json)
 }
 
 /// How the elements of a value of the type `type_name` are written as JSON,
-/// and the number of dimensions of the type, which is 0 for a type that is
-/// not an array. `integer[]` has one dimension, and so has int2vector.
-fn json_array_layout(type_name: &str) -> (JsonElement, usize) {
+/// the number of dimensions of the type, which is 0 for a type that is not an
+/// array, and the OUTPUT of the type when its elements are written as the text
+/// that it gives. `integer[]` has one dimension, and so has int2vector.
+fn json_array_layout(
+    connection: &Connection,
+    type_name: &str,
+) -> (JsonElement, usize, Option<TextOutput>) {
     let element_type = type_name.trim_end_matches("[]");
     let dimensions = (type_name.len() - element_type.len()) / 2;
     // A type whose values are arrays, such as int2vector, says so where it
@@ -1996,14 +2004,22 @@ fn json_array_layout(type_name: &str) -> (JsonElement, usize) {
             crate::pg_type::Support::Registered(ty) => ty.array_element(),
             crate::pg_type::Support::NotRegistered(_) => None,
         });
-    match element_of_values {
+    let (element, dimensions) = match element_of_values {
         Some(element) => (JsonElement::of_type(element), dimensions + 1),
         None => (JsonElement::of_type(element_type), dimensions),
-    }
+    };
+    let output = match element {
+        JsonElement::Text => connection.current_schema().type_output(element_type, true),
+        _ => None,
+    };
+    (element, dimensions, output)
 }
 
 struct JsonArrayLayout {
     element: JsonElement,
+    /// Writes an element of a `Text` type, such as an enum, as the text that
+    /// the OUTPUT of its type gives.
+    output: Option<TextOutput>,
     /// The number of array levels, or 0 when the argument's type doesn't say.
     dimensions: usize,
     separator: &'static str,
@@ -2094,7 +2110,13 @@ fn write_json_array_level(
             _ if inner_level => {
                 write_json_array_level(connection, element, layout, ",", level + 1, json)?
             }
-            _ => write_json_element(connection, element, layout.element, json)?,
+            _ => write_json_element(
+                connection,
+                element,
+                layout.element,
+                layout.output.as_ref(),
+                json,
+            )?,
         }
     }
     json.push(']');
@@ -2105,8 +2127,14 @@ fn write_json_element(
     connection: &Connection,
     element: &Value,
     kind: JsonElement,
+    output: Option<&TextOutput>,
     json: &mut String,
 ) -> Result<()> {
+    if let (JsonElement::Text, Some(output), false) = (kind, output, matches!(element, Value::Null))
+    {
+        write_json_string(&output.write(element)?, json);
+        return Ok(());
+    }
     match (kind, element) {
         // A regclass and a regtype are stored as the oid and written as the
         // name, as their output functions write them.
@@ -2151,7 +2179,7 @@ fn write_json_element(
         }
         (JsonElement::Number, Value::Blob(stored)) => {
             let text = turso_core::stored_numeric_text(stored)?;
-            return write_json_element(connection, &Value::build_text(text), kind, json);
+            return write_json_element(connection, &Value::build_text(text), kind, None, json);
         }
         (JsonElement::Float4, Value::Numeric(Numeric::Float(number))) => {
             let text = float4_text(f64::from(*number) as f32);
@@ -2704,7 +2732,7 @@ fn exec_pg_get_expr(args: &[Register]) -> Result<Option<String>> {
 
 /// The error of PostgreSQL for a call with arguments of types that no
 /// function of this name accepts.
-fn undefined_function(name: &str, arg_types: &[&str]) -> LimboError {
+pub(crate) fn undefined_function(name: &str, arg_types: &[&str]) -> LimboError {
     sqlstate_error(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", arg_types.join(", ")),
@@ -3157,6 +3185,7 @@ mod tests {
         let layout = JsonArrayLayout {
             element: JsonElement::Number,
             dimensions: 1,
+            output: None,
             separator: ",",
         };
         let (io, db) = crate::open_database(

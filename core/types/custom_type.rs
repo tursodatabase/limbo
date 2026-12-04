@@ -28,7 +28,45 @@ pub type TextInput = fn(connection: Option<&Arc<Connection>>, text: &str) -> Res
 
 /// A Rust function that writes `value`, a value of a type as it is read, as
 /// the text of that type.
-pub type TextOutput = fn(value: &Value) -> Result<String>;
+pub type TextOutputFn = fn(value: &Value) -> Result<String>;
+
+type TextOutputClosure = dyn Fn(&Value) -> Result<String> + Send + Sync;
+
+/// How a type writes a value as text: its OUTPUT. It can hold data, such as
+/// the labels of an enum type.
+#[derive(Clone)]
+pub struct TextOutput(Arc<TextOutputClosure>);
+
+impl TextOutput {
+    /// An OUTPUT that a Rust function gives.
+    pub fn from_fn(output: TextOutputFn) -> Self {
+        Self(Arc::new(output))
+    }
+
+    /// An OUTPUT that a closure gives.
+    pub fn new(output: impl Fn(&Value) -> Result<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(output))
+    }
+
+    /// The text of `value`, which is not NULL.
+    pub fn write(&self, value: &Value) -> Result<String> {
+        (self.0)(value)
+    }
+}
+
+impl Debug for TextOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextOutput")
+    }
+}
+
+impl PartialEq for TextOutput {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TextOutput {}
 
 /// A Rust function that gives the element of `text` at `subscript`, or None
 /// when the type has no element there.
@@ -310,7 +348,7 @@ impl UserType {
             name: name.to_string(),
             params: vec![ast::TypeParam {
                 name: "value".to_string(),
-                ty: Some("text".to_string()),
+                ty: Some("any".to_string()),
             }],
             base: "integer".to_string(),
             encode: Some(Box::new(super::enum_type::enum_encode(
@@ -318,7 +356,7 @@ impl UserType {
                 &values,
             ))),
             coerce: None,
-            decode: Some(Box::new(super::enum_type::enum_decode(&values))),
+            decode: None,
             operators: Vec::new(),
             default: None,
             ordering: Some(ordering),
@@ -373,8 +411,35 @@ impl Type for UserType {
         self.enum_identity
     }
 
+    fn output(&self) -> Option<TextOutput> {
+        self.enum_values
+            .as_deref()
+            .map(super::enum_type::enum_output)
+    }
+
+    fn representation(&self) -> Representation {
+        if self.enum_values.is_some() {
+            Representation::Encoded
+        } else {
+            Representation::Decoded
+        }
+    }
+
     /// A user type takes a COLLATE when its values are text.
     fn accepts_collate(&self) -> bool {
         self.base.eq_ignore_ascii_case("text")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_output_can_hold_data() {
+        let prefix = "n=".to_string();
+        let output = TextOutput::new(move |value| Ok(std::format!("{prefix}{value}")));
+        assert_eq!(output.write(&Value::from_i64(3)).unwrap(), "n=3");
+        assert_eq!(output.clone(), output);
     }
 }

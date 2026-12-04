@@ -3,7 +3,7 @@
 //!
 //! FIXME(pg-catalog): The rules here hand-code which functions of pg_proc take a numeric or a float, and what PostgreSQL does with such an argument. A lookup of the argument types in pg_proc, with the implicit casts of pg_cast, replaces them.
 
-use crate::error::sqlstate_error;
+use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
@@ -131,7 +131,16 @@ pub(crate) fn choose_function(
         return choose_numeric_call(&name, windowed, args);
     }
     Ok(match name.as_str() {
-        "concat" | "concat_ws" | "format" => cast_numbers_to_text(args, &name),
+        "array_contains" | "array_position" | "array_remove" | "array_append" | "array_prepend"
+        | "array_cat" | "array_contains_all" | "array_overlap" => {
+            let what = if name == "array_contains" {
+                "= ANY and <> ALL"
+            } else {
+                &name
+            };
+            refuse_untyped_next_to_enum(what, &args[..args.len().min(2)], false)?;
+            FunctionChoice::LeftToTheEngine
+        }
         "sum" => aggregate_of_floats(args, None),
         "avg" if windowed => aggregate_of_floats(args, Some("float8")),
         "avg" => match choose_numeric_aggregate(&name, &args) {
@@ -386,4 +395,39 @@ fn refuse_numbers(name: &str, args: &[OperandType]) -> turso_core::LimboError {
         format!("function {name}({}) does not exist", types.join(", ")),
         None,
     )
+}
+
+/// Fails with 0A000 when a string literal or a parameter is next to an enum
+/// array, or, when `arrays_only` is false, next to an enum. PostgreSQL reads it
+/// as the enum, or as an array of the enum, and the engine would compare its
+/// text with the ids that the array holds, or write the text into the array.
+///
+/// FIXME(pg-catalog): PostgreSQL resolves these operators and functions through
+/// pg_operator and pg_proc rows with `anyarray`, `anyelement` and `anyenum`,
+/// and reads an untyped operand as the type that the row gives it, with the
+/// INPUT of the type. `OPERATORS` and `PROCS` have no such rows, and `pg_type`
+/// has no pseudo-types. A resolver that matches those rows, and reads an untyped
+/// operand with the INPUT of the type that it gets, replaces this.
+pub(crate) fn refuse_untyped_next_to_enum(
+    what: &str,
+    operands: &[OperandType],
+    arrays_only: bool,
+) -> Result<()> {
+    let has_enum = operands.iter().any(|operand| {
+        matches!(operand, OperandType::Enum(ty) if !arrays_only || ty.array_dimensions > 0)
+    });
+    let has_untyped = operands.iter().any(|operand| {
+        matches!(
+            operand,
+            OperandType::StringLiteral(_) | OperandType::Untyped
+        )
+    });
+    if has_enum && has_untyped {
+        return Err(sqlstate_error_with_hint(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("{what} of an enum array and a value of unknown type is not supported"),
+            "Cast the value to the enum type or to the enum array type.",
+        ));
+    }
+    Ok(())
 }
