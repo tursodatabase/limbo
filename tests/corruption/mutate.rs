@@ -9,6 +9,64 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::dbfile::{varint9, BtreePage, DbLayout};
 
+/// The number of cases of a seed that use only the first mutation kinds.
+/// These cases keep the mutations that they had before the other kinds were
+/// added, so that the pairs in `CASES_THAT_MUST_NOT_PANIC` stay valid.
+pub const FIRST_GENERATION_CASES: u64 = 150;
+
+/// The changes to the file of one case.
+pub struct Case {
+    pub mutations: Vec<Mutation>,
+    /// Set when the case changed the root page of a B-tree in sqlite_schema
+    /// to the root of a B-tree of the other kind. The case has no other
+    /// mutation, so the file is valid except for this.
+    pub wrong_kind_root: Option<WrongKindRoot>,
+}
+
+impl Case {
+    pub fn generate(layout: &DbLayout, case: u64, rng: &mut ChaCha8Rng) -> Case {
+        let single = |mutation| Case {
+            mutations: vec![mutation],
+            wrong_kind_root: None,
+        };
+        if case < FIRST_GENERATION_CASES {
+            let n = rng.random_range(1..=3);
+            return Case {
+                mutations: (0..n).map(|_| Mutation::generate(layout, rng)).collect(),
+                wrong_kind_root: None,
+            };
+        }
+        // One mutation per case, so that no other change hides the effect of
+        // the new kinds.
+        loop {
+            match rng.random_range(0..10) {
+                0..4 => {
+                    if let Some(m) = self_child(layout, rng) {
+                        return single(m);
+                    }
+                }
+                4..7 => {
+                    if let Some((m, wrong)) = wrong_kind_root(layout, rng) {
+                        return Case {
+                            mutations: vec![m],
+                            wrong_kind_root: Some(wrong),
+                        };
+                    }
+                }
+                _ => return single(Mutation::generate(layout, rng)),
+            }
+        }
+    }
+}
+
+/// A B-tree whose root page in sqlite_schema is the root of a B-tree of the
+/// other kind.
+#[derive(Debug, Clone, Copy)]
+pub struct WrongKindRoot {
+    /// The root page that the changed row had in the valid file.
+    pub original_root: u32,
+}
+
 pub struct Mutation {
     what: String,
     /// (byte offset in the file, bytes to write there)
@@ -347,4 +405,67 @@ fn random_bytes(layout: &DbLayout, rng: &mut ChaCha8Rng) -> Option<Mutation> {
         what: format!("{n} random bytes on page {page}"),
         writes,
     })
+}
+
+/// Sets a child pointer of an interior page to the page itself: the left child
+/// of a cell or the right-most pointer. Each of the four kinds of interior
+/// page (table or index, root or not) has the same probability, if the file
+/// has a page of that kind.
+fn self_child(layout: &DbLayout, rng: &mut ChaCha8Rng) -> Option<Mutation> {
+    let is_index = rng.random_bool(0.5);
+    let is_root = rng.random_bool(0.5);
+    let candidates: Vec<&BtreePage> = layout
+        .interior
+        .iter()
+        .filter(|p| p.is_index() == is_index && p.is_root() == is_root)
+        .collect();
+    let page = *candidates.choose(rng)?;
+    let (at, which) = if rng.random_bool(0.25) {
+        (page.header + 8, "right-most pointer".to_string())
+    } else {
+        let k = rng.random_range(0..page.cells.len().min(3));
+        (page.cells[k], format!("left child of cell {k}"))
+    };
+    Some(Mutation {
+        what: format!(
+            "{which} of {} {} interior page {} := the page itself",
+            if is_root { "root" } else { "non-root" },
+            if is_index { "index" } else { "table" },
+            page.page
+        ),
+        writes: vec![u32_write(at, page.page)],
+    })
+}
+
+/// Changes the `rootpage` of a table or index in sqlite_schema to the root of
+/// a B-tree of the other kind.
+fn wrong_kind_root(layout: &DbLayout, rng: &mut ChaCha8Rng) -> Option<(Mutation, WrongKindRoot)> {
+    let entry = layout.schema.choose(rng)?;
+    let other: Vec<_> = layout
+        .schema
+        .iter()
+        .filter(|e| e.is_index != entry.is_index)
+        .collect();
+    let target = *other.choose(rng)?;
+    let bytes = (target.root as u64).to_be_bytes();
+    // The value is signed: the first byte must not have the sign bit.
+    let start = 8 - entry.root_width;
+    if bytes[..start].iter().any(|&b| b != 0) || bytes[start] & 0x80 != 0 {
+        return None;
+    }
+    let m = Mutation {
+        what: format!(
+            "rootpage of {} {} in sqlite_schema := the root of {} {} ({})",
+            if entry.is_index { "index" } else { "table" },
+            entry.name,
+            if target.is_index { "index" } else { "table" },
+            target.name,
+            target.root
+        ),
+        writes: vec![(entry.root_offset, bytes[start..].to_vec())],
+    };
+    let wrong = WrongKindRoot {
+        original_root: entry.root,
+    };
+    Some((m, wrong))
 }

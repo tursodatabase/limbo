@@ -91,10 +91,34 @@ pub struct BtreePage {
     pub cells: Vec<usize>,
 }
 
+/// A row of sqlite_schema that has a B-tree.
+#[derive(Debug, Clone)]
+pub struct SchemaEntry {
+    pub name: String,
+    pub is_index: bool,
+    pub root: u32,
+    /// Byte offset in the file of the `rootpage` value of the record.
+    pub root_offset: usize,
+    /// The number of bytes of the `rootpage` value: a big-endian signed integer.
+    pub root_width: usize,
+}
+
+impl BtreePage {
+    pub fn is_index(&self) -> bool {
+        matches!(self.page_type, 0x02 | 0x0a)
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.ancestors.is_empty()
+    }
+}
+
 pub struct DbLayout {
     pub page_size: usize,
     pub page_count: u32,
     pub roots: Vec<u32>,
+    /// The rows of sqlite_schema that have a B-tree, in the order of `roots[1..]`.
+    pub schema: Vec<SchemaEntry>,
     pub interior: Vec<BtreePage>,
     pub leaves: Vec<BtreePage>,
     /// Each child pointer of each interior page, including the right-most
@@ -126,6 +150,7 @@ impl DbLayout {
             page_size,
             page_count,
             roots: vec![1],
+            schema: vec![],
             interior: vec![],
             leaves: vec![],
             child_ptrs: vec![],
@@ -144,7 +169,8 @@ impl DbLayout {
             let root = layout.roots[i];
             layout.walk_tree(bytes, usable, root, &mut seen);
             if root == 1 {
-                layout.roots.extend(schema_roots(bytes, usable, &layout));
+                layout.schema = schema_entries(bytes, usable, &layout);
+                layout.roots.extend(layout.schema.iter().map(|e| e.root));
             }
             i += 1;
         }
@@ -265,10 +291,10 @@ impl DbLayout {
     }
 }
 
-/// The root pages that the rows of sqlite_schema name. The rows are short, so
+/// The rows of sqlite_schema that name a root page. The rows are short, so
 /// they have no overflow pages.
-fn schema_roots(bytes: &[u8], usable: usize, layout: &DbLayout) -> Vec<u32> {
-    let mut roots = vec![];
+fn schema_entries(bytes: &[u8], usable: usize, layout: &DbLayout) -> Vec<SchemaEntry> {
+    let mut entries = vec![];
     for leaf in layout.leaves.iter().filter(|p| p.root == 1) {
         for &cell in &leaf.cells {
             let (payload, n1) = read_varint(&bytes[cell..]);
@@ -277,27 +303,34 @@ fn schema_roots(bytes: &[u8], usable: usize, layout: &DbLayout) -> Vec<u32> {
                 local_payload(usable, 0x0d, payload as usize),
                 payload as usize
             );
-            let record = &bytes[cell + n1 + n2..cell + n1 + n2 + payload as usize];
+            let record_start = cell + n1 + n2;
+            let record = &bytes[record_start..record_start + payload as usize];
             // Columns: type, name, tbl_name, rootpage, sql.
             let (header_len, mut h) = read_varint(record);
             let mut body = header_len as usize;
-            for column in 0..4 {
+            let mut columns = vec![];
+            for _ in 0..4 {
                 let (serial, n) = read_varint(&record[h..]);
                 h += n;
                 let len = serial_type_len(serial);
-                if column == 3 {
-                    let value = record[body..body + len]
-                        .iter()
-                        .fold(0u64, |acc, b| (acc << 8) | *b as u64);
-                    if value != 0 {
-                        roots.push(value as u32);
-                    }
-                }
+                columns.push(&record[body..body + len]);
                 body += len;
+            }
+            let root = columns[3]
+                .iter()
+                .fold(0u64, |acc, b| (acc << 8) | *b as u64);
+            if root != 0 {
+                entries.push(SchemaEntry {
+                    name: String::from_utf8_lossy(columns[1]).into_owned(),
+                    is_index: columns[0] == b"index",
+                    root: root as u32,
+                    root_offset: record_start + body - columns[3].len(),
+                    root_width: columns[3].len(),
+                });
             }
         }
     }
-    roots
+    entries
 }
 
 fn serial_type_len(serial: u64) -> usize {

@@ -9,14 +9,29 @@
 //!
 //! - run for longer than `OP_TIMEOUT`,
 //! - step more than `MAX_STEPS` times,
-//! - allocate more than `MEMORY_BUDGET` bytes that it does not free.
+//! - allocate more than `MEMORY_BUDGET` bytes that it does not free,
+//! - return rows from a B-tree whose root page is a page of the other kind
+//!   (a table root that is an index page, or the reverse). SQLite returns
+//!   "database disk image is malformed" for these statements.
+//!
+//! Run the test in the debug and the release profile. Some checks of the
+//! B-tree code are `debug_assert!`, so some panics occur only in one profile:
+//!
+//! ```text
+//! cargo test -p core_tester --test corruption_tests btree_operations -- --nocapture
+//! cargo test --release -p core_tester --test corruption_tests btree_operations -- --nocapture
+//! ```
+//!
+//! Cases below `mutate::FIRST_GENERATION_CASES` change 1 to 3 places of the
+//! file. The next cases change one place, mostly a child pointer to its own
+//! page or the root page of a B-tree in sqlite_schema.
 //!
 //! This target has its own binary because it installs a `#[global_allocator]`
 //! that counts the bytes each thread allocates.
 //!
 //! Environment variables:
 //!
-//! - `CORRUPTION_SEED`: the seed of the run. The default is a random seed.
+//! - `CORRUPTION_SEED`: the seed of the run. The default is `DEFAULT_SEED`.
 //! - `CORRUPTION_CASES`: the number of cases. The default is `DEFAULT_CASES`.
 //! - `CORRUPTION_CASE`: run only this case of the seed.
 
@@ -31,15 +46,18 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rand::{Rng, SeedableRng};
+use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use turso_core::{ConnectOpts, Database, OpenFlags, SessionRole, StepResult};
+use turso_core::{ConnectOpts, Database, OpenFlags, Row, SessionRole, StepResult};
 use turso_sqlite::SqliteDialect;
 
 use crate::dbfile::DbLayout;
-use crate::mutate::Mutation;
+use crate::mutate::{Case, WrongKindRoot};
 
-const DEFAULT_CASES: u64 = 150;
+/// CI runs this seed, so that a test run does not fail because a random seed
+/// found a new panic. To look for new failures, set `CORRUPTION_SEED`.
+const DEFAULT_SEED: u64 = 1;
+const DEFAULT_CASES: u64 = 300;
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STEPS: u64 = 1_000_000;
 /// The test databases are smaller than 1 MiB. An operation that needs more
@@ -189,11 +207,21 @@ const OPS: &[&str] = &[
     "SELECT c FROM t1 WHERE c = 'c-0123'",
     "SELECT count(*) FROM t2",
     "SELECT x, length(y) FROM t2 ORDER BY x DESC",
-    "SELECT * FROM t2 WHERE x = 'key-0042-0042-0042-0042'",
+    "SELECT * FROM t2 WHERE x >= 'key-0042' AND x < 'key-0043'",
     "SELECT count(*) FROM t3",
+    "SELECT count(*) FROM t2 WHERE x > 'key-0050'",
+    "SELECT max(x) FROM t2",
+    "SELECT q FROM t3 WHERE q >= 'q-000400' ORDER BY q DESC",
+    "SELECT * FROM t3 WHERE q = 'q-000500'",
+    "SELECT DISTINCT c FROM t1",
+    "SELECT max(a) FROM t1",
     "INSERT INTO t1(b, c) VALUES (randomblob(3000), 'new')",
     "INSERT INTO t1(b, c) SELECT b, c || '-copy' FROM t1 WHERE a % 9 = 0",
     "INSERT INTO t2 VALUES ('key-zzzz-zzzz-zzzz-zzzz-zzzz-zzzz-zzzz-zzzz', randomblob(2000))",
+    // Each new key is next to an old key, so the inserts balance index pages
+    // at all places of the B-tree.
+    "INSERT INTO t2 SELECT x || ' ', zeroblob(10) FROM t2",
+    "INSERT INTO t3 SELECT p + 5000, q || ' ' FROM t3",
     "UPDATE t1 SET b = randomblob(1500) WHERE a % 7 = 0",
     "UPDATE t2 SET y = zeroblob(10) WHERE x < 'key-0100'",
     "DELETE FROM t1 WHERE a % 5 = 0",
@@ -210,6 +238,12 @@ const OPS: &[&str] = &[
 enum OpFailure {
     Steps,
     Memory,
+    /// The statement read a B-tree whose root page is of the other kind and
+    /// did not return an error.
+    ReadWrongKindRoot,
+    /// `PRAGMA integrity_check` returned "ok" for a B-tree whose root page is
+    /// of the other kind.
+    IntegrityOkOnWrongKindRoot,
 }
 
 #[derive(Debug)]
@@ -228,9 +262,13 @@ enum Event {
     Done { panicked: Option<&'static str> },
 }
 
-/// Steps the statement to the end. Returns `Err` if it steps more than
-/// `MAX_STEPS` times, else the error of the statement, if any.
-fn drain(stmt: &mut turso_core::Statement) -> Result<Option<String>, u64> {
+/// Steps the statement to the end and calls `on_row` for each row. Returns
+/// `Err` if it steps more than `MAX_STEPS` times, else the error of the
+/// statement, if any.
+fn drain(
+    stmt: &mut turso_core::Statement,
+    on_row: &mut dyn FnMut(&Row),
+) -> Result<Option<String>, u64> {
     let mut steps = 0u64;
     loop {
         steps += 1;
@@ -243,7 +281,8 @@ fn drain(stmt: &mut turso_core::Statement) -> Result<Option<String>, u64> {
                     return Ok(Some(e.to_string()));
                 }
             }
-            Ok(StepResult::Row | StepResult::Yield | StepResult::Sleep { .. }) => {}
+            Ok(StepResult::Row) => on_row(stmt.row().unwrap()),
+            Ok(StepResult::Yield | StepResult::Sleep { .. }) => {}
             Ok(StepResult::Done) => return Ok(None),
             Ok(r @ (StepResult::Interrupt | StepResult::Busy)) => {
                 return Ok(Some(format!("{r:?}")))
@@ -277,7 +316,7 @@ fn check_workload_on_valid_file(path: &std::path::Path) {
         let mut stmt = conn
             .prepare(*op)
             .unwrap_or_else(|e| panic!("`{op}` on the valid file: {e}"));
-        match drain(&mut stmt) {
+        match drain(&mut stmt, &mut |_| {}) {
             Ok(None) => {}
             Ok(Some(e)) => panic!("`{op}` on the valid file: {e}"),
             Err(steps) => panic!("`{op}` on the valid file: more than {steps} steps"),
@@ -285,12 +324,86 @@ fn check_workload_on_valid_file(path: &std::path::Path) {
     }
 }
 
+/// What the valid file tells about a statement of `OPS`, for the cases that
+/// change a root page to a root of the other kind.
+#[derive(Debug, Clone)]
+enum WrongKindCheck {
+    /// The result of the statement is not known. Either it is a PRAGMA, or it
+    /// comes after a statement that changes the schema or frees pages: a page
+    /// of the changed B-tree can then be a page of a new B-tree.
+    Unknown,
+    /// `PRAGMA integrity_check`: it must not return "ok".
+    Integrity,
+    /// The root pages that the statement opens a cursor on, in the plan for
+    /// the valid file. The plan for the changed file is the same, because
+    /// only a root page number changed.
+    Opens {
+        /// The statement always reads these B-trees.
+        always: Vec<u32>,
+        /// The statement reads these B-trees only to get the columns of a
+        /// row that an index seek found (`DeferredSeek`). If the seek finds
+        /// no row, the statement does not read them. SQLite does the same.
+        for_rows: Vec<u32>,
+    },
+}
+
+/// Prepares each statement of `OPS` with `EXPLAIN` on the valid file at
+/// `path`, which no statement has changed.
+fn wrong_kind_checks(path: &std::path::Path) -> Vec<WrongKindCheck> {
+    let (_db, conn) = open(path).unwrap();
+    let mut schema_changed = false;
+    OPS.iter()
+        .map(|op| {
+            schema_changed |= ["CREATE", "DROP", "VACUUM"]
+                .iter()
+                .any(|k| op.starts_with(k));
+            if schema_changed {
+                return WrongKindCheck::Unknown;
+            }
+            if *op == "PRAGMA integrity_check" {
+                return WrongKindCheck::Integrity;
+            }
+            if op.starts_with("PRAGMA") {
+                // `quick_check` opens each B-tree, but it reports a problem
+                // as a row, not as an error. SQLite's `quick_check` does
+                // not compare a table with its indexes, so it can return
+                // "ok" for this file.
+                return WrongKindCheck::Unknown;
+            }
+            let mut stmt = conn.prepare(format!("EXPLAIN {op}")).unwrap();
+            // Cursor number to root page, and the cursors of DeferredSeek.
+            let mut roots = BTreeMap::new();
+            let mut deferred = vec![];
+            let result = drain(&mut stmt, &mut |row| {
+                let p = |i| row.get_value(i).as_int().unwrap();
+                match row.get_value(1).to_text().unwrap_or("") {
+                    "OpenRead" | "OpenWrite" => {
+                        roots.insert(p(2), p(3) as u32);
+                    }
+                    "DeferredSeek" => deferred.push(p(3)),
+                    _ => {}
+                }
+            });
+            assert_eq!(result, Ok(None), "EXPLAIN {op}");
+            assert!(!roots.is_empty(), "{op}");
+            let (for_rows, always): (Vec<_>, Vec<_>) =
+                roots.into_iter().partition(|(c, _)| deferred.contains(c));
+            WrongKindCheck::Opens {
+                always: always.into_iter().map(|(_, r)| r).collect(),
+                for_rows: for_rows.into_iter().map(|(_, r)| r).collect(),
+            }
+        })
+        .collect()
+}
+
 /// Opens the corrupt file and runs `OPS`. An error from opening the file or
-/// from a statement is a valid result.
+/// from a statement is a valid result, except for a statement that reads the
+/// B-tree of `wrong_kind_root`: it must return an error.
 fn run_case(
     path: &std::path::Path,
     case: u64,
     mutations: &str,
+    wrong_kind_root: Option<(WrongKindRoot, &[WrongKindCheck])>,
     tx: &mpsc::Sender<Event>,
 ) -> Result<(), ()> {
     let fail = |op, kind| {
@@ -302,7 +415,8 @@ fn run_case(
         }));
     };
     let mut handles = None;
-    for op in OPS {
+    for (i, op) in OPS.iter().enumerate() {
+        let check = wrong_kind_root.map(|(wrong, checks)| (wrong, &checks[i]));
         if handles.is_none() {
             // Open the file again after a panic, so that a panic in one
             // statement does not stop the test of the next statements.
@@ -327,10 +441,20 @@ fn run_case(
         let (_, conn) = handles.as_ref().unwrap();
         let _ = tx.send(Event::Start(op));
         let label = format!("case {case} [{mutations}] `{op}`");
+        // Only the output of integrity_check is checked. Other statements can
+        // return many rows.
+        let keep_rows = matches!(check, Some((_, WrongKindCheck::Integrity)));
+        let mut first_column = vec![];
+        let mut rows = 0u64;
         let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
             with_memory_budget(&label, || match conn.prepare(*op) {
-                Ok(mut stmt) => drain(&mut stmt),
-                Err(_) => Ok(None),
+                Ok(mut stmt) => drain(&mut stmt, &mut |row| {
+                    rows += 1;
+                    if keep_rows {
+                        first_column.push(row.get_value(0).to_string());
+                    }
+                }),
+                Err(e) => Ok(Some(e.to_string())),
             })
         }));
         match run {
@@ -342,7 +466,21 @@ fn run_case(
                 fail(op, OpFailure::Steps);
                 return Err(());
             }
-            Ok((Ok(_), false)) => {}
+            Ok((Ok(error), false)) => match check {
+                Some((wrong, WrongKindCheck::Opens { always, for_rows }))
+                    if error.is_none()
+                        && (always.contains(&wrong.original_root)
+                            || (rows > 0 && for_rows.contains(&wrong.original_root))) =>
+                {
+                    fail(op, OpFailure::ReadWrongKindRoot);
+                    return Err(());
+                }
+                Some((_, WrongKindCheck::Integrity)) if first_column == ["ok"] => {
+                    fail(op, OpFailure::IntegrityOkOnWrongKindRoot);
+                    return Err(());
+                }
+                _ => {}
+            },
             Err(_) => {
                 let _ = tx.send(Event::Panicked(op));
                 // Dropping the handles can panic again.
@@ -363,14 +501,18 @@ fn env_u64(name: &str) -> Option<u64> {
 
 #[test]
 fn btree_operations_on_corrupt_file_terminate_with_bounded_memory() {
-    let seed = env_u64("CORRUPTION_SEED").unwrap_or_else(|| rand::rng().random());
+    let seed = env_u64("CORRUPTION_SEED").unwrap_or(DEFAULT_SEED);
     let cases = env_u64("CORRUPTION_CASES").unwrap_or(DEFAULT_CASES);
-    let only_case = env_u64("CORRUPTION_CASE");
     eprintln!("CORRUPTION_SEED={seed} CORRUPTION_CASES={cases}");
-    let result = sweep(seed, cases, only_case);
+    let cases: Vec<u64> = match env_u64("CORRUPTION_CASE") {
+        Some(case) => vec![case],
+        None => (0..cases).collect(),
+    };
+    let result = sweep(seed, &cases);
     if !result.failures.is_empty() {
         let mut msg = format!(
-            "CORRUPTION_SEED={seed}: {} cases did not terminate or used too much memory:\n",
+            "CORRUPTION_SEED={seed}: {} cases did not terminate, used too much memory or \
+             returned rows from a B-tree of the wrong kind:\n",
             result.failures.len()
         );
         for f in &result.failures {
@@ -385,124 +527,65 @@ fn btree_operations_on_corrupt_file_terminate_with_bounded_memory() {
 
 /// Cases that panicked before a fix. Each fix of a panic on a corrupt file
 /// adds the `(CORRUPTION_SEED, CORRUPTION_CASE)` that found it.
-const CASES_THAT_MUST_NOT_PANIC: &[(u64, u64)] = &[
-    (1, 5),
-    (1, 10),
-    (1, 47),
-    (1, 72),
-    (1, 77),
-    (1, 79),
-    (1, 90),
-    (1, 93),
-    (1, 108),
-    (1, 109),
-    (1, 117),
-    (1, 118),
-    (1, 148),
-    (2, 2),
-    (2, 17),
-    (2, 24),
-    (2, 31),
-    (2, 41),
-    (2, 50),
-    (2, 57),
-    (2, 63),
-    (2, 78),
-    (2, 80),
-    (2, 88),
-    (2, 93),
-    (2, 97),
-    (2, 107),
-    (2, 125),
-    (2, 135),
-    (2, 136),
-    (2, 144),
-    (2, 148),
-    (3, 0),
-    (3, 3),
-    (3, 4),
-    (3, 13),
-    (3, 15),
-    (3, 16),
-    (3, 17),
-    (3, 46),
-    (3, 48),
-    (3, 51),
-    (3, 69),
-    (3, 78),
-    (3, 81),
-    (3, 89),
-    (3, 96),
-    (3, 108),
-    (3, 111),
-    (3, 132),
-    (4, 1),
-    (4, 14),
-    (4, 28),
-    (4, 73),
-    (4, 92),
-    (4, 109),
-    (4, 119),
-    (4, 134),
-    (4, 137),
-    (4, 138),
-    (4, 140),
-    (4, 142),
-    (4, 143),
-    (5, 40),
-    (5, 82),
-    (5, 133),
-    (6, 1),
-    (6, 4),
-    (6, 5),
-    (6, 18),
-    (6, 23),
-    (6, 39),
-    (6, 41),
-    (6, 56),
-    (6, 63),
-    (6, 80),
-    (6, 100),
-    (6, 111),
-    (6, 130),
-    (7, 7),
-    (7, 23),
-    (7, 54),
-    (7, 70),
-    (7, 77),
-    (7, 97),
-    (7, 103),
-    (7, 115),
-    (7, 144),
-    (8, 1),
-    (8, 16),
-    (8, 18),
-    (8, 21),
-    (8, 32),
-    (8, 38),
-    (8, 43),
-    (8, 45),
-    (8, 49),
-    (8, 51),
-    (8, 56),
-    (8, 68),
-    (8, 81),
-    (8, 91),
-    (8, 126),
+const CASES_THAT_MUST_NOT_PANIC: &[(u64, &[u64])] = &[
+    (
+        1,
+        &[
+            5, 10, 27, 47, 72, 77, 79, 90, 93, 108, 109, 117, 118, 148, 150, 167,
+        ],
+    ),
+    (
+        2,
+        &[
+            2, 17, 24, 31, 41, 50, 57, 63, 78, 80, 88, 93, 97, 107, 125, 127, 135, 136, 144, 148,
+            151, 167,
+        ],
+    ),
+    (
+        3,
+        &[
+            0, 3, 4, 13, 15, 16, 17, 46, 48, 51, 69, 78, 81, 89, 94, 96, 108, 111, 132, 188,
+        ],
+    ),
+    (
+        4,
+        &[
+            1, 14, 28, 73, 92, 109, 119, 134, 137, 138, 140, 142, 143, 276, 302,
+        ],
+    ),
+    (5, &[27, 40, 82, 133, 159, 176]),
+    (6, &[1, 4, 5, 11, 18, 23, 39, 41, 56, 63, 80, 100, 111, 130]),
+    (7, &[7, 23, 30, 54, 70, 77, 97, 103, 115, 144]),
+    (
+        8,
+        &[
+            1, 13, 16, 18, 21, 32, 38, 43, 45, 49, 51, 56, 68, 81, 91, 126,
+        ],
+    ),
+    (9, &[32]),
+    (11, &[197]),
+    (14, &[102]),
+    (15, &[96]),
+    (17, &[31]),
+    (18, &[92]),
+    (20, &[88, 97]),
+    (21, &[102]),
+    (24, &[121]),
 ];
 
 #[test]
 fn fixed_corruption_cases_do_not_panic() {
     let mut panicked = Vec::new();
-    for &(seed, case) in CASES_THAT_MUST_NOT_PANIC {
-        let result = sweep(seed, case + 1, Some(case));
+    for &(seed, cases) in CASES_THAT_MUST_NOT_PANIC {
+        let result = sweep(seed, cases);
         assert!(
             result.failures.is_empty(),
-            "CORRUPTION_SEED={seed} CORRUPTION_CASE={case}"
+            "CORRUPTION_SEED={seed}: {:?}",
+            result.failures
         );
-        for cause in result.panic_causes.keys() {
+        for (cause, (_, first_case)) in &result.panic_causes {
             panicked.push(format!(
-                "CORRUPTION_SEED={seed} CORRUPTION_CASE={case}: {cause}"
+                "CORRUPTION_SEED={seed} CORRUPTION_CASE={first_case}: {cause}"
             ));
         }
     }
@@ -519,9 +602,8 @@ struct SweepResult {
 /// The panic hook is global to the process, so only one sweep runs at a time.
 static SWEEP_LOCK: Mutex<()> = Mutex::new(());
 
-/// Runs cases `0..cases` of `seed`, or only `only_case`. Panics when a
-/// statement does not finish in time.
-fn sweep(seed: u64, cases: u64, only_case: Option<u64>) -> SweepResult {
+/// Runs `cases` of `seed`. Panics when a statement does not finish in time.
+fn sweep(seed: u64, cases: &[u64]) -> SweepResult {
     let _serial = SWEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::TempDir::new().unwrap();
     let base_path = tmp.path().join("base.db");
@@ -532,10 +614,25 @@ fn sweep(seed: u64, cases: u64, only_case: Option<u64>) -> SweepResult {
     let control_path = tmp.path().join("control.db");
     std::fs::write(&control_path, &base).unwrap();
     check_workload_on_valid_file(&control_path);
+    let plan_path = tmp.path().join("plan.db");
+    std::fs::write(&plan_path, &base).unwrap();
+    let checks = Arc::new(wrong_kind_checks(&plan_path));
+    let interior_count = |is_index: bool, is_root: bool| {
+        layout
+            .interior
+            .iter()
+            .filter(|p| p.is_index() == is_index && p.is_root() == is_root)
+            .count()
+    };
     eprintln!(
-        "base database: {} pages, {} interior, {} leaf, {} overflow, {} freelist",
+        "base database: {} pages, {} interior (table root/non-root {}/{}, index root/non-root \
+         {}/{}), {} leaf, {} overflow, {} freelist",
         layout.page_count,
         layout.interior.len(),
+        interior_count(false, true),
+        interior_count(false, false),
+        interior_count(true, true),
+        interior_count(true, false),
         layout.leaves.len(),
         layout.overflow_pages().count(),
         layout.freelist.len()
@@ -593,16 +690,13 @@ fn sweep(seed: u64, cases: u64, only_case: Option<u64>) -> SweepResult {
 
     let mut failures = Vec::new();
     let mut panics = Vec::new();
-    for case in 0..cases {
-        if only_case.is_some_and(|c| c != case) {
-            continue;
-        }
+    for &case in cases {
         let mut case_rng =
             ChaCha8Rng::seed_from_u64(seed ^ case.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let n = case_rng.random_range(1..=3);
-        let mutations: Vec<Mutation> = (0..n)
-            .map(|_| Mutation::generate(&layout, &mut case_rng))
-            .collect();
+        let Case {
+            mutations,
+            wrong_kind_root,
+        } = Case::generate(&layout, case, &mut case_rng);
         let mut bytes = base.clone();
         for m in &mutations {
             m.apply(&layout, &mut bytes);
@@ -618,12 +712,14 @@ fn sweep(seed: u64, cases: u64, only_case: Option<u64>) -> SweepResult {
         let (tx, rx) = mpsc::channel();
         let thread_desc = desc.clone();
         let thread_path = path.clone();
+        let thread_checks = checks.clone();
         std::thread::Builder::new()
             .name(format!("corruption-case-{case}"))
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    run_case(&thread_path, case, &thread_desc, &tx)
+                    let wrong_kind_root = wrong_kind_root.map(|w| (w, thread_checks.as_slice()));
+                    run_case(&thread_path, case, &thread_desc, wrong_kind_root, &tx)
                 }));
                 let panicked = match result {
                     Ok(_) => None,
@@ -641,11 +737,11 @@ fn sweep(seed: u64, cases: u64, only_case: Option<u64>) -> SweepResult {
                     current_op = op;
                     last_event = Instant::now();
                 }
-                Ok(Event::Panicked(op)) => panics.push((case, op)),
+                Ok(Event::Panicked(op)) => panics.push((case, op, desc.clone())),
                 Ok(Event::Failed(f)) => failures.push(f),
                 Ok(Event::Done { panicked }) => {
                     if panicked.is_some() {
-                        panics.push((case, current_op));
+                        panics.push((case, current_op, desc.clone()));
                     }
                     break;
                 }
@@ -667,12 +763,12 @@ fn sweep(seed: u64, cases: u64, only_case: Option<u64>) -> SweepResult {
 
     eprintln!(
         "{} cases, {} with a panic (allowed), {} failures",
-        if only_case.is_some() { 1 } else { cases },
+        cases.len(),
         panics.len(),
         failures.len()
     );
-    for (case, op) in &panics {
-        eprintln!("  panic: case {case} in `{op}`");
+    for (case, op, desc) in &panics {
+        eprintln!("  panic: case {case} in `{op}` after: {desc}");
     }
     for (cause, (count, first_case)) in panic_causes.lock().unwrap().iter() {
         eprintln!("  {count:>4} x (first CORRUPTION_CASE={first_case}) {cause}");
