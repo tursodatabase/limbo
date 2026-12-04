@@ -2410,11 +2410,39 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
         })
         .sum();
 
-    let group_by_instructions = select.group_by.is_some() as usize * 10;
-    let order_by_instructions = !select.order_by.is_empty() as usize * 10;
+    let group_by_instructions = select
+        .group_by
+        .as_ref()
+        .map_or(0, |group_by| 10 + 3 * group_by.exprs.len());
+    let order_by_instructions = if select.order_by.is_empty() {
+        0
+    } else {
+        10 + 3 * select.order_by.len()
+    };
     let condition_instructions = select.where_clause.len() * 3;
+    // Each result column computes its value, and each aggregate has its
+    // arguments, its step and its final value.
+    let result_column_instructions = 3 * select.result_columns.len();
+    let aggregate_instructions = 5 * select.aggregates.len();
+    // The subqueries outside the FROM clause are coded in the same program.
+    let subquery_instructions: usize = select
+        .non_from_clause_subqueries
+        .iter()
+        .map(|subquery| match &subquery.state {
+            SubqueryState::Unevaluated { plan: Some(plan) } => {
+                10 + estimate_num_instructions_for_plan(plan)
+            }
+            _ => 0,
+        })
+        .sum();
 
-    20 + table_instructions + group_by_instructions + order_by_instructions + condition_instructions
+    20 + table_instructions
+        + group_by_instructions
+        + order_by_instructions
+        + condition_instructions
+        + result_column_instructions
+        + aggregate_instructions
+        + subquery_instructions
 }
 
 /// Estimates jump labels needed to emit a query plan.
