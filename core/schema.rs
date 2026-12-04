@@ -5057,6 +5057,65 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> Result<Vec<ResolvedFkRef>> {
+        self.fks_referencing(
+            namespace,
+            table_name,
+            |child_namespace, fk, child, parent| {
+                self.resolve_fk(
+                    child_namespace,
+                    fk,
+                    child,
+                    parent,
+                    /*require_unique=*/ false,
+                )
+                .map(Some)
+            },
+        )
+    }
+
+    /// The foreign keys that reference `table_name`, for the DELETE of its
+    /// rows that DROP TABLE runs. Like SQLite, that DELETE ignores a key that
+    /// has a mismatch, which is a key that does not resolve or whose parent
+    /// key has no UNIQUE index. Other statements fail on such a key.
+    pub fn resolved_fks_referencing_dropped_table(
+        &self,
+        namespace: NamespaceId,
+        table_name: &str,
+    ) -> Result<Vec<ResolvedFkRef>> {
+        self.fks_referencing(
+            namespace,
+            table_name,
+            |child_namespace, fk, child, parent| {
+                match self.resolve_fk(
+                    child_namespace,
+                    fk,
+                    child,
+                    parent,
+                    /*require_unique=*/ true,
+                ) {
+                    Ok(fk_ref) => Ok(Some(fk_ref)),
+                    Err(LimboError::ForeignKeyConstraint(_)) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            },
+        )
+    }
+
+    /// Collects what `resolve` returns for each foreign key whose parent is
+    /// `table_name`. `resolve` gets the namespace of the child table, the
+    /// key, the child table and the parent table, and returns `None` to leave
+    /// the key out.
+    fn fks_referencing(
+        &self,
+        namespace: NamespaceId,
+        table_name: &str,
+        mut resolve: impl FnMut(
+            NamespaceId,
+            &Arc<ForeignKey>,
+            &Arc<BTreeTable>,
+            &Arc<BTreeTable>,
+        ) -> Result<Option<ResolvedFkRef>>,
+    ) -> Result<Vec<ResolvedFkRef>> {
         let target = normalize_ident(table_name);
         let parent_tbl = self
             .get_btree_table(namespace, &target)
@@ -5074,13 +5133,9 @@ impl Schema {
                     {
                         continue;
                     }
-                    out.try_push(self.resolve_fk(
-                        *child_namespace,
-                        fk,
-                        &child,
-                        &parent_tbl,
-                        /*require_unique=*/ false,
-                    )?)?;
+                    if let Some(fk_ref) = resolve(*child_namespace, fk, &child, &parent_tbl)? {
+                        out.try_push(fk_ref)?;
+                    }
                 }
             }
         }
