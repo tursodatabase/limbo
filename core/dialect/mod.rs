@@ -20,6 +20,7 @@
 #[cfg(test)]
 pub(crate) mod cannot_parse;
 pub mod catalog;
+mod checks;
 
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
@@ -33,6 +34,7 @@ pub use catalog::{
     DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
     RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
+pub use checks::DialectChecks;
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
@@ -452,6 +454,10 @@ pub trait Dialect: Send + Sync + 'static {
         &SqliteCatalog
     }
 
+    /// The decisions of the dialect to accept or refuse a statement. A
+    /// dialect that implements [DialectChecks] itself returns `self`.
+    fn checks(&self) -> &dyn DialectChecks;
+
     /// The id of the role named `name`, case-sensitively, when the dialect
     /// stores roles. A dialect without roles has none, so a connection can
     /// run only as the superuser.
@@ -549,22 +555,6 @@ pub trait Dialect: Send + Sync + 'static {
     ) -> &'a [RowPolicy] {
         let _ = (schema, namespace, name);
         &[]
-    }
-
-    /// Checks whether this dialect permits ATTACH and DETACH.
-    fn validate_attach(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Whether `PRAGMA capture_data_changes_conn` may create its change
-    /// tables in a database of this dialect.
-    ///
-    /// The PostgreSQL frontend refuses it: CDC tables are created at run
-    /// time, outside the DDL that maintains the dialect's schema state, so
-    /// the PostgreSQL frontend would have relations missing from its
-    /// relation catalog.
-    fn supports_capture_data_changes(&self) -> bool {
-        true
     }
 
     /// The namespaces of a database that has never created or dropped one.
@@ -817,21 +807,6 @@ pub trait Dialect: Send + Sync + 'static {
     fn ctas_declares_registered_types(&self) -> bool {
         false
     }
-
-    /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
-    /// before the table is created. `type_name` is the custom type of the
-    /// column, or `None` when its type is not known at that point.
-    ///
-    /// The new table types its columns with SQLite declared types, so a column
-    /// of a custom type would become a plain column that compares and accepts
-    /// values differently. SQLite has no custom types and accepts every
-    /// column. PostgreSQL refuses the statement, which PostgreSQL itself
-    /// executes with the type kept.
-    fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
-        let _ = (column, type_name);
-        Ok(())
-    }
-
     /// Appends a blob element of an array to the array's text, as in
     /// `{"X'6162'"}`.
     ///
@@ -912,17 +887,6 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
-    /// Called when a string literal that nothing read is compared with a value
-    /// of a registered type that is stored as a blob and converts no operand.
-    /// The engine compares the literal as written, which is text, and a blob
-    /// is never equal to text, so the comparison is false for every row. A
-    /// dialect may refuse it. A string literal in a statement is read by
-    /// [Dialect::choose_operator] before this, so this is reached only for an
-    /// expression that is compiled without that step.
-    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
     /// Chooses the `=` of `x IN (a, b, ...)` for the values that read no
     /// column, when the dialect picks one type for `x` and all of them at
     /// once. `operands` gives the types of `x` and then of each value, and is
@@ -971,18 +935,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// and has generated columns.
     fn converts_values_before_not_null(&self) -> bool {
         false
-    }
-
-    /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `source` gives the type of the
-    /// DEFAULT.
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-    ) -> Result<()> {
-        Ok(())
     }
 }
 

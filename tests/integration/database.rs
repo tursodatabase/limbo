@@ -1102,6 +1102,9 @@ fn test_errors_on_zero_divisor_dialect() {
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
         }
+        fn checks(&self) -> &dyn turso_core::DialectChecks {
+            &SqliteDialect
+        }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
             SqliteDialect.parse(sql)
         }

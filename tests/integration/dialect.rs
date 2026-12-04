@@ -86,6 +86,10 @@ impl Dialect for TestDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         self.statement_parse_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(sql) = sql.strip_prefix("test: ") {
@@ -191,6 +195,10 @@ impl Dialect for StrictTestDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -583,6 +591,10 @@ impl Dialect for NoFunctionsDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -650,6 +662,10 @@ impl Dialect for ShoutingUpperDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -757,6 +773,10 @@ impl Dialect for NoMinusForTextDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -1555,6 +1575,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -1963,6 +1987,10 @@ impl Dialect for RustTypesDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -2252,6 +2280,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -2551,6 +2583,10 @@ impl Dialect for DialectThatKeepsNan {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn nan_is_a_value(&self) -> bool {
@@ -2912,6 +2948,10 @@ impl Dialect for LabelledDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {

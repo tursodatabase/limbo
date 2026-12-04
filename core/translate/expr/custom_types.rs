@@ -460,6 +460,7 @@ fn check_string_literal_against_blob_type(
         resolver
             .catalog
             .dialect
+            .checks()
             .check_string_literal_comparison(&type_def.name)?;
     }
     Ok(())
