@@ -440,6 +440,8 @@ SELECT mod(-10, 3);   -- -1.0
 
 Through the PostgreSQL frontend, `mod` returns an INTEGER when both X and Y are integers, as PostgreSQL does, and raises a division by zero error if Y is 0.
 
+When X or Y is a `numeric`, `mod` returns the exact `numeric` remainder, with the sign of X: `mod(7, 2.25)` is `0.25`. A `smallint`, `integer` or `bigint` argument is read as a `numeric`. As in PostgreSQL, `mod` takes only `smallint`, `integer`, `bigint` and `numeric` arguments: `mod` of a `real`, `double precision`, `boolean`, `text` or `date` value fails with SQLSTATE 42883.
+
 ---
 
 ### pi()

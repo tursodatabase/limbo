@@ -371,7 +371,7 @@ fn jsonb_delete_right_type(operand: &OperandType) -> Option<i64> {
 
 /// The pg_type oid of the type of `operand`, or of its element type, and the
 /// number of its array dimensions.
-fn operand_oid(operand: &OperandType) -> Option<(i64, u32)> {
+pub(crate) fn operand_oid(operand: &OperandType) -> Option<(i64, u32)> {
     match operand {
         OperandType::Registered(ty) => Some((pg_type_oid(&ty.name)?, ty.array_dimensions)),
         OperandType::Engine {
@@ -1497,7 +1497,7 @@ fn cast_type_of(oid: i64) -> Option<CastType> {
 /// Whether a value of the type `from` converts to the type `to` with an
 /// implicit cast: the rows of `pg_cast` of `casts.rs` for the types that have
 /// them, and `IMPLICIT_CASTS` for the others.
-fn implicitly_casts(from: i64, to: i64) -> bool {
+pub(crate) fn implicitly_casts(from: i64, to: i64) -> bool {
     from == to
         || casts_implicitly(from, to)
         || matches!(
