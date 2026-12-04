@@ -410,6 +410,15 @@ impl ExprTyper<'_, '_> {
         Some(subquery.column(column)?.expr_type.clone())
     }
 
+    /// The type that the schema registers under `name`, with no parameters.
+    pub fn registered_type(&self, name: &str) -> Option<ExprType> {
+        let type_def = self.schema().get_type_def_unchecked(name)?;
+        Some(ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        })
+    }
+
     /// The type of a name that is not bound to a column.
     pub fn name_type(&self, name: &str) -> ExprType {
         self.env.name_type(name)

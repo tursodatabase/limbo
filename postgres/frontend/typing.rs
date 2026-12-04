@@ -8,11 +8,12 @@ use turso_core::dialect::{
 use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
 use turso_core::schema::{Schema, TypeDef};
 use turso_core::sync::Arc;
+use turso_core::{Numeric, Value};
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
-        ast::Expr::Literal(literal) => literal_type(literal),
+        ast::Expr::Literal(literal) => literal_type(literal, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -139,19 +140,33 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     }
 }
 
-fn literal_type(literal: &ast::Literal) -> ExprType {
+fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
     match literal {
         ast::Literal::Null => ExprType::Null,
         ast::Literal::String(_) => ExprType::Untyped,
-        ast::Literal::Blob(_) => ExprType::Builtin(BuiltinType::Blob),
-        ast::Literal::True | ast::Literal::False => ExprType::Builtin(BuiltinType::Boolean),
-        _ => match literal_default_value(literal).map(|v| v.value_type()) {
-            Ok(turso_core::types::ValueType::Integer) => ExprType::Builtin(BuiltinType::Integer),
-            Ok(turso_core::types::ValueType::Float) => ExprType::Builtin(BuiltinType::Decimal),
-            Ok(turso_core::types::ValueType::Text) => ExprType::Builtin(BuiltinType::Text),
-            _ => ExprType::Builtin(BuiltinType::Any),
+        ast::Literal::Blob(_) => registered(typer, "bytea"),
+        ast::Literal::True | ast::Literal::False => registered(typer, "bool"),
+        ast::Literal::Numeric(_) => match literal_default_value(literal) {
+            Ok(Value::Numeric(Numeric::Integer(value))) => registered(
+                typer,
+                if i32::try_from(value).is_ok() {
+                    "int4"
+                } else {
+                    "int8"
+                },
+            ),
+            _ => registered(typer, "numeric"),
         },
+        ast::Literal::CurrentDate => registered(typer, "date"),
+        ast::Literal::CurrentTimestamp => registered(typer, "timestamptz"),
+        ast::Literal::CurrentTime | ast::Literal::Keyword(_) => ExprType::Unknown,
     }
+}
+
+fn registered(typer: &ExprTyper, name: &str) -> ExprType {
+    typer
+        .registered_type(name)
+        .unwrap_or_else(|| panic!("the schema registers {name}"))
 }
 
 fn binary_type(
