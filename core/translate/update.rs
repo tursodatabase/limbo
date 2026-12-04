@@ -816,7 +816,11 @@ fn collect_update_set_clauses(
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
                     col.ensure_update_value_allowed(&expr, col_name.as_str())?;
                     if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, table.is_strict(), resolver);
+                        let default = column_default_expr(col, table.is_strict(), resolver);
+                        expr = Box::new(
+                            crate::translate::expr::choose_in_default(&default, resolver)?
+                                .into_owned(),
+                        );
                     }
                     *idx
                 }

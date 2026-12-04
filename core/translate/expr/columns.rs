@@ -188,10 +188,11 @@ pub(crate) fn emit_encoded_default(
             .column_layout()?
             .to_register(*start_reg, *column_index),
     };
+    let chosen_default = super::choose_in_default(default_expr, resolver)?;
     translate_expr_no_constant_opt(
         program,
         None,
-        default_expr,
+        &chosen_default,
         target_register,
         resolver,
         NoConstantOptReason::RegisterReuse,

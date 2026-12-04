@@ -59,3 +59,41 @@ test arithmetic-functions-take-a-column-of-any-integer-type {
 expect {
     9|-2|1|12|-2|-1
 }
+
+test arithmetic-functions-in-a-default-of-an-omitted-column {
+    CREATE TABLE t (x int4, a int4 DEFAULT abs(-1), b numeric DEFAULT round(2.567, 1));
+    INSERT INTO t (x) VALUES (7);
+    SELECT x, a, b FROM t;
+}
+expect {
+    7|1|2.6
+}
+
+test arithmetic-functions-in-a-default-of-default-values {
+    CREATE TABLE t (a int4 DEFAULT abs(-1), b numeric DEFAULT round(2.567, 1));
+    INSERT INTO t DEFAULT VALUES;
+    SELECT a, b FROM t;
+}
+expect {
+    1|2.6
+}
+
+test arithmetic-functions-in-a-default-written-by-update {
+    CREATE TABLE t (x int4, a int4 DEFAULT abs(-3));
+    INSERT INTO t VALUES (1, 9);
+    UPDATE t SET a = DEFAULT;
+    SELECT x, a FROM t;
+}
+expect {
+    1|3
+}
+
+test arithmetic-functions-in-a-default-written-by-upsert {
+    CREATE TABLE t (x int4 PRIMARY KEY, a int4 DEFAULT abs(-3));
+    INSERT INTO t VALUES (1, 9);
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (x) DO UPDATE SET a = DEFAULT;
+    SELECT x, a FROM t;
+}
+expect {
+    1|3
+}

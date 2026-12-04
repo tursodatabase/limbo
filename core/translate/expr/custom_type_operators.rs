@@ -83,6 +83,20 @@ pub(crate) fn choose_aggregate_function(
     Ok(())
 }
 
+/// The default expression of a column with the choices of the dialect applied,
+/// as a statement's own expressions get them when they are bound.
+pub(crate) fn choose_in_default<'a>(
+    expr: &'a ast::Expr,
+    resolver: &Resolver<'_>,
+) -> Result<std::borrow::Cow<'a, ast::Expr>> {
+    if resolver.schema().type_registry.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(expr));
+    }
+    let mut chosen = expr.clone();
+    read_literal_operands(&mut chosen, None, resolver)?;
+    Ok(std::borrow::Cow::Owned(chosen))
+}
+
 /// Asks the dialect to choose the operator of each operator in `expr` and
 /// wraps each string literal operand in a CAST to the type the chosen
 /// operator takes, as PostgreSQL reads `1 = '1'` as `1 = '1'::int4`. The
