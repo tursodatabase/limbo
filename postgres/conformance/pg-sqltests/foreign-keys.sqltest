@@ -299,3 +299,67 @@ test fk-reports-first-invalid-target-first {
 }
 @sqlstate 3F000
 expect error {schema "nosuch" does not exist}
+
+# GIVEN a new table whose UNIQUE column comes after the column that references it WHEN it is created THEN the foreign key finds the key
+test fk-references-unique-column-declared-later-in-same-create-table {
+    CREATE TABLE t (b int REFERENCES t (a), a int UNIQUE);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# GIVEN a new table whose PRIMARY KEY is a table constraint after the referencing column WHEN it references itself without columns THEN the foreign key uses that key
+test fk-references-own-primary-key-declared-later {
+    CREATE TABLE t (parent int REFERENCES t, id int, PRIMARY KEY (id));
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# GIVEN a new table with no unique key on a column WHEN it references that column of itself THEN CREATE TABLE fails
+test fk-references-own-column-without-unique-constraint {
+    CREATE TABLE t (a int, b int REFERENCES t (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "t"}
+
+# GIVEN a unique index on an expression of a column WHEN a foreign key references the column THEN the index is no key for it
+test fk-references-column-of-unique-expression-index {
+    CREATE TABLE p (a int);
+    CREATE UNIQUE INDEX p_a_plus_zero ON p ((a + 0));
+    CREATE TABLE c (x int REFERENCES p (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "p"}
+
+# GIVEN a unique index that was dropped WHEN a foreign key references its column THEN the index is no key for it
+test fk-references-column-of-dropped-unique-index {
+    CREATE TABLE p (a int);
+    CREATE UNIQUE INDEX p_a ON p (a);
+    DROP INDEX p_a;
+    CREATE TABLE c (x int REFERENCES p (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "p"}
+
+# GIVEN a table of the same name with a unique key in another schema WHEN a foreign key references the table without the key THEN the other schema's key does not count
+test fk-references-table-whose-namesake-in-other-schema-has-the-key {
+    CREATE SCHEMA s;
+    CREATE TABLE s.p (a int UNIQUE);
+    CREATE TABLE p (a int);
+    CREATE TABLE c (x int REFERENCES p (a));
+}
+@sqlstate 42830
+expect error {there is no unique constraint matching given keys for referenced table "p"}
+
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with an invalid foreign key THEN the statement is skipped without an error
+test fk-with-invalid-target-in-create-table-if-not-exists-of-existing-table {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch (id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}

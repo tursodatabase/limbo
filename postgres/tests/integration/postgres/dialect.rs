@@ -873,6 +873,24 @@ fn foreign_key_to_a_table_with_a_key_on_a_missing_column_is_an_error(db: TempDat
 }
 
 #[turso_macros::test]
+fn create_table_with_one_invalid_foreign_key_creates_nothing(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    // GIVEN a valid foreign key and an invalid one WHEN CREATE TABLE runs THEN it fails on the invalid one
+    let error = conn
+        .execute("CREATE TABLE c (a int REFERENCES p (id), b int REFERENCES nosuch (id))")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "42P01");
+    // THEN no table c exists, and the name is free
+    assert_eq!(
+        conn.execute("SELECT * FROM c").unwrap_err().sqlstate,
+        "42P01"
+    );
+    conn.execute("CREATE TABLE c (a int REFERENCES p (id))")
+        .unwrap();
+}
+
+#[turso_macros::test]
 fn renaming_a_column_updates_the_foreign_keys_of_that_table_only(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.pragma_update("foreign_keys", "ON").unwrap();
