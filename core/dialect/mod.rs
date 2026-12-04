@@ -1211,40 +1211,10 @@ pub enum ForeignKeyColumnCountCheck {
     /// When the foreign key is parsed, before the referenced table is
     /// looked up, as in SQLite.
     WhenParsed,
-    /// As [ForeignKeyTargetProblem::ColumnCountMismatch], after the
+    /// As [crate::schema::ForeignKeyTargetProblem::ColumnCountMismatch], after the
     /// referenced table, its columns and its unique key are looked up, as in
     /// PostgreSQL.
     AfterTargetLookup,
-}
-
-/// What is wrong with the table or columns that a foreign key references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForeignKeyTargetProblem<'a> {
-    /// No relation of any kind has the referenced name.
-    MissingRelation { relation: &'a str },
-    /// The referenced relation is a view, a materialized view or a sequence.
-    ViewOrSequence { relation: &'a str },
-    /// The referenced relation is an index.
-    Index { index: &'a str },
-    /// The referenced table is a virtual table, which has no B-tree to
-    /// find parent rows in.
-    VirtualTable { table: &'a str },
-    /// The foreign key names no referenced columns, and the referenced
-    /// table has no primary key.
-    NoPrimaryKey { table: &'a str },
-    /// A referenced column does not exist.
-    MissingColumn { column: &'a str },
-    /// The foreign key names a referenced column more than once.
-    RepeatedColumn,
-    /// The foreign key has a different number of columns than it references.
-    ColumnCountMismatch,
-    /// No primary key, unique constraint or unique index of the referenced
-    /// table has exactly the referenced columns. The table may have other
-    /// unique keys.
-    NoMatchingUniqueKey { table: &'a str },
-    /// A unique key of the referenced table has the referenced columns, but
-    /// only in another order, which foreign key enforcement cannot use.
-    ColumnsInOtherOrder { table: &'a str },
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that

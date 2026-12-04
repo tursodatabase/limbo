@@ -1,6 +1,7 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, ForeignKeyTargetProblem, TypeRef};
+use super::{CastSource, TypeRef};
+use crate::schema::ForeignKeyTargetProblem;
 use crate::Result;
 
 /// Decisions of a dialect to accept or refuse a statement that the engine

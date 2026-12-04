@@ -5,7 +5,8 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::{CastSource, Dialect, DialectChecks, ForeignKeyTargetProblem, TypeRef};
+use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
+use crate::schema::ForeignKeyTargetProblem;
 use crate::sync::Arc;
 use crate::{LimboError, Result};
 use std::ops::Range;

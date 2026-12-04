@@ -11,7 +11,7 @@ pub(crate) use sqlite_schema_rows::{
 use crate::dialect::{
     AutomaticIndex, CatalogCmd, CmdContext, CreateSchema, CreateTable, CreateType,
     CreateVirtualTable, DropSchema, DropTable, DropType, EnumLabelChange,
-    ForeignKeyColumnCountCheck, ForeignKeyTargetProblem, TableText,
+    ForeignKeyColumnCountCheck, TableText,
 };
 use std::collections::BTreeSet;
 
@@ -25,8 +25,8 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 
 use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
-    BTreeTable, ColDef, Column, ConstraintPlacement, ForeignKey, RelationKind, Schema,
-    SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
+    BTreeTable, ColDef, Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem,
+    RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
     SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
