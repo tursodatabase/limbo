@@ -3,8 +3,10 @@
 //! keeps a single `Database` per file, and the per-connection catalog of
 //! attached databases.
 
+use crate::ast;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
+use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
 use crate::security::roles::{RoleId, SessionRole};
 use crate::types::IOResultOr;
 use crate::util::IOExt;
@@ -32,7 +34,8 @@ use crate::{
     storage::{
         self,
         checksum::CHECKSUM_REQUIRED_RESERVED_BYTES,
-        encryption::{AtomicCipherMode, SQLITE_HEADER, TURSO_HEADER_PREFIX},
+        database::IOContext,
+        encryption::{EncryptionContext, SQLITE_HEADER, TURSO_HEADER_PREFIX},
         journal_mode,
         page_cache::PageCache,
         page_transform::PageTransform,
@@ -56,11 +59,9 @@ use crate::{
     PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode, SyscallIO, TempStore,
     TransactionState, VirtualTable, Wal, WalAutoActions, WalFile, WalFileShared, IO,
 };
-use crate::{Statement, Value};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::any::Any;
-use std::collections::VecDeque;
 #[cfg(host_shared_wal)]
 use std::path::Path;
 use std::sync::OnceLock;
@@ -199,15 +200,50 @@ impl EncryptionOpts {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Checks that the cipher name is known, that the key is valid hex, and that the key has the
+    /// size that the cipher needs. It does not check the key against a database.
+    ///
+    /// The open functions of [`Database`] do this check before they open or create the database
+    /// file, so that invalid options do not leave a new, empty file. A caller that opens the file
+    /// itself and then gives the storage to [`Database::open_async`] must call it first.
+    pub fn validate(&self) -> Result<()> {
+        self.parse().map(|_| ())
+    }
+
+    /// Parses the cipher name and the hex key, and checks that the key has the size that the
+    /// cipher needs. It does not check the key against a database.
+    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
+        let cipher = CipherMode::try_from(self.cipher.as_str())?;
+        let key = EncryptionKey::from_hex_string(&self.hexkey)?;
+        cipher.check_key_size(&key)?;
+        Ok((cipher, key))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DatabaseAllocators<
     M: alloc::ConcurrentAllocator = alloc::DynAllocator,
     F: alloc::ConcurrentAllocator = alloc::DynAllocator,
+    S: alloc::ConcurrentAllocator = alloc::DynAllocator,
 > {
     pub mv_store: M,
     pub fts: F,
+    /// Allocator for these values of statements:
+    ///
+    /// - The state of each statement.
+    /// - The program builders of statements, blob handles, nested trigger
+    ///   programs and the maintenance of materialized views, and the builder
+    ///   that plans the query of a materialized view. The builders of foreign
+    ///   key action programs do not come from this allocator.
+    /// - The statement that executes a nested trigger or foreign key action
+    ///   program.
+    ///
+    /// The code of nested programs recurses one time for each level of
+    /// nesting, so it keeps its values in the heap and not on the stack. The
+    /// memory in the vectors of the builders and the states, for example the
+    /// registers and the cursors, does not come from this allocator.
+    pub statement: S,
 }
 
 /// Options for opening a [`Database`].
@@ -234,6 +270,7 @@ pub struct OpenOptions {
     db_opts: DatabaseOpts,
     pub native_extensions: crate::native_ext::NativeExtensions,
     encryption: Option<EncryptionOpts>,
+    page_size: Option<PageSize>,
     page_codec: Option<Arc<dyn PageCodec>>,
     durable_storage: Option<Arc<dyn crate::mvcc::persistent_storage::DurableStorage>>,
     allocators: DatabaseAllocators,
@@ -254,6 +291,7 @@ impl OpenOptions {
             db_opts: DatabaseOpts::default(),
             native_extensions: crate::native_ext::NativeExtensions::default(),
             encryption: None,
+            page_size: None,
             page_codec: None,
             durable_storage: None,
             allocators: DatabaseAllocators::default(),
@@ -290,6 +328,14 @@ impl OpenOptions {
         self
     }
 
+    /// Select the page size for a new database. Opening an existing or cached
+    /// database fails if its page size differs from this value.
+    /// An encrypted database's page size cannot change after open.
+    pub fn page_size(mut self, page_size: PageSize) -> Self {
+        self.page_size = Some(page_size);
+        self
+    }
+
     pub fn page_codec(mut self, page_codec: impl Into<Option<Arc<dyn PageCodec>>>) -> Self {
         self.page_codec = page_codec.into();
         self
@@ -317,7 +363,7 @@ pub fn is_memory_like(path: &str) -> bool {
     path.starts_with(":memory:") || path.starts_with("file::memory:") || path.is_empty()
 }
 
-/// Creates a read completion for database header reads that checks for short reads.
+/// Creates a read completion for a read of page 1 that fails on a short read.
 /// The header is always on page 1, so this function hardcodes that page index.
 fn new_header_read_completion(buf: Arc<Buffer>) -> Completion {
     let expected = buf.len();
@@ -350,10 +396,12 @@ pub enum OpenDbAsyncPhase {
     ReadingHeader,
     LoadingSchema,
     BootstrapMvStore,
-    /// Reads the dialect's own schema state. Runs after MVCC bootstrap,
-    /// because before it an MVCC database has no table roots and has not
-    /// replayed its logical log.
-    LoadingDialectSchema,
+    /// Runs the load steps that `Schema::make_from_btree` does not do:
+    /// reading the names of the namespaces and the dialect's own schema
+    /// state. Runs after MVCC bootstrap, because before it an MVCC database
+    /// has no table roots and has not replayed its logical log, and recovery
+    /// rebuilds the schema from the schema rows.
+    RunningLoadSteps,
     Done,
 }
 
@@ -390,7 +438,7 @@ impl DbHeaderRead {
 
 /// Sub state machine for [`Database::read_db_header_buf`], the non-blocking
 /// read of the 512-byte database header. Not an open phase: it is driven
-/// from connect-time pager init ([`Database::_init`] via `init_pager`), which
+/// from connect-time pager init ([`Database::_init`]), which
 /// runs outside the open state machine.
 #[derive(Default)]
 pub(crate) enum DbHeaderReadState {
@@ -399,21 +447,73 @@ pub(crate) enum DbHeaderReadState {
     Reading {
         buf: Arc<Buffer>,
         completion: Completion,
+        /// The number of bytes that the read got from the file. It is set
+        /// when the read completes.
+        bytes_read: Arc<AtomicUsize>,
     },
 }
 
-/// Sub state machine for [`Database::_init`], driven from
-/// [`HeaderValidationState::Start`]. Builds the `Pager` (reading page-size /
-/// reserved bytes from the DB header), begins a read transaction, then reads
-/// page 1 to determine the autovacuum mode — all without blocking.
-#[derive(Default)]
+/// Resumable pager initialization for opens, connections, and attachments.
+/// Reads the page layout and authenticates encryption before building the pager.
+/// A read transaction then protects the page-1 read used to determine the
+/// autovacuum mode. Each I/O read can yield without blocking.
 pub(crate) enum InitState {
-    #[default]
-    Start,
-    /// Driving `init_pager` (its only IO is the DB-header read).
-    InitPager(DbHeaderReadState),
+    /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
+    AuthenticateHeader(HeaderAuthenticationState),
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
     ReadPage1 { pager: Box<Pager> },
+}
+
+impl Default for InitState {
+    fn default() -> Self {
+        Self::AuthenticateHeader(HeaderAuthenticationState::default())
+    }
+}
+
+impl InitState {
+    pub(crate) fn cancel(&mut self) {
+        if let Self::ReadPage1 { pager, .. } = self {
+            pager.end_read_tx();
+        }
+        *self = Self::default();
+    }
+}
+
+pub(crate) enum HeaderAuthenticationState {
+    ReadHeader(DbHeaderReadState),
+    ReadPage1 {
+        database: Arc<SharedPagerState>,
+        buf: Arc<Buffer>,
+        completion: Completion,
+        io_ctx: IOContext,
+    },
+}
+
+impl Default for HeaderAuthenticationState {
+    fn default() -> Self {
+        Self::ReadHeader(DbHeaderReadState::default())
+    }
+}
+
+pub(crate) struct AuthenticatedHeader {
+    database: Arc<SharedPagerState>,
+    page_size: PageSize,
+    reserved_space: Option<u8>,
+    io_ctx: IOContext,
+}
+
+impl AuthenticatedHeader {
+    pub(crate) fn into_parts(
+        self,
+        database: &Arc<SharedPagerState>,
+    ) -> Result<(PageSize, Option<u8>, IOContext)> {
+        if !Arc::ptr_eq(&self.database, database) {
+            return Err(LimboError::InvalidArgument(
+                "authenticated header belongs to another database".into(),
+            ));
+        }
+        Ok((self.page_size, self.reserved_space, self.io_ctx))
+    }
 }
 
 /// Sub state machine for [`Database::header_validation`], driven from
@@ -534,12 +634,17 @@ impl ConnectOpts {
 
 /// Resumable state for [`Database::connect_async`]. Create one per
 /// connect and pass it to every call until `IOResult::Done`.
+/// Options from the first call remain in effect until completion.
+/// Resuming it on another database returns an error without consuming the state.
 #[derive(Default)]
 pub struct ConnectAsyncState {
     /// The connection, once created; handed out when the stats refresh ends.
     conn: Option<Arc<Connection>>,
     /// The in-flight `sqlite_stat1` scan.
     refresh: RefreshAnalyzeStatsState,
+    opts: Option<ConnectOpts>,
+    init: InitState,
+    database: Option<Arc<Database>>,
 }
 
 impl ConnectAsyncState {
@@ -548,12 +653,17 @@ impl ConnectAsyncState {
     }
 }
 
+impl Drop for ConnectAsyncState {
+    fn drop(&mut self) {
+        self.init.cancel();
+    }
+}
+
 /// State machine for async database opening
 pub struct OpenDbAsyncState {
     phase: OpenDbAsyncPhase,
     db: Option<Arc<Database>>,
     pager: Option<Arc<Pager>>,
-    conn: Option<Arc<Connection>>,
     encryption_key: Option<EncryptionKey>,
     make_from_btree_state: schema::MakeFromBtreeState,
     /// Schema lock held during LoadingSchema phase to ensure atomicity across IO yields
@@ -563,6 +673,7 @@ pub struct OpenDbAsyncState {
     /// The database being built, held across the ValidatingHeader phase yields
     /// before it is wrapped in an `Arc`.
     building_db: Option<Database>,
+    requested_page_size: Option<PageSize>,
     /// Sub state machine for `header_validation`, driven in ValidatingHeader.
     header_validation_state: HeaderValidationState,
     /// The dedicated bootstrap connection used by `BootstrapMvStore`, held
@@ -574,13 +685,9 @@ pub struct OpenDbAsyncState {
     /// The `PRAGMA journal_mode = 'mvcc'` statement that converts the database
     /// when `DatabaseOpts::with_mvcc` is set, held across yields.
     mvcc_convert_stmt: Option<crate::Statement>,
-    /// The dialect schema state queries of `LoadingDialectSchema` not yet
-    /// started, the one being read with its rows so far, and the rows of the
-    /// finished ones, held across yields.
-    dialect_schema_queries: Option<VecDeque<String>>,
-    dialect_schema_stmt: Option<Box<Statement>>,
-    dialect_schema_rows: Vec<Vec<Value>>,
-    dialect_schema_results: Vec<Vec<Vec<Value>>>,
+    /// The loader of `RunningLoadSteps`, held across yields.
+    schema_loader: Option<SchemaLoader>,
+    conn: Option<Arc<Connection>>,
 }
 
 impl Default for OpenDbAsyncState {
@@ -601,24 +708,44 @@ impl OpenDbAsyncState {
             schema_guard: None,
             registry_key: None,
             building_db: None,
+            requested_page_size: None,
             header_validation_state: HeaderValidationState::default(),
             mvcc_bootstrap_conn: None,
             mvcc_bootstrap_state: mvcc::database::BootstrapState::default(),
             mvcc_convert_stmt: None,
-            dialect_schema_queries: None,
-            dialect_schema_stmt: None,
-            dialect_schema_rows: Vec::new(),
-            dialect_schema_results: Vec::new(),
+            schema_loader: None,
         }
     }
 }
 
 impl Drop for OpenDbAsyncState {
     fn drop(&mut self) {
+        if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
+            init.cancel();
+        }
         if let Some(registry_key) = self.registry_key.take() {
             let mut registry = DATABASE_MANAGER.lock();
             registry.remove(&registry_key);
         }
+    }
+}
+
+impl OpenDbAsyncState {
+    fn clear_open_resources(&mut self) {
+        self.schema_guard = None;
+        self.make_from_btree_state = schema::MakeFromBtreeState::new();
+        self.mvcc_convert_stmt = None;
+        self.mvcc_bootstrap_state = mvcc::database::BootstrapState::default();
+        self.schema_loader = None;
+        self.mvcc_bootstrap_conn = None;
+        self.conn = None;
+        self.pager = None;
+        self.db = None;
+        self.building_db = None;
+        if let HeaderValidationState::Start { init, .. } = &mut self.header_validation_state {
+            init.cancel();
+        }
+        self.header_validation_state = HeaderValidationState::default();
     }
 }
 
@@ -687,6 +814,9 @@ pub struct Database<
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    /// The ranks of the enum types of this database, shared by all of its
+    /// schemas.
+    pub(crate) enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -725,8 +855,6 @@ pub struct Database<
     /// database is registered. `Drop` uses it to remove the entry.
     registry_key: OnceLock<DatabaseKey>,
 
-    // Encryption
-    encryption_cipher_mode: AtomicCipherMode,
     page_codec_id: Option<PageCodecId>,
 }
 
@@ -801,6 +929,9 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
     }
 }
 
+const CUSTOM_TYPES_REMOVED: &str =
+    "the custom types flag is no longer supported: custom types were removed from SQLite mode. Remove the flag";
+
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
@@ -816,11 +947,17 @@ impl Database {
         io: &Arc<dyn IO>,
         db_file: Arc<dyn DatabaseStorage>,
         encryption_opts: Option<EncryptionOpts>,
+        initial_page_size: PageSize,
         allocators: DatabaseAllocators,
         page_codec_id: Option<PageCodecId>,
         dialect: Arc<dyn Dialect>,
         native_extensions: &crate::native_ext::NativeExtensions,
     ) -> Result<Self> {
+        if opts.enable_custom_types && !dialect.requires_custom_types() {
+            return Err(LimboError::InvalidArgument(
+                CUSTOM_TYPES_REMOVED.to_string(),
+            ));
+        }
         let path = path.into();
         let wal_path = wal_path.into();
         let shared_wal = WalFileShared::new_noop();
@@ -836,14 +973,15 @@ impl Database {
             BufferPool::DEFAULT_ARENA_SIZE
         };
 
-        let encryption_cipher_mode = if let Some(encryption_opts) = encryption_opts {
+        let encryption_cipher_mode = if let Some(encryption_opts) = encryption_opts.as_ref() {
             Some(CipherMode::try_from(encryption_opts.cipher.as_str())?)
         } else {
             None
         };
 
         let init_page_1 = if db_size == 0 {
-            let default_page_1 = pager::default_page1(encryption_cipher_mode.as_ref());
+            let default_page_1 =
+                pager::default_page1_with_size(encryption_cipher_mode.as_ref(), initial_page_size);
 
             Some(default_page_1)
         } else {
@@ -851,15 +989,23 @@ impl Database {
         };
 
         let enable_custom_types = opts.enable_custom_types || dialect.requires_custom_types();
+        let encryption_key = encryption_opts
+            .as_ref()
+            .map(|options| EncryptionKey::from_hex_string(&options.hexkey))
+            .transpose()?;
 
+        let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
             mv_store,
             allocators,
             path,
             wal_path,
-            schema: Arc::new(Mutex::new(Arc::new(
-                dialect.new_schema(enable_custom_types)?,
-            ))),
+            schema: Arc::new(Mutex::new(Arc::new({
+                let mut schema = dialect.new_schema(enable_custom_types)?;
+                schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                schema
+            }))),
+            enum_ranks,
             _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
@@ -885,12 +1031,13 @@ impl Database {
                 NEXT_DATABASE_INCARNATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
 
-            pager_state: Arc::new(SharedPagerState::new(init_page_1)),
+            pager_state: Arc::new(SharedPagerState::with_encryption(
+                init_page_1,
+                encryption_cipher_mode.unwrap_or(CipherMode::None),
+                encryption_key.as_ref(),
+            )?),
             registry_key: OnceLock::new(),
 
-            encryption_cipher_mode: AtomicCipherMode::new(
-                encryption_cipher_mode.unwrap_or(CipherMode::None),
-            ),
             page_codec_id,
 
             durable_storage: None,
@@ -1020,7 +1167,27 @@ impl Database {
                 "built-in encryption cannot be combined with an external page codec".to_string(),
             ));
         }
+        if let Some(encryption) = &options.encryption {
+            Self::validate_encryption_opts(&options.db_opts, encryption)?;
+        }
         Ok(())
+    }
+
+    /// Checks the encryption options of a database that is not open yet: the opt-in first, and
+    /// then the cipher and the key. Returns the cipher and the key that it parsed. VACUUM INTO
+    /// uses it for its destination, so that both report the same error for the same options.
+    pub(crate) fn validate_encryption_opts(
+        db_opts: &DatabaseOpts,
+        encryption: &EncryptionOpts,
+    ) -> Result<(CipherMode, EncryptionKey)> {
+        if !db_opts.enable_encryption {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature".into(),
+            ));
+        }
+        // The open parses the cipher and the key only after it has opened the file. Check
+        // them here, before the file is created, so that invalid options leave no empty file.
+        encryption.parse()
     }
 
     #[cfg(feature = "fs")]
@@ -1133,6 +1300,7 @@ impl Database {
         encryption_opts: &Option<EncryptionOpts>,
         dialect: &dyn Dialect,
         page_codec: Option<&dyn PageCodec>,
+        requested_page_size: Option<PageSize>,
     ) -> Result<Option<Arc<Database>>> {
         if is_memory_like(path) {
             return Ok(None);
@@ -1152,19 +1320,55 @@ impl Database {
         };
         drop(registry);
 
-        // Validate encryption compatibility (key is not stored for security,
-        // so we can only check cipher mode)
-        let db_is_encrypted = !matches!(db.encryption_cipher_mode.get(), CipherMode::None);
-        if db_is_encrypted && encryption_opts.is_none() {
-            return Err(LimboError::InvalidArgument(
-                "Database is encrypted but no encryption options provided".to_string(),
-            ));
-        }
+        db.validate_encryption_options(encryption_opts.as_ref())?;
         db.validate_page_codec(page_codec)?;
 
         Self::check_registry_dialect(&db, dialect)?;
+        db.validate_requested_page_size(requested_page_size)?;
 
         Ok(Some(db))
+    }
+
+    fn validate_encryption_options(&self, options: Option<&EncryptionOpts>) -> Result<()> {
+        match options {
+            Some(options) => {
+                if self.page_codec_id.is_some() {
+                    return Err(LimboError::InvalidArgument(
+                        "built-in encryption cannot be combined with an external page codec"
+                            .to_string(),
+                    ));
+                }
+                // The caller's opt-in was checked before the registry lookup. A plaintext
+                // database refuses every key, so name that cause before the opt-in of the
+                // open database.
+                let current = self.pager_state.encryption_cipher();
+                if current == CipherMode::None {
+                    return Err(LimboError::InvalidArgument(
+                        "database is already open without encryption".into(),
+                    ));
+                }
+                if !self.opts.enable_encryption {
+                    return Err(LimboError::InvalidArgument(
+                        "encryption is an opt in feature".to_string(),
+                    ));
+                }
+                let cipher = CipherMode::try_from(options.cipher.as_str())?;
+                let key = EncryptionKey::from_hex_string(&options.hexkey)?;
+                if current != cipher {
+                    return Err(LimboError::InvalidArgument(
+                        "encryption cipher does not match the database".into(),
+                    ));
+                }
+                self.pager_state.verify_encryption_key(&key)?;
+                Ok(())
+            }
+            None if self.pager_state.encryption_cipher() != CipherMode::None => {
+                Err(LimboError::InvalidArgument(
+                    "encrypted database requires an encryption key".to_string(),
+                ))
+            }
+            None => Ok(()),
+        }
     }
 
     fn validate_page_codec(&self, page_codec: Option<&dyn PageCodec>) -> Result<()> {
@@ -1229,6 +1433,7 @@ impl Database {
                 &options.encryption,
                 options.dialect.as_ref(),
                 options.page_codec.as_deref(),
+                options.page_size,
             )? {
                 if options.durable_storage.is_some() && db.durable_storage.is_none() {
                     return Err(LimboError::InvalidArgument(
@@ -1387,17 +1592,10 @@ impl Database {
                             drop(registry);
                             tracing::debug!("took database {path:?} from the registry");
 
-                            let db_is_encrypted =
-                                !matches!(db.encryption_cipher_mode.get(), CipherMode::None);
-                            if db_is_encrypted && options.encryption.is_none() {
-                                return Err(LimboError::InvalidArgument(
-                                    "Database is encrypted but no encryption options provided"
-                                        .to_string(),
-                                )
-                                .into());
-                            }
+                            db.validate_encryption_options(options.encryption.as_ref())?;
                             db.validate_page_codec(options.page_codec.as_deref())?;
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+                            db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }
                         // Weak ref expired — treat as absent, fall through to insert Opening.
@@ -1420,6 +1618,8 @@ impl Database {
             // Lock is dropped here — the Opening sentinel prevents concurrent opens
             // of the same path without holding the mutex across yields.
         }
+
+        state.requested_page_size = options.page_size;
 
         // Open the database (no registry lock held; never re-consults it).
         let result = Self::do_open_async_guarded(
@@ -1503,6 +1703,7 @@ impl Database {
             )
             .into());
         };
+        state.requested_page_size = options.page_size;
         Self::do_open_async_guarded(
             state,
             io,
@@ -1562,7 +1763,7 @@ impl Database {
             native_extensions,
         );
         if result.is_err() {
-            let _ = state.schema_guard.take();
+            state.clear_open_resources();
         }
         result
     }
@@ -1607,6 +1808,7 @@ impl Database {
                         &io,
                         db_file.clone(),
                         encryption_opts.clone(),
+                        state.requested_page_size.unwrap_or_default(),
                         allocators.clone(),
                         page_codec.as_deref().map(PageCodec::codec_id),
                         dialect.clone(),
@@ -1637,8 +1839,9 @@ impl Database {
                     );
                     state.header_validation_state = hv_state;
                     let pager = return_if_io!(result);
+                    db.validate_requested_page_size(state.requested_page_size)?;
 
-                    let mut db = state
+                    let db = state
                         .building_db
                         .take()
                         .expect("building_db must be set in Init phase");
@@ -1653,8 +1856,6 @@ impl Database {
                             "Either WAL or MVStore must be enabled"
                         );
                     }
-                    let _ = &mut db;
-
                     // Wrap db in Arc before connecting
                     let db = Arc::new(db);
 
@@ -1731,7 +1932,6 @@ impl Database {
                     let dialect = conn.dialect();
                     let result = schema.make_from_btree(
                         &mut state.make_from_btree_state,
-                        None,
                         pager,
                         &syms,
                         dialect.as_ref(),
@@ -1779,7 +1979,7 @@ impl Database {
                                 .as_ref()
                                 .expect("conn must be initialized in Init phase");
                             state.mvcc_convert_stmt =
-                                Some(conn.prepare("PRAGMA journal_mode = 'mvcc'")?);
+                                Some(conn.prepare_ast_stmt(journal_mode_mvcc_pragma())?);
                         }
                         let stmt = state.mvcc_convert_stmt.as_mut().expect("created above");
                         return_if_io!(stmt.run_ignore_rows_nonblock());
@@ -1809,28 +2009,10 @@ impl Database {
                         state.mvcc_bootstrap_conn = None;
                     }
 
-                    // Load the names of the namespaces, which the schema rows
-                    // of their objects do not carry. This comes after the MVCC
-                    // bootstrap, whose recovery rebuilds the schema from the
-                    // schema rows and may replay rows of the namespaces table.
-                    let conn = state
-                        .conn
-                        .as_ref()
-                        .expect("conn must be initialized in Init phase");
-                    conn.maybe_update_schema();
-                    if !conn
-                        .with_schema(crate::MAIN_DB_ID, |schema| schema.namespace_names_loaded())
-                    {
-                        let namespace_rows = conn.query_stored_namespaces()?;
-                        db.with_schema_mut(|schema| {
-                            schema.load_namespace_names(db.dialect().as_ref(), &namespace_rows)
-                        })?;
-                    }
-
-                    state.phase = OpenDbAsyncPhase::LoadingDialectSchema;
+                    state.phase = OpenDbAsyncPhase::RunningLoadSteps;
                 }
 
-                OpenDbAsyncPhase::LoadingDialectSchema => {
+                OpenDbAsyncPhase::RunningLoadSteps => {
                     let db = state
                         .db
                         .as_ref()
@@ -1839,46 +2021,18 @@ impl Database {
                         .conn
                         .as_ref()
                         .expect("conn must be initialized in Init phase");
-                    if state.dialect_schema_queries.is_none() {
-                        let schema = db.schema.lock().clone();
-                        let queries = db.dialect().schema_state_queries(&schema);
-                        *conn.schema.write() = schema;
-                        state.dialect_schema_queries = Some(queries.into());
-                    }
-                    loop {
-                        if state.dialect_schema_stmt.is_none() {
-                            let queries = state
-                                .dialect_schema_queries
-                                .as_mut()
-                                .expect("queries were set above");
-                            let Some(sql) = queries.pop_front() else {
-                                break;
-                            };
-                            state.dialect_schema_stmt =
-                                Some(Box::new(conn.prepare_engine_metadata_read(&sql)?));
-                        }
-                        let stmt = state
-                            .dialect_schema_stmt
-                            .as_mut()
-                            .expect("statement was prepared above");
-                        let rows = &mut state.dialect_schema_rows;
-                        return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
-                            rows.push(row.get_values().cloned().collect());
-                            Ok(())
-                        }));
-                        state.dialect_schema_stmt = None;
-                        let rows = std::mem::take(&mut state.dialect_schema_rows);
-                        state.dialect_schema_results.push(rows);
-                    }
-                    if !state.dialect_schema_results.is_empty() {
-                        db.with_schema_mut(|schema| {
-                            schema.dialect_schema = Some(
-                                db.dialect()
-                                    .build_schema_state(schema, &state.dialect_schema_results)?,
-                            );
-                            Ok(())
-                        })?;
-                    }
+                    // No other connection exists yet, so the steps may write
+                    // to the shared schema before the whole schema is read.
+                    let loader = state.schema_loader.get_or_insert_with(|| {
+                        SchemaLoader::new(
+                            db.schema.lock().clone(),
+                            load_steps(conn, StepsFor::Open),
+                            SchemaInstall::Shared,
+                        )
+                    });
+                    return_if_io!(loader.run(conn));
+                    let loader = state.schema_loader.take().expect("set above");
+                    db.replace_schema(loader.into_schema());
 
                     state.phase = OpenDbAsyncPhase::Done;
                     return Ok(IOResult::Done(
@@ -1896,6 +2050,23 @@ impl Database {
         }
     }
 
+    fn validate_requested_page_size(&self, requested: Option<PageSize>) -> Result<()> {
+        if let Some(requested) = requested {
+            let actual = self
+                .pager_state
+                .page_size()
+                .expect("opened database page size must be initialized");
+            if requested != actual {
+                return Err(LimboError::InvalidArgument(format!(
+                    "page size mismatch: requested {} bytes, database uses {} bytes",
+                    requested.get(),
+                    actual.get()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Necessary Pager initialization, so that we are prepared to read from Page 1.
     /// For encrypted databases, the encryption key must be provided to properly decrypt page 1.
     /// Blocking shim over [`Database::_init_nonblock`], retained for the
@@ -1907,48 +2078,35 @@ impl Database {
         page_codec: Option<Arc<dyn PageCodec>>,
     ) -> Result<Pager> {
         let mut st = InitState::default();
-        self.io
-            .block(|| self._init_nonblock(&mut st, encryption_key, page_codec.as_ref()))
+        let result = self
+            .io
+            .block(|| self._init_nonblock(&mut st, encryption_key, page_codec.as_ref()));
+        if result.is_err() {
+            st.cancel();
+        }
+        result
     }
 
     /// Necessary Pager initialization, so that we are prepared to read from
     /// Page 1. For encrypted databases, the encryption key must be provided to
-    /// properly decrypt page 1. Non-blocking: drives `init_pager` (DB-header
-    /// read) and the page-1 autovacuum read through their IO.
+    /// properly decrypt page 1. Non-blocking: drives header authentication
+    /// and the page-1 autovacuum read through their IO.
     pub(crate) fn _init_nonblock(
         &self,
         st: &mut InitState,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<&Arc<dyn PageCodec>>,
     ) -> IOResultOr<Pager> {
-        if encryption_key.is_some() && page_codec.is_some() {
-            return Err(LimboError::InvalidArgument(
-                "built-in encryption cannot be combined with an external page codec".to_string(),
-            )
-            .into());
-        }
         loop {
             match st {
-                InitState::Start => {
-                    *st = InitState::InitPager(DbHeaderReadState::default());
-                }
-                InitState::InitPager(hdr_st) => {
-                    let pager =
-                        return_if_io!(self.init_pager(None, hdr_st, encryption_key, page_codec));
-                    pager.enable_encryption(self.opts.enable_encryption);
-
-                    // Set up encryption context BEFORE reading the header page.
-                    // For encrypted databases, page 1 has:
-                    // - Bytes 0-15: Turso magic header (replaces SQLite magic)
-                    // - Bytes 16-100: Unencrypted header metadata
-                    // - Bytes 100+: Encrypted content
-                    // The encryption context is needed to properly decrypt page 1 when reopening.
-                    if let Some(key) = encryption_key {
-                        let cipher_mode = self.encryption_cipher_mode.get();
-                        pager.set_encryption_context(cipher_mode, key)?;
-                    } else if let Some(codec) = page_codec {
-                        pager.set_page_codec(codec.clone())?;
-                    }
+                InitState::AuthenticateHeader(header_st) => {
+                    let header = return_if_io!(self.read_authenticated_header(
+                        header_st,
+                        encryption_key,
+                        page_codec,
+                        true
+                    ));
+                    let pager = self.init_pager(header)?;
 
                     // Start a read transaction before reading page 1 to prevent a concurrent
                     // checkpoint from truncating the WAL underneath bootstrap. Under heavy
@@ -2044,7 +2202,7 @@ impl Database {
                     pager.end_read_tx();
                     pager.set_auto_vacuum_mode(mode);
 
-                    let InitState::ReadPage1 { pager } = std::mem::take(st) else {
+                    let InitState::ReadPage1 { pager, .. } = std::mem::take(st) else {
                         unreachable!("state is ReadPage1");
                     };
                     return Ok(IOResult::Done(*pager));
@@ -2348,21 +2506,13 @@ impl Database {
                             let flags = self.open_flags;
                             let shared_authority = self.open_shared_wal_coordination_for_open()?;
                             if let Some(authority) = shared_authority.as_ref() {
-                                if !authority.frame_index_overflowed() {
-                                    WalFileShared::open_shared_from_authority_if_exists(
-                                        &self.io,
-                                        &self.wal_path,
-                                        flags,
-                                        authority,
-                                        &self.db_file,
-                                    )?
-                                } else {
-                                    WalFileShared::open_shared_if_exists(
-                                        &self.io,
-                                        &self.wal_path,
-                                        flags,
-                                    )?
-                                }
+                                WalFileShared::open_shared_from_authority_if_exists(
+                                    &self.io,
+                                    &self.wal_path,
+                                    flags,
+                                    authority,
+                                    &self.db_file,
+                                )?
                             } else {
                                 WalFileShared::open_shared_if_exists(
                                     &self.io,
@@ -2472,16 +2622,30 @@ impl Database {
         }
     }
 
+    pub(crate) fn encryption_cipher(&self) -> CipherMode {
+        self.pager_state.encryption_cipher()
+    }
+
     #[cfg(feature = "conn_raw_api")]
     /// Rebuild the process-local shared WAL view after a caller restores the
     /// database and WAL files outside the pager.
     pub fn reload_wal_after_external_restore(self: &Arc<Self>) -> Result<()> {
+        self.reload_wal_after_external_restore_with_encryption_key(None)
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    pub fn reload_wal_after_external_restore_with_encryption_key(
+        self: &Arc<Self>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<()> {
         if self.page_codec_id.is_some() {
             return Err(LimboError::InvalidArgument(
                 "reloading a WAL after external restore is not supported with an external page codec"
                     .to_string(),
             ));
         }
+        let encryption_context =
+            self.validate_external_restore_encryption(encryption_key.as_ref())?;
         let flags = self.open_flags;
         #[cfg(host_shared_wal)]
         let shared_authority = self.open_shared_wal_coordination_for_open()?;
@@ -2492,17 +2656,13 @@ impl Database {
             #[cfg(host_shared_wal)]
             {
                 if let Some(authority) = shared_authority.as_ref() {
-                    if !authority.frame_index_overflowed() {
-                        WalFileShared::open_shared_from_authority_if_exists(
-                            &self.io,
-                            &self.wal_path,
-                            flags,
-                            authority,
-                            &self.db_file,
-                        )?
-                    } else {
-                        WalFileShared::open_shared_if_exists(&self.io, &self.wal_path, flags)?
-                    }
+                    WalFileShared::open_shared_from_authority_if_exists(
+                        &self.io,
+                        &self.wal_path,
+                        flags,
+                        authority,
+                        &self.db_file,
+                    )?
                 } else {
                     WalFileShared::open_shared_if_exists(&self.io, &self.wal_path, flags)?
                 }
@@ -2512,28 +2672,46 @@ impl Database {
                 WalFileShared::open_shared_if_exists(&self.io, &self.wal_path, flags)?
             }
         };
-        let new_shared_wal = Arc::try_unwrap(new_shared_wal).map_err(|_| {
-            LimboError::InternalError(
-                "new WAL state unexpectedly shared during external restore reload".to_string(),
-            )
-        })?;
-        self.shared_wal
-            .write()
-            .replace_after_external_restore(new_shared_wal.into_inner());
-        if self.mvcc_enabled() || journal_mode::logical_log_exists(std::path::Path::new(&self.path))
+        if let Some(context) = encryption_context.as_ref() {
+            self.validate_external_restore_wal(&new_shared_wal.read(), context)?;
+        }
+        let new_mv_store = if self.mvcc_enabled()
+            || journal_mode::logical_log_exists(std::path::Path::new(&self.path))
         {
             let mv_store = journal_mode::open_mv_store(
                 self.io.clone(),
                 &self.path,
                 self.open_flags,
                 self.durable_storage.clone(),
-                None,
+                encryption_context.clone(),
                 self.allocators.mv_store.clone(),
                 self.experimental_mvcc_passive_checkpoint_enabled(),
             )?;
-            self.mv_store.store(Some(mv_store.clone()));
+            if encryption_context.is_some() {
+                // Authenticate before publication so rejection preserves the live state.
+                mvcc::persistent_storage::logical_log::StreamingLogicalLogReader::new(
+                    mv_store.get_logical_log_file(),
+                    encryption_context,
+                )
+                .validate_encryption_key(&self.io)?;
+            }
+            Some(mv_store)
+        } else {
+            None
+        };
+        // Completed recovery callbacks may retain the Arc; leave them an empty state.
+        let restored = std::mem::replace(
+            &mut *new_shared_wal.write(),
+            WalFileShared::new_noop_state(),
+        );
+        self.shared_wal
+            .write()
+            .replace_after_external_restore(restored);
+        drop(new_shared_wal);
+        self.mv_store.store(new_mv_store.clone());
+        if let Some(mv_store) = new_mv_store {
             let mvcc_bootstrap_conn = self._connect(
-                ConnectOpts::new(SessionRole::Superuser),
+                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(encryption_key),
                 ConnectionContext::default(),
                 true,
                 None,
@@ -2547,10 +2725,95 @@ impl Database {
                 }
                 Err(error) => return Err(error),
             }
-        } else {
-            self.mv_store.store(None);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    fn validate_external_restore_wal(
+        &self,
+        wal: &WalFileShared,
+        context: &EncryptionContext,
+    ) -> Result<()> {
+        use storage::sqlite3_ondisk::{
+            parse_wal_frame_header, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
+        };
+        let Some(file) = wal.runtime.file.as_ref() else {
+            return Ok(());
+        };
+        let max_frame = wal.metadata.max_frame.load(Ordering::Acquire);
+        if max_frame == 0 {
+            return Ok(());
+        }
+        if wal.page_size() as usize != context.page_size() {
+            return Err(LimboError::InvalidArgument(
+                "restored WAL page size does not match the database".into(),
+            ));
+        }
+        let context = Arc::new(context.clone());
+        let buffer = Arc::new(Buffer::new_temporary(
+            context.page_size() + WAL_FRAME_HEADER_SIZE,
+        ));
+        for frame in 1..=max_frame {
+            let offset = WAL_HEADER_SIZE as u64
+                + (frame - 1) * (WAL_FRAME_HEADER_SIZE as u64 + wal.page_size() as u64);
+            let context = context.clone();
+            let complete = Box::new(
+                move |result: std::result::Result<(Arc<Buffer>, i32), CompletionError>| {
+                    let Ok((buffer, actual)) = result else {
+                        return None;
+                    };
+                    if actual as usize != buffer.len() {
+                        return Some(CompletionError::ShortReadWalFrame {
+                            offset,
+                            expected: buffer.len(),
+                            actual: actual as usize,
+                        });
+                    }
+                    let (header, page) = parse_wal_frame_header(buffer.as_slice());
+                    context
+                        .decrypt_page(page, header.page_number as usize)
+                        .err()
+                        .map(|_| CompletionError::DecryptionError {
+                            page_idx: header.page_number as usize,
+                        })
+                },
+            );
+            let completion = file.pread(offset, Completion::new_read(buffer.clone(), complete))?;
+            self.io.wait_for_completion(completion)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    fn validate_external_restore_encryption(
+        &self,
+        key: Option<&EncryptionKey>,
+    ) -> Result<Option<EncryptionContext>> {
+        let cipher = self.encryption_cipher();
+        if cipher == CipherMode::None {
+            if key.is_some() {
+                return Err(LimboError::InvalidArgument(
+                    "database was opened without encryption".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        let key = key.ok_or_else(|| {
+            LimboError::InvalidArgument("encrypted database requires an encryption key".into())
+        })?;
+        let mut context = self.pager_state.verify_encryption_key(key)?;
+        if self.db_file.size()? == 0 {
+            if let Some(page_size) = self.pager_state.page_size() {
+                context.set_page_size(page_size);
+            }
+            return Ok(Some(context));
+        }
+        let mut state = HeaderAuthenticationState::default();
+        let header = self
+            .io
+            .block(|| self.read_authenticated_header(&mut state, Some(key), None, false))?;
+        Ok(header.io_ctx.encryption_context().cloned())
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -2602,7 +2865,7 @@ impl Database {
 
     /// Non-blocking [`Self::connect`].
     ///
-    /// Creating the connection itself never waits, but the connect-time
+    /// Pager initialization and key verification can wait on page I/O. The connect-time
     /// ANALYZE stats refresh runs a `SELECT` over `sqlite_stat1`, and that
     /// statement can have to wait: on page I/O, or on another transaction
     /// (a read that speculatively saw a version whose writer is still
@@ -2620,36 +2883,67 @@ impl Database {
     /// stays best-effort: a failure to prepare or scan `sqlite_stat1` is
     /// logged and the connection is returned without stats.
     ///
-    /// Only the first call, which creates the connection, uses `opts`; later
-    /// calls with the same `state` only resume the stats refresh.
+    /// Only the first call uses `opts`; later calls resume initialization or
+    /// the stats refresh on the same database.
     pub fn connect_async(
         self: &Arc<Database>,
         opts: ConnectOpts,
         state: &mut ConnectAsyncState,
     ) -> IOResultOr<Arc<Connection>> {
-        let conn = match &state.conn {
-            Some(conn) => conn.clone(),
-            None => {
-                let conn = self._connect(
-                    opts,
-                    ConnectionContext::default(),
-                    false,
-                    None,
-                    StatsRefresh::Deferred,
-                )?;
-                state.conn = Some(conn.clone());
-                conn
-            }
-        };
-        match refresh_analyze_stats_nonblock(&conn, &mut state.refresh) {
-            Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
-            Ok(IOResult::Done(())) => {}
-            Err(err) => {
-                tracing::warn!("Failed to refresh analyze stats on connect: {err}");
-            }
+        if state
+            .database
+            .as_ref()
+            .is_some_and(|database| !Arc::ptr_eq(database, self))
+        {
+            return Err(LimboError::InvalidArgument(
+                "connect state belongs to another database".into(),
+            )
+            .into());
         }
-        *state = ConnectAsyncState::default();
-        Ok(IOResult::Done(conn))
+        let result = (|| {
+            let conn = match &state.conn {
+                Some(conn) => conn.clone(),
+                None => {
+                    if state.opts.is_none() {
+                        self.validate_page_codec(opts.page_codec.as_deref())?;
+                        state.database = Some(self.clone());
+                        state.opts = Some(opts);
+                    }
+                    let opts = state
+                        .opts
+                        .as_ref()
+                        .expect("initial connect options are set");
+                    let pager = return_if_io!(self._init_nonblock(
+                        &mut state.init,
+                        opts.encryption_key.as_ref(),
+                        opts.page_codec.as_ref()
+                    ));
+                    let opts = state.opts.take().expect("initial connect options are set");
+                    let conn = self._connect(
+                        opts,
+                        ConnectionContext::default(),
+                        false,
+                        Some(Arc::new(pager)),
+                        StatsRefresh::Deferred,
+                    )?;
+                    state.conn = Some(conn.clone());
+                    conn
+                }
+            };
+            match refresh_analyze_stats_nonblock(&conn, &mut state.refresh) {
+                Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                Ok(IOResult::Done(())) => {}
+                Err(err) => {
+                    tracing::warn!("Failed to refresh analyze stats on connect: {err}");
+                }
+            }
+            *state = ConnectAsyncState::default();
+            Ok(IOResult::Done(conn))
+        })();
+        if result.is_err() {
+            *state = ConnectAsyncState::default();
+        }
+        result
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -2661,7 +2955,6 @@ impl Database {
         pager: Option<Arc<Pager>>,
         stats: StatsRefresh,
     ) -> Result<Arc<Connection>> {
-        let role = self.resolve_session_role(&opts.role)?;
         let ConnectOpts {
             encryption_key,
             page_codec,
@@ -2687,12 +2980,16 @@ impl Database {
             // before reading page 1. This is required for reopening encrypted databases.
             Arc::new(self._init(encryption_key.as_ref(), page_codec.clone())?)
         };
+        turso_assert!(
+            pager.is_authenticated(),
+            "connection initialization must authenticate its pager"
+        );
         let default_cache_size = pager
             .io
             .block(|| pager.with_header(|header| header.default_page_cache_size))
             .unwrap_or_default()
             .get();
-
+        let role = self.resolve_session_role(&opts.role)?;
         let conn = self.new_connection(
             role,
             is_mvcc_bootstrap_connection,
@@ -2755,7 +3052,16 @@ impl Database {
         default_cache_size: i32,
         context: ConnectionContext,
     ) -> Result<Arc<Connection>> {
-        let encryption_cipher = self.encryption_cipher_mode.get();
+        if !pager.shares_database_state(&self.pager_state) {
+            return Err(LimboError::InvalidArgument(
+                "connection pager belongs to another database".into(),
+            ));
+        }
+        if !pager.is_authenticated() {
+            return Err(LimboError::InvalidArgument(
+                "connection pager has not completed authentication".into(),
+            ));
+        }
         let conn = Arc::new(Connection {
             db: self.clone(),
             context: context.value,
@@ -2764,6 +3070,8 @@ impl Database {
             schema: RwLock::new(self.schema.lock().clone()),
             database_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
+            explicit_transaction_start: RwLock::new(None),
+            command_times: RwLock::new(None),
             transaction_state: AtomicTransactionState::new(TransactionState::None),
             poisoned_tx: AtomicBool::new(false),
             last_insert_rowid: AtomicI64::new(0),
@@ -2810,10 +3118,9 @@ impl Database {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
-            compiling_triggers: RwLock::new(Vec::new()),
-            executing_triggers: RwLock::new(Vec::new()),
-            encryption_key: RwLock::new(encryption_key),
-            encryption_cipher_mode: AtomicCipherMode::new(encryption_cipher),
+            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
+            executing_triggers: crate::connection::TriggerStack::new("execution"),
+            encryption_key,
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(TempStore::Default),
             data_sync_retry: AtomicBool::new(false),
@@ -2831,6 +3138,7 @@ impl Database {
             enable_load_extension: AtomicBool::new(self.can_load_extensions()),
             fk_pragma: AtomicBool::new(false),
             namespace_being_dropped: RwLock::new(None),
+            defer_fk_pragma: AtomicBool::new(false),
             fk_deferred_violations: AtomicIsize::new(0),
             triggers_enabled: AtomicBool::new(true),
             writes_stored_values: AtomicBool::new(false),
@@ -2839,6 +3147,7 @@ impl Database {
             n_active_blob_statements: AtomicI32::new(0),
             n_active_read_statements: AtomicI32::new(0),
             n_active_destroy_statements: AtomicI32::new(0),
+            n_active_mvcc_commits: AtomicI32::new(0),
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),
@@ -2879,30 +3188,55 @@ impl Database {
                         "header read must be a multiple of 512 for O_DIRECT"
                     );
                     let buf = Arc::new(Buffer::new_temporary(PageSize::MIN as usize));
-                    let c = new_header_read_completion(buf.clone());
+                    let bytes_read = Arc::new(AtomicUsize::new(0));
+                    // A short read is not an error of the completion here. An
+                    // I/O back end that completes the read later, such as
+                    // io_uring, gives the error of the completion to the caller
+                    // that waits for it, and then this state machine does not
+                    // run again to return `DbHeaderRead::Short`.
+                    let c = {
+                        let bytes_read = bytes_read.clone();
+                        Completion::new_read(buf.clone(), move |res| {
+                            if let Ok((_buf, n)) = res {
+                                bytes_read.store(n as usize, Ordering::Release);
+                            }
+                            None
+                        })
+                    };
                     let c = self.db_file.read_header(c)?;
-                    *st = DbHeaderReadState::Reading { buf, completion: c };
+                    *st = DbHeaderReadState::Reading {
+                        buf,
+                        completion: c,
+                        bytes_read,
+                    };
                 }
                 DbHeaderReadState::Reading { completion, .. } => {
-                    let err = completion.get_error();
-                    if err.is_none() && !completion.succeeded() {
-                        let c = completion.clone();
-                        io_yield_one!(c);
+                    if let Some(err) = completion.get_error() {
+                        return Err(err.into());
                     }
-                    let DbHeaderReadState::Reading { buf, .. } = std::mem::take(st) else {
+                    if !completion.succeeded() {
+                        io_yield_one!(completion.clone());
+                    }
+                    let DbHeaderReadState::Reading {
+                        buf, bytes_read, ..
+                    } = std::mem::take(st)
+                    else {
                         unreachable!("header read state must be Reading here");
                     };
-                    return match err {
-                        None => Ok(IOResult::Done(DbHeaderRead::Full(buf))),
-                        Some(err @ CompletionError::ShortRead { actual, .. }) => {
-                            Ok(IOResult::Done(DbHeaderRead::Short {
-                                buf,
-                                len: actual,
-                                err,
-                            }))
-                        }
-                        Some(err) => Err(err.into()),
-                    };
+                    let expected = buf.len();
+                    let actual = bytes_read.load(Ordering::Acquire);
+                    if actual >= expected {
+                        return Ok(IOResult::Done(DbHeaderRead::Full(buf)));
+                    }
+                    return Ok(IOResult::Done(DbHeaderRead::Short {
+                        buf,
+                        len: actual,
+                        err: CompletionError::ShortRead {
+                            page_idx: 1, // header is on page 1
+                            expected,
+                            actual,
+                        },
+                    }));
                 }
             }
         }
@@ -3253,6 +3587,50 @@ impl Database {
         })
     }
 
+    /// The address of the WAL state that the connections of this database
+    /// share, to compare with [Pager::wal_shared_ptr].
+    #[cfg(feature = "test_helper")]
+    pub fn shared_wal_ptr(&self) -> usize {
+        Arc::as_ptr(&self.shared_wal) as usize
+    }
+
+    /// Indexes of the WAL read-lock slots that a connection of this database
+    /// holds.
+    #[cfg(feature = "test_helper")]
+    pub fn wal_read_slots_with_readers(&self) -> Vec<usize> {
+        self.shared_wal.read().read_slots_with_readers()
+    }
+
+    /// The oldest WAL frame that a reader in any process holds, or `None` if
+    /// no reader holds a WAL frame.
+    #[cfg(all(feature = "test_helper", host_shared_wal))]
+    pub fn shared_wal_min_active_reader_frame(&self) -> Option<u64> {
+        self.shared_wal_coordination_for_tests()
+            .min_active_reader_frame()
+    }
+
+    /// Whether a reader in any process reads only the database file.
+    #[cfg(all(feature = "test_helper", host_shared_wal))]
+    pub fn shared_wal_has_active_db_file_reader(&self) -> bool {
+        self.shared_wal_coordination_for_tests()
+            .has_active_db_file_reader()
+    }
+
+    /// The number of shared WAL frame index blocks that page lookups scanned
+    /// since the previous call.
+    #[cfg(all(feature = "test_helper", host_shared_wal))]
+    pub fn take_shared_wal_frame_index_blocks_scanned(&self) -> u64 {
+        self.shared_wal_coordination_for_tests()
+            .take_frame_index_blocks_scanned_for_tests()
+    }
+
+    #[cfg(all(feature = "test_helper", host_shared_wal))]
+    fn shared_wal_coordination_for_tests(&self) -> Arc<MappedSharedWalCoordination> {
+        self.shared_wal_coordination()
+            .unwrap()
+            .expect("the database must use shared WAL coordination")
+    }
+
     #[cfg(feature = "simulator")]
     pub fn shared_wal_snapshot_for_testing(&self) -> Result<Option<SharedWalTestingSnapshot>> {
         #[cfg(host_shared_wal)]
@@ -3346,127 +3724,249 @@ impl Database {
         )))
     }
 
-    fn init_pager(
-        &self,
-        requested_page_size: Option<usize>,
-        hdr_st: &mut DbHeaderReadState,
-        encryption_key: Option<&EncryptionKey>,
-        page_codec: Option<&Arc<dyn PageCodec>>,
-    ) -> IOResultOr<Pager> {
-        let cipher = self.encryption_cipher_mode.get();
-        let encrypted = encryption_key.is_some() || !matches!(cipher, CipherMode::None);
-
-        // For an existing (initialized) database, read the 512-byte header
-        // once (non-blocking) and recover both the reserved-space byte and the
-        // on-disk page size from it.
-        let (header_reserved_bytes, header_page_size) = if self.initialized() {
-            let header = return_if_io!(self.read_db_header_buf(hdr_st));
-            if let Some(codec) = page_codec {
-                // A codec may transform the magic bytes, so a short codec
-                // file cannot be judged here.
-                if let Some(err) = header.short_read() {
-                    return Err(err.into());
-                }
-                let header_info = codec.bootstrap_page_info(header.bytes())?;
-                let page_size_u32 = u32::try_from(header_info.page_size).map_err(|_| {
-                    LimboError::InvalidArgument(format!(
-                        "page codec reported invalid page size {}",
-                        header_info.page_size
-                    ))
-                })?;
-                let Some(page_size) = PageSize::new(page_size_u32) else {
-                    return Err(LimboError::InvalidArgument(format!(
-                        "page codec reported invalid page size {}",
-                        header_info.page_size
-                    ))
-                    .into());
-                };
-                if !page_size.has_valid_reserved_space(header_info.reserved_space) {
-                    return Err(LimboError::InvalidArgument(format!(
-                        "page codec reported invalid reserved space {} for page size {}",
-                        header_info.reserved_space,
-                        page_size.get()
-                    ))
-                    .into());
-                }
-                (Some(header_info.reserved_space), Some(page_size))
-            } else {
-                let (reserved, page_size) = Self::plain_header_page_info(&header, encrypted)?;
-                (Some(reserved), Some(page_size))
-            }
-        } else {
-            (None, None)
-        };
-        if let (Some(codec), Some(reserved_bytes)) = (page_codec, header_reserved_bytes) {
-            let required_reserved_bytes = codec.required_reserved_bytes();
-            if reserved_bytes != required_reserved_bytes {
-                return Err(LimboError::InvalidArgument(format!(
-                    "page codec requires exactly {required_reserved_bytes} reserved bytes, but database provides {reserved_bytes}"
-                )).into());
-            }
-        }
-
-        let reserved_bytes = header_reserved_bytes.or_else(|| {
-            if !matches!(cipher, CipherMode::None) {
-                // For encryption, use the cipher's metadata size
-                Some(cipher.metadata_size() as u8)
-            } else {
-                None
-            }
-        });
-        let disable_checksums = if let Some(reserved_bytes) = reserved_bytes {
-            // if the required reserved bytes for checksums is not present, disable checksums
-            reserved_bytes != CHECKSUM_REQUIRED_RESERVED_BYTES
-        } else {
-            false
-        };
-        // Check if WAL is enabled
+    fn init_pager(&self, header: AuthenticatedHeader) -> Result<Pager> {
         let shared_wal = self.shared_wal.read();
-
-        let page_size =
-            self.determine_actual_page_size(&shared_wal, requested_page_size, header_page_size)?;
-
-        let buffer_pool = self.buffer_pool.clone();
-        if self.initialized() {
-            buffer_pool.finalize_with_page_size(page_size.get() as usize)?;
-        }
-
         let wal_enabled = shared_wal.metadata.enabled.load(Ordering::SeqCst);
         let last_checksum_and_max_frame = shared_wal.last_checksum_and_max_frame();
         drop(shared_wal);
-        let pager_wal: Option<Arc<dyn Wal>> = if wal_enabled {
-            Some(self.build_wal(last_checksum_and_max_frame, buffer_pool.clone())?)
+        let pager_wal = if wal_enabled {
+            Some(self.build_wal(last_checksum_and_max_frame, self.buffer_pool.clone())?)
         } else {
             None
         };
-
-        let pager = Pager::new(
+        let mut pager = Pager::new(
             self.db_file.clone(),
             pager_wal,
             self.io.clone(),
             PageCache::default(),
-            buffer_pool,
+            self.buffer_pool.clone(),
             self.pager_state.clone(),
         )?;
+        pager.set_authenticated_header(header)?;
+        pager.enable_encryption(self.opts.enable_encryption);
         if self.initialized() {
-            pager.set_page_size(page_size);
+            self.buffer_pool
+                .finalize_with_page_size(pager.get_page_size_unchecked().get() as usize)?;
         }
-        if let Some(reserved_bytes) = reserved_bytes {
-            pager.set_reserved_space_bytes(reserved_bytes);
-        }
-        if disable_checksums {
-            pager.reset_checksum_context();
-        }
+        Ok(pager)
+    }
 
-        Ok(IOResult::Done(pager))
+    fn read_authenticated_header(
+        &self,
+        st: &mut HeaderAuthenticationState,
+        encryption_key: Option<&EncryptionKey>,
+        page_codec: Option<&Arc<dyn PageCodec>>,
+        use_cached_header: bool,
+    ) -> IOResultOr<AuthenticatedHeader> {
+        if encryption_key.is_some() && page_codec.is_some() {
+            return Err(LimboError::InvalidArgument(
+                "built-in encryption cannot be combined with an external page codec".to_string(),
+            )
+            .into());
+        }
+        let cipher = self.pager_state.encryption_cipher();
+        if cipher == CipherMode::None && encryption_key.is_some() {
+            return Err(LimboError::InvalidArgument(
+                "database was opened without encryption".into(),
+            )
+            .into());
+        }
+        if cipher != CipherMode::None && encryption_key.is_none() {
+            return Err(LimboError::InvalidArgument(
+                "encrypted database requires an encryption key".into(),
+            )
+            .into());
+        }
+        if encryption_key.is_some() && !self.opts.enable_encryption {
+            return Err(
+                LimboError::InvalidArgument("encryption is an opt in feature".into()).into(),
+            );
+        }
+        loop {
+            match st {
+                HeaderAuthenticationState::ReadHeader(hdr_st) => {
+                    if let Some(key) = encryption_key {
+                        if let Some(page_size) =
+                            self.pager_state.page_size().filter(|_| use_cached_header)
+                        {
+                            // The key check needs no I/O, so a wrong key fails before any read.
+                            let mut context = self.pager_state.verify_encryption_key(key)?;
+                            // Then read the header of an initialized database, although the page
+                            // size is cached. A connect then first waits for this read, before
+                            // its pager takes the WAL read lock for page 1, as for a plaintext
+                            // database. A host that suspends a connect in its first read
+                            // suspends it without that lock, so a blocking checkpoint that runs
+                            // meanwhile does not find a WAL reader. An MVCC checkpoint checks for
+                            // WAL readers only at its WAL step, after it has started.
+                            if self.initialized() {
+                                return_if_io!(self.read_db_header_buf(hdr_st));
+                            }
+                            context.set_page_size(page_size);
+                            let mut io_ctx = IOContext::default();
+                            io_ctx.set_encryption(context);
+                            return Ok(IOResult::Done(AuthenticatedHeader {
+                                database: self.pager_state.clone(),
+                                page_size,
+                                reserved_space: Some(cipher.metadata_size() as u8),
+                                io_ctx,
+                            }));
+                        }
+
+                        // Read the 512-byte header to recover the page size and reserved-space
+                        // byte before reading the complete encrypted page.
+                        let header = return_if_io!(self.read_db_header_buf(hdr_st));
+                        let (reserved_space, page_size) =
+                            Self::plain_header_page_info(&header, true)?;
+                        if !use_cached_header
+                            && (reserved_space as usize != cipher.metadata_size()
+                                || self
+                                    .pager_state
+                                    .page_size()
+                                    .is_some_and(|current| current != page_size))
+                        {
+                            return Err(LimboError::InvalidArgument(
+                                "external restore cannot change the encrypted database page layout"
+                                    .into(),
+                            )
+                            .into());
+                        }
+                        if reserved_space as usize != cipher.metadata_size() {
+                            return Err(LimboError::InvalidArgument(
+                                "encryption cipher does not match the database reserved bytes"
+                                    .into(),
+                            )
+                            .into());
+                        }
+                        // Set up encryption context BEFORE decoding the full header page.
+                        // For encrypted databases, page 1 has:
+                        // - Bytes 0-15: Turso magic header (replaces SQLite magic)
+                        // - Bytes 16-99: Unencrypted header metadata
+                        // - Bytes 100+: Encrypted content and per-page encryption metadata
+                        // The encryption context is needed to properly decrypt page 1 when reopening.
+                        let mut io_ctx = IOContext::default();
+                        io_ctx.set_encryption(EncryptionContext::new(
+                            cipher,
+                            key,
+                            page_size.get() as usize,
+                        )?);
+                        // Keep this authentication read out of the page cache. Normal pager
+                        // reads must still choose the current page from the WAL or database file.
+                        let buf = Arc::new(Buffer::new_temporary(page_size.get() as usize));
+                        let completion = new_header_read_completion(buf.clone());
+                        let completion = self.db_file.read_page(1, &io_ctx, completion)?;
+                        *st = HeaderAuthenticationState::ReadPage1 {
+                            database: self.pager_state.clone(),
+                            buf,
+                            completion,
+                            io_ctx,
+                        };
+                        continue;
+                    }
+
+                    let (mut reserved_space, header_page_size) = if self.initialized() {
+                        let header = return_if_io!(self.read_db_header_buf(hdr_st));
+                        if let Some(codec) = page_codec {
+                            // A codec may transform the magic bytes, so a short codec
+                            // file cannot be judged here.
+                            if let Some(err) = header.short_read() {
+                                return Err(err.into());
+                            }
+                            let info = codec.bootstrap_page_info(header.bytes())?;
+                            let page_size = u32::try_from(info.page_size)
+                                .ok()
+                                .and_then(PageSize::new)
+                                .ok_or_else(|| {
+                                    LimboError::InvalidArgument(format!(
+                                        "page codec reported invalid page size {}",
+                                        info.page_size
+                                    ))
+                                })?;
+                            if !page_size.has_valid_reserved_space(info.reserved_space) {
+                                return Err(LimboError::InvalidArgument(format!(
+                                    "page codec reported invalid reserved space {} for page size {}",
+                                    info.reserved_space,
+                                    page_size.get()
+                                )).into());
+                            }
+                            (Some(info.reserved_space), Some(page_size))
+                        } else {
+                            let (reserved, size) = Self::plain_header_page_info(&header, false)?;
+                            (Some(reserved), Some(size))
+                        }
+                    } else {
+                        (None, self.pager_state.page_size())
+                    };
+                    let page_size = self.determine_actual_page_size(
+                        &self.shared_wal.read(),
+                        None,
+                        header_page_size,
+                    )?;
+                    let mut io_ctx = IOContext::default();
+                    if reserved_space.is_some_and(|space| space != CHECKSUM_REQUIRED_RESERVED_BYTES)
+                    {
+                        // Disable checksums when the required reserved bytes are not present.
+                        io_ctx.reset_checksum();
+                    }
+                    if let Some(codec) = page_codec {
+                        let required = codec.required_reserved_bytes();
+                        if let Some(reserved) = reserved_space {
+                            if reserved != required {
+                                return Err(LimboError::InvalidArgument(format!(
+                                    "page codec requires exactly {required} reserved bytes, but database provides {reserved}"
+                                )).into());
+                            }
+                        } else if !page_size.has_valid_reserved_space(required) {
+                            return Err(LimboError::InvalidArgument(format!(
+                                "page codec requires {} reserved bytes, which leaves less than {} usable bytes for page size {}",
+                                required, PageSize::MIN_USABLE_SPACE, page_size.get()
+                            )).into());
+                        }
+                        io_ctx.set_page_codec(codec.clone());
+                        reserved_space = Some(required);
+                    }
+                    return Ok(IOResult::Done(AuthenticatedHeader {
+                        database: self.pager_state.clone(),
+                        page_size,
+                        reserved_space,
+                        io_ctx,
+                    }));
+                }
+                HeaderAuthenticationState::ReadPage1 { completion, .. } => {
+                    if let Some(err) = completion.get_error() {
+                        return Err(err.into());
+                    }
+                    if !completion.succeeded() {
+                        io_yield_one!(completion.clone());
+                    }
+                    let HeaderAuthenticationState::ReadPage1 {
+                        database,
+                        buf,
+                        io_ctx,
+                        ..
+                    } = std::mem::take(st)
+                    else {
+                        unreachable!("state is ReadPage1");
+                    };
+                    let header = bytemuck::from_bytes::<DatabaseHeader>(
+                        &buf.as_slice()[..DatabaseHeader::SIZE],
+                    );
+                    return Ok(IOResult::Done(AuthenticatedHeader {
+                        database,
+                        page_size: header.page_size,
+                        reserved_space: Some(header.reserved_space),
+                        io_ctx,
+                    }));
+                }
+            }
+        }
     }
 
     /// Recovers the page size and reserved-space byte from a database header
     /// that is not handled by a page codec.
     ///
     /// The magic bytes are not judged here: an encrypted database carries the
-    /// Turso prefix instead, and its key may arrive only after connect (PRAGMA
-    /// key). The magic is checked at open validation, where the key is known.
+    /// Turso prefix instead. The magic is checked at open validation, where
+    /// the key is known.
     fn plain_header_page_info(header: &DbHeaderRead, encrypted: bool) -> Result<(u8, PageSize)> {
         // SQLite zero-fills a file shorter than a page before judging its
         // header (btree.c lockBtree), so a short file is judged the same way.
@@ -3572,8 +4072,34 @@ impl Database {
         f(schema)
     }
 
+    /// An empty schema for this database, which shares the ranks of its enum
+    /// types with the others.
+    pub(crate) fn new_schema(&self) -> Result<Schema> {
+        let mut schema = self
+            .dialect
+            .new_schema(self.experimental_custom_types_enabled())?;
+        schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        Ok(schema)
+    }
+
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
         *self.schema.lock() = schema;
+    }
+
+    /// Replaces the shared schema with `schema` if it is still `expected`, the schema that was
+    /// read earlier. Returns whether it replaced it.
+    #[cfg(feature = "conn_raw_api")]
+    pub(crate) fn replace_schema_if_unchanged(
+        &self,
+        expected: &Arc<Schema>,
+        schema: Arc<Schema>,
+    ) -> bool {
+        let mut current = self.schema.lock();
+        if !Arc::ptr_eq(&current, expected) {
+            return false;
+        }
+        *current = schema;
+        true
     }
 
     /// Register an `InternalVirtualTable` into this database's catalog. The
@@ -3591,13 +4117,22 @@ impl Database {
     where
         T: InternalVirtualTable + 'static,
     {
-        let dialect = self.dialect();
-        self.with_schema_mut(|schema| schema.register_internal_vtab(dialect.as_ref(), table))
+        self.with_schema_mut(|schema| schema.register_internal_vtab(table))
+    }
+
+    /// Whether a REAL can be NaN in this database, from its dialect.
+    pub(crate) fn nan_policy(&self) -> crate::types::NanPolicy {
+        crate::types::NanPolicy::for_dialect(self.dialect.as_ref())
     }
 
     /// The SQL dialect this database was opened with.
     pub fn dialect(&self) -> Arc<dyn Dialect> {
         self.dialect.clone()
+    }
+
+    /// The SQL dialect this database was opened with, as a reference.
+    pub(crate) fn dialect_ref(&self) -> &dyn Dialect {
+        self.dialect.as_ref()
     }
 
     pub fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
@@ -3674,6 +4209,12 @@ impl Database {
         self.opts.enable_without_rowid
     }
 
+    /// Sets the last WAL frame that checkpoints of this database may copy into the database
+    /// file. `None` removes the cap. See [`CheckpointFrameCap`].
+    pub fn set_checkpoint_frame_cap(&self, cap: Option<crate::CheckpointFrameCap>) {
+        *self.shared_wal.read().runtime.checkpoint_frame_cap.lock() = cap;
+    }
+
     /// check if database is currently in MVCC mode
     pub fn mvcc_enabled(&self) -> bool {
         self.mv_store.load().is_some()
@@ -3687,6 +4228,31 @@ impl Database {
     #[cfg(feature = "test_helper")]
     pub fn get_pending_byte() -> u32 {
         Pager::get_pending_byte()
+    }
+
+    /// Whether a reader could take WAL read lock 0 now, which is the lock
+    /// that readers take when every WAL frame is backfilled into the database
+    /// file. A checkpoint holds it exclusively while it backfills.
+    #[cfg(feature = "test_helper")]
+    pub fn wal_read_lock_0_is_free_for_testing(&self) -> bool {
+        let shared = self.shared_wal.read();
+        let lock = &shared.runtime.read_locks[0];
+        let taken = lock.read();
+        if taken {
+            lock.unlock();
+        }
+        taken
+    }
+}
+
+/// `PRAGMA journal_mode = 'mvcc'`, which converts a database to MVCC. It is
+/// built as a statement so that opening a database parses no SQL.
+fn journal_mode_mvcc_pragma() -> ast::Stmt {
+    ast::Stmt::Pragma {
+        name: ast::QualifiedName::single(ast::Name::exact("journal_mode".to_string())),
+        body: Some(ast::PragmaBody::Equals(Box::new(ast::Expr::Name(
+            ast::Name::from_string("'mvcc'"),
+        )))),
     }
 }
 
@@ -3783,22 +4349,16 @@ impl DatabaseCatalog {
 
 #[cfg(test)]
 mod database_tests {
-    use crate::security::roles::SessionRole;
-    use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    };
+    use std::sync::Arc;
 
     use super::{is_memory_like, Database, DatabaseKey, InitState, DATABASE_MANAGER};
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::storage::encryption::EncryptionKey;
-    use crate::storage::page_transform::{
-        PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, PageLocation,
-    };
-    use crate::storage::sqlite3_ondisk::DatabaseHeader;
+    use crate::storage::page_transform::{PageCodec, PageCodecContext, PageCodecId};
     use crate::{
-        storage::database::DatabaseFile, CompletionError, ConnectOpts, Connection, DatabaseOpts,
-        DatabaseStorage, EngineDialect, IOResult, LimboError, OpenDbAsyncState, OpenFlags,
-        OpenOptions, PlatformIO, IO,
+        storage::database::DatabaseFile, ConnectOpts, DatabaseOpts, DatabaseStorage,
+        EncryptionOpts, IOResult, OpenDbAsyncState, OpenFlags, OpenOptions, PlatformIO,
+        SessionRole, IO,
     };
 
     #[test]
@@ -3809,6 +4369,160 @@ mod database_tests {
         assert!(is_memory_like(""));
         assert!(!is_memory_like("memory.db"));
         assert!(!is_memory_like("file:memory.db"));
+    }
+
+    #[test]
+    fn new_connection_requires_completed_pager_authentication() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let db = Database::open(
+            io.clone(),
+            ":memory:publication-key",
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true))
+                .encryption(EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: "01".repeat(32),
+                }),
+        )
+        .unwrap();
+        for (byte, accepted) in [(None, false), (Some(1), true), (Some(2), false)] {
+            let key = byte.map(|byte| EncryptionKey::new_256([byte; 32]));
+            let pager = crate::Pager::new(
+                db.db_file.clone(),
+                None,
+                io.clone(),
+                crate::storage::page_cache::PageCache::default(),
+                db.buffer_pool.clone(),
+                db.pager_state.clone(),
+            )
+            .unwrap();
+            assert!(!pager.is_authenticated());
+            assert!(db
+                .new_connection(
+                    crate::security::roles::RoleId::SUPERUSER,
+                    false,
+                    Arc::new(pager),
+                    key.clone(),
+                    0,
+                    super::ConnectionContext::default()
+                )
+                .is_err());
+
+            let pager = db._init(key.as_ref(), None);
+            assert_eq!(pager.is_ok(), accepted);
+            if let Ok(pager) = pager {
+                assert!(pager.is_authenticated());
+                assert!(db
+                    .new_connection(
+                        crate::security::roles::RoleId::SUPERUSER,
+                        false,
+                        Arc::new(pager),
+                        key,
+                        0,
+                        super::ConnectionContext::default()
+                    )
+                    .is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_header_is_bound_to_its_database() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let options = |byte| {
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(DatabaseOpts::new().with_encryption(true))
+                .encryption(crate::EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: format!("{byte:02x}").repeat(32),
+                })
+        };
+        let source = Database::open(io.clone(), ":memory:header-source", options(1)).unwrap();
+        for target_options in [
+            OpenOptions::new(Arc::new(DialectThatCannotParse)),
+            options(2),
+        ] {
+            let target =
+                Database::open(io.clone(), ":memory:header-target", target_options).unwrap();
+            let mut state = super::HeaderAuthenticationState::default();
+            let header = crate::util::IOExt::block(io.as_ref(), || {
+                source.read_authenticated_header(
+                    &mut state,
+                    Some(&EncryptionKey::new_256([1; 32])),
+                    None,
+                    true,
+                )
+            })
+            .unwrap();
+            let original_size = target.pager_state.page_size();
+            let original_cipher = target.encryption_cipher();
+            let error = target.init_pager(header).err().unwrap();
+            assert!(error.to_string().contains("belongs to another database"));
+            assert_eq!(target.pager_state.page_size(), original_size);
+            assert_eq!(target.encryption_cipher(), original_cipher);
+        }
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn cold_encrypted_init_authenticates_before_configuring_shared_buffers() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let path = ":memory:authenticated-cold-header";
+        let size = crate::storage::sqlite3_ondisk::PageSize::new(8192).unwrap();
+        let opts = DatabaseOpts::new().with_encryption(true);
+        let encryption = crate::EncryptionOpts {
+            cipher: "aegis256".into(),
+            hexkey: "01".repeat(32),
+        };
+        let warm = Database::open(
+            io.clone(),
+            path,
+            OpenOptions::new(Arc::new(DialectThatCannotParse))
+                .db_opts(opts)
+                .encryption(encryption.clone())
+                .page_size(size),
+        )
+        .unwrap();
+        let owner = warm
+            .connect(
+                ConnectOpts::new(SessionRole::Superuser)
+                    .with_encryption_key(Some(EncryptionKey::new_256([1; 32]))),
+            )
+            .unwrap();
+        let pager = owner.get_pager();
+        crate::util::IOExt::block(io.as_ref(), || pager.maybe_allocate_page1()).unwrap();
+        let file = Arc::new(DatabaseFile::new(
+            io.open_file(path, OpenFlags::Create, false).unwrap(),
+        ));
+        let cold = Database::new(
+            opts,
+            OpenFlags::Create,
+            path,
+            format!("{path}-wal"),
+            &io,
+            file,
+            Some(encryption),
+            size,
+            super::DatabaseAllocators::default(),
+            None,
+            Arc::new(DialectThatCannotParse),
+            &crate::native_ext::NativeExtensions::default(),
+        )
+        .unwrap();
+        assert_eq!(cold.pager_state.page_size(), None);
+        assert_eq!(cold.buffer_pool.get_page().len(), 4096);
+        assert!(cold
+            ._init(Some(&EncryptionKey::new_256([2; 32])), None)
+            .is_err());
+        assert_eq!(cold.pager_state.page_size(), None);
+        assert_eq!(cold.buffer_pool.get_page().len(), 4096);
+        let pager = cold
+            ._init(Some(&EncryptionKey::new_256([1; 32])), None)
+            .unwrap();
+        assert!(pager.is_authenticated());
+        assert!(Arc::ptr_eq(&pager.buffer_pool, &cold.buffer_pool));
+        assert_eq!(cold.pager_state.page_size(), Some(size));
+        assert_eq!(cold.buffer_pool.get_page().len(), 8192);
     }
 
     #[cfg(feature = "fs")]
@@ -3856,364 +4570,6 @@ mod database_tests {
         }
     }
 
-    #[derive(Debug)]
-    struct XorPageCodec {
-        mask: u8,
-        reserved_bytes: u8,
-    }
-
-    impl XorPageCodec {
-        fn transform(&self, page: &[u8], output: &mut [u8]) {
-            for (input, output) in page.iter().zip(output) {
-                *output = input ^ self.mask;
-            }
-        }
-    }
-
-    impl PageCodec for XorPageCodec {
-        fn codec_id(&self) -> PageCodecId {
-            let mut id = *b"xor-page-codec--";
-            id[15] = self.mask;
-            id[14] = self.reserved_bytes;
-            PageCodecId::new(id)
-        }
-
-        fn bootstrap_page_info(
-            &self,
-            raw_page1_prefix: &[u8],
-        ) -> crate::Result<PageCodecHeaderInfo> {
-            if raw_page1_prefix.len() < 21 {
-                return Err(LimboError::NotADB);
-            }
-
-            let decoded_magic = raw_page1_prefix[..16]
-                .iter()
-                .map(|byte| byte ^ self.mask)
-                .collect::<Vec<_>>();
-            if decoded_magic.as_slice() != b"SQLite format 3\0" {
-                return Err(LimboError::NotADB);
-            }
-
-            let ps_raw = u16::from_be_bytes([
-                raw_page1_prefix[16] ^ self.mask,
-                raw_page1_prefix[17] ^ self.mask,
-            ]);
-            let page_size = if ps_raw == 1 { 65536 } else { ps_raw as usize };
-            Ok(PageCodecHeaderInfo {
-                page_size,
-                reserved_space: raw_page1_prefix[20] ^ self.mask,
-            })
-        }
-
-        fn required_reserved_bytes(&self) -> u8 {
-            self.reserved_bytes
-        }
-
-        fn encode_page(
-            &self,
-            _context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            self.transform(input, output);
-            Ok(())
-        }
-
-        fn decode_page(
-            &self,
-            _context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            self.transform(input, output);
-            Ok(())
-        }
-    }
-
-    #[derive(Debug)]
-    struct CountingPageCodec {
-        inner: XorPageCodec,
-        database_page1_decodes: Arc<AtomicUsize>,
-    }
-
-    impl PageCodec for CountingPageCodec {
-        fn codec_id(&self) -> PageCodecId {
-            self.inner.codec_id()
-        }
-
-        fn bootstrap_page_info(
-            &self,
-            raw_page1_prefix: &[u8],
-        ) -> crate::Result<PageCodecHeaderInfo> {
-            self.inner.bootstrap_page_info(raw_page1_prefix)
-        }
-
-        fn required_reserved_bytes(&self) -> u8 {
-            self.inner.required_reserved_bytes()
-        }
-
-        fn encode_page(
-            &self,
-            context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            self.inner.encode_page(context, input, output)
-        }
-
-        fn decode_page(
-            &self,
-            context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            if context.page_no == DatabaseHeader::PAGE_ID as u32
-                && context.location == PageLocation::Database
-            {
-                self.database_page1_decodes.fetch_add(1, Ordering::Relaxed);
-            }
-            self.inner.decode_page(context, input, output)
-        }
-    }
-
-    #[derive(Debug)]
-    struct FailOncePageCodec {
-        inner: XorPageCodec,
-        fail_decode: Arc<AtomicBool>,
-        fail_context: PageCodecContext,
-    }
-
-    impl PageCodec for FailOncePageCodec {
-        fn codec_id(&self) -> PageCodecId {
-            self.inner.codec_id()
-        }
-
-        fn bootstrap_page_info(
-            &self,
-            raw_page1_prefix: &[u8],
-        ) -> crate::Result<PageCodecHeaderInfo> {
-            self.inner.bootstrap_page_info(raw_page1_prefix)
-        }
-
-        fn required_reserved_bytes(&self) -> u8 {
-            self.inner.required_reserved_bytes()
-        }
-
-        fn encode_page(
-            &self,
-            context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            self.inner.encode_page(context, input, output)
-        }
-
-        fn decode_page(
-            &self,
-            context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            if context == self.fail_context && self.fail_decode.swap(false, Ordering::Relaxed) {
-                return Err(LimboError::InternalError(
-                    "injected page decode failure".into(),
-                ));
-            }
-            self.inner.decode_page(context, input, output)
-        }
-    }
-
-    #[derive(Debug)]
-    struct LocationPageCodec;
-
-    impl LocationPageCodec {
-        const MASK: u8 = 0x6d;
-
-        fn byte_key(page_no: u32, location: PageLocation, offset: usize) -> u8 {
-            // Persisted transforms must not depend on the host pointer width.
-            let page_id_byte = (page_no as u64).to_le_bytes()[offset % std::mem::size_of::<u64>()];
-            let page_id_rotation =
-                ((offset / std::mem::size_of::<u64>()) % (u8::BITS as usize)) as u32;
-            Self::MASK
-                ^ page_id_byte.rotate_left(page_id_rotation)
-                ^ match location {
-                    PageLocation::Database => 0,
-                    PageLocation::Wal => 0xa5,
-                }
-        }
-
-        fn transform(input: &[u8], output: &mut [u8], context: PageCodecContext) {
-            for (offset, (input, output)) in input.iter().zip(output).enumerate() {
-                *output = input ^ Self::byte_key(context.page_no, context.location, offset);
-            }
-        }
-    }
-
-    impl PageCodec for LocationPageCodec {
-        fn codec_id(&self) -> PageCodecId {
-            PageCodecId::new(*b"location-page-co")
-        }
-
-        fn bootstrap_page_info(
-            &self,
-            raw_page1_prefix: &[u8],
-        ) -> crate::Result<PageCodecHeaderInfo> {
-            if raw_page1_prefix.len() < 21 {
-                return Err(LimboError::NotADB);
-            }
-            if !raw_page1_prefix[..16]
-                .iter()
-                .enumerate()
-                .zip(b"SQLite format 3\0")
-                .all(|((offset, encoded), expected)| {
-                    *encoded
-                        ^ Self::byte_key(
-                            DatabaseHeader::PAGE_ID as u32,
-                            PageLocation::Database,
-                            offset,
-                        )
-                        == *expected
-                })
-            {
-                return Err(LimboError::NotADB);
-            }
-
-            let page_size = u16::from_be_bytes([
-                raw_page1_prefix[16]
-                    ^ Self::byte_key(DatabaseHeader::PAGE_ID as u32, PageLocation::Database, 16),
-                raw_page1_prefix[17]
-                    ^ Self::byte_key(DatabaseHeader::PAGE_ID as u32, PageLocation::Database, 17),
-            ]);
-            Ok(PageCodecHeaderInfo {
-                page_size: if page_size == 1 {
-                    65_536
-                } else {
-                    page_size as usize
-                },
-                reserved_space: raw_page1_prefix[20]
-                    ^ Self::byte_key(DatabaseHeader::PAGE_ID as u32, PageLocation::Database, 20),
-            })
-        }
-
-        fn required_reserved_bytes(&self) -> u8 {
-            1
-        }
-
-        fn encode_page(
-            &self,
-            context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            Self::transform(input, output, context);
-            Ok(())
-        }
-
-        fn decode_page(
-            &self,
-            context: PageCodecContext,
-            input: &[u8],
-            output: &mut [u8],
-        ) -> crate::Result<()> {
-            Self::transform(input, output, context);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn location_page_codec_uses_full_page_id() {
-        let input = vec![0; 512];
-        let mut page_one = vec![0; input.len()];
-        let mut page_two_fifty_seven = vec![0; input.len()];
-        LocationPageCodec::transform(
-            &input,
-            &mut page_one,
-            PageCodecContext::new(1, PageLocation::Database),
-        );
-        LocationPageCodec::transform(
-            &input,
-            &mut page_two_fifty_seven,
-            PageCodecContext::new(257, PageLocation::Database),
-        );
-
-        assert_ne!(page_one, page_two_fifty_seven);
-
-        let mut decoded = vec![0; input.len()];
-        LocationPageCodec::transform(
-            &page_two_fifty_seven,
-            &mut decoded,
-            PageCodecContext::new(257, PageLocation::Database),
-        );
-        assert_eq!(decoded, input);
-    }
-
-    #[cfg(feature = "fs")]
-    fn open_with_page_codec_result(
-        io: Arc<dyn IO>,
-        path: &str,
-        codec: Arc<dyn PageCodec>,
-    ) -> crate::Result<Arc<Database>> {
-        open_with_page_codec_with_opts_result(io, path, codec, DatabaseOpts::new())
-    }
-
-    #[cfg(feature = "fs")]
-    fn open_with_page_codec_with_opts_result(
-        io: Arc<dyn IO>,
-        path: &str,
-        codec: Arc<dyn PageCodec>,
-        opts: DatabaseOpts,
-    ) -> crate::Result<Arc<Database>> {
-        let file = io.open_file(path, OpenFlags::Create, true).unwrap();
-        let db_file: Arc<dyn DatabaseStorage> = Arc::new(DatabaseFile::new(file));
-        let mut state = OpenDbAsyncState::new();
-        let options = OpenOptions::new(Arc::new(EngineDialect))
-            .storage(db_file)
-            .flags(OpenFlags::Create)
-            .db_opts(opts)
-            .page_codec(codec);
-
-        loop {
-            match Database::open_async(&mut state, io.clone(), path, &options)? {
-                IOResult::Done(db) => return Ok(db),
-                IOResult::IO(completion) => completion.wait(&*io)?,
-            }
-        }
-    }
-
-    #[cfg(feature = "fs")]
-    fn open_with_page_codec(
-        io: Arc<dyn IO>,
-        path: &str,
-        codec: Arc<dyn PageCodec>,
-    ) -> Arc<Database> {
-        open_with_page_codec_result(io, path, codec).unwrap()
-    }
-
-    #[cfg(feature = "fs")]
-    fn count_test_rows(conn: &Arc<Connection>) -> i64 {
-        let mut stmt = conn.prepare("select count(*) from test").unwrap();
-        let mut count = 0;
-        stmt.run_with_row_callback(|row| {
-            count = row.get(0).unwrap();
-            Ok(())
-        })
-        .unwrap();
-        count
-    }
-
-    #[cfg(feature = "fs")]
-    fn passive_checkpoint_busy(conn: &Arc<Connection>) -> crate::Result<i64> {
-        let mut stmt = conn.prepare("PRAGMA wal_checkpoint(PASSIVE)")?;
-        let mut busy = None;
-        stmt.run_with_row_callback(|row| {
-            busy = Some(row.get(0)?);
-            Ok(())
-        })?;
-        busy.ok_or_else(|| {
-            LimboError::InternalError("wal_checkpoint did not return a result row".to_owned())
-        })
-    }
-
     #[cfg(feature = "fs")]
     #[test]
     fn registry_entry_is_removed_when_last_database_reference_drops() {
@@ -4222,9 +4578,9 @@ mod database_tests {
         let path = path.to_str().unwrap();
         let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
 
-        let db = Database::open_file(io.clone(), path, Arc::new(EngineDialect)).unwrap();
+        let db = Database::open_file(io.clone(), path, Arc::new(DialectThatCannotParse)).unwrap();
         let file_key = DatabaseKey::File(crate::io::get_file_id(path).unwrap());
-        let reopened = Database::open_file(io, path, Arc::new(EngineDialect)).unwrap();
+        let reopened = Database::open_file(io, path, Arc::new(DialectThatCannotParse)).unwrap();
         assert!(Arc::ptr_eq(&db, &reopened));
         drop(reopened);
         assert!(DATABASE_MANAGER.lock().contains_key(&file_key));
@@ -4233,274 +4589,10 @@ mod database_tests {
 
         let name = "registry-entry-is-removed-when-last-database-reference-drops";
         let memory_key = DatabaseKey::SharedMemory(name.to_string());
-        let db = Database::open_shared_memory(name, Arc::new(EngineDialect)).unwrap();
+        let db = Database::open_shared_memory(name, Arc::new(DialectThatCannotParse)).unwrap();
         assert!(DATABASE_MANAGER.lock().contains_key(&memory_key));
         drop(db);
         assert!(!DATABASE_MANAGER.lock().contains_key(&memory_key));
-    }
-
-    #[cfg(feature = "fs")]
-    #[test]
-    fn page_codec_checkpoint_decodes_database_page1_for_identity() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("codec-checkpoint-identity.db");
-        let path = path.to_str().unwrap();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let database_page1_decodes = Arc::new(AtomicUsize::new(0));
-        let codec: Arc<dyn PageCodec> = Arc::new(CountingPageCodec {
-            inner: XorPageCodec {
-                mask: 0x5a,
-                reserved_bytes: 1,
-            },
-            database_page1_decodes: database_page1_decodes.clone(),
-        });
-        let db = open_with_page_codec(io, path, codec.clone());
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
-            .unwrap();
-        conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
-        conn.execute(
-            "create table test(id integer primary key, value text);
-             insert into test(value) values ('alpha');",
-        )
-        .unwrap();
-        conn.set_sync_mode(crate::SyncMode::Full);
-
-        database_page1_decodes.store(0, Ordering::Relaxed);
-        let checkpoint = conn
-            .checkpoint(crate::storage::wal::CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            })
-            .unwrap();
-
-        assert!(checkpoint.wal_checkpoint_backfilled > 0);
-        assert_eq!(
-            database_page1_decodes.load(Ordering::Relaxed),
-            1,
-            "checkpoint identity must decode database page 1 exactly once"
-        );
-    }
-
-    #[cfg(feature = "fs")]
-    #[test]
-    fn page_codec_checkpoint_recovers_after_page1_decode_failure() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("codec-checkpoint-retry.db");
-        let path = path.to_str().unwrap();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let fail_database_page1_decode = Arc::new(AtomicBool::new(false));
-        let codec: Arc<dyn PageCodec> = Arc::new(FailOncePageCodec {
-            inner: XorPageCodec {
-                mask: 0x5a,
-                reserved_bytes: 1,
-            },
-            fail_decode: fail_database_page1_decode.clone(),
-            fail_context: PageCodecContext::new(
-                DatabaseHeader::PAGE_ID as u32,
-                PageLocation::Database,
-            ),
-        });
-        let db = open_with_page_codec(io, path, codec.clone());
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
-            .unwrap();
-        conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
-        conn.execute(
-            "create table test(id integer primary key, value text);
-             insert into test(value) values ('alpha');",
-        )
-        .unwrap();
-        conn.set_sync_mode(crate::SyncMode::Full);
-
-        fail_database_page1_decode.store(true, Ordering::Relaxed);
-        let err = conn
-            .checkpoint(crate::storage::wal::CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            })
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            LimboError::CompletionError(CompletionError::PageCodecError { page_idx: 1 })
-        ));
-
-        let checkpoint = conn
-            .checkpoint(crate::storage::wal::CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            })
-            .unwrap();
-        assert!(checkpoint.wal_checkpoint_backfilled > 0);
-        assert_eq!(count_test_rows(&conn), 1);
-    }
-
-    #[cfg(feature = "fs")]
-    #[test]
-    fn pragma_checkpoint_codec_error_releases_checkpoint_lock() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("codec-pragma-checkpoint-retry.db");
-        let path = path.to_str().unwrap();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let fail_wal_page2_decode = Arc::new(AtomicBool::new(false));
-        let codec: Arc<dyn PageCodec> = Arc::new(FailOncePageCodec {
-            inner: XorPageCodec {
-                mask: 0x5a,
-                reserved_bytes: 1,
-            },
-            fail_decode: fail_wal_page2_decode.clone(),
-            fail_context: PageCodecContext::new(2, PageLocation::Wal),
-        });
-        let db = open_with_page_codec(io, path, codec.clone());
-        let writer = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
-            .unwrap();
-        writer.wal_auto_actions_disable();
-        writer.execute("PRAGMA journal_mode = 'wal'").unwrap();
-        writer
-            .execute(
-                "create table test(id integer primary key, value text);
-                 insert into test(value) values ('alpha');",
-            )
-            .unwrap();
-
-        let pager = writer.get_pager();
-        assert!(
-            pager.wal_pos().1 > 0,
-            "test setup must leave committed WAL frames"
-        );
-        assert_eq!(
-            pager.wal_backfill_frame(),
-            Some(0),
-            "test setup must not checkpoint the WAL before injecting the codec error"
-        );
-        assert!(
-            pager.wal_changed_pages_after(0).unwrap().contains(&2),
-            "test setup must leave page 2 in the WAL"
-        );
-
-        let first = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
-            .unwrap();
-        assert!(first.get_pager().has_wal());
-        fail_wal_page2_decode.store(true, Ordering::Relaxed);
-        let first_error = passive_checkpoint_busy(&first).unwrap_err();
-        assert!(matches!(first_error, LimboError::CheckpointFailed(_)));
-        assert!(!fail_wal_page2_decode.load(Ordering::Relaxed));
-
-        let second = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
-            .unwrap();
-        assert!(second.get_pager().has_wal());
-        let other_connection_retry = passive_checkpoint_busy(&second);
-        let same_connection_retry = passive_checkpoint_busy(&first);
-        assert!(
-            matches!(same_connection_retry, Ok(0)) && matches!(other_connection_retry, Ok(0)),
-            "checkpoint failure must not leave stale state or retain its guard: same connection \
-             returned {same_connection_retry:?}, other connection returned {other_connection_retry:?}"
-        );
-    }
-
-    #[cfg(feature = "fs")]
-    #[test]
-    fn page_codec_round_trips_wal_and_checkpointed_database_with_bootstrap_header() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("codec-roundtrip.db");
-        let path = path.to_str().unwrap();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let codec: Arc<dyn PageCodec> = Arc::new(XorPageCodec {
-            mask: 0x5a,
-            reserved_bytes: 1,
-        });
-
-        {
-            let db = open_with_page_codec(io.clone(), path, codec.clone());
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
-                .unwrap();
-            conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
-            conn.execute(
-                "create table test(id integer primary key, value text);
-                 insert into test(value) values ('alpha'), ('bravo');",
-            )
-            .unwrap();
-            assert_eq!(count_test_rows(&conn), 2);
-            conn.set_sync_mode(crate::SyncMode::Full);
-            let passive = conn
-                .checkpoint(crate::storage::wal::CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                })
-                .unwrap();
-            assert!(
-                passive.wal_checkpoint_backfilled > 0,
-                "PASSIVE checkpoint must backfill codec-transformed pages"
-            );
-            conn.execute("insert into test(value) values ('charlie')")
-                .unwrap();
-            let full = conn
-                .checkpoint(crate::storage::wal::CheckpointMode::Full)
-                .unwrap();
-            assert!(
-                full.wal_checkpoint_backfilled > 0,
-                "FULL checkpoint must backfill codec-transformed pages"
-            );
-            assert_eq!(count_test_rows(&conn), 3);
-        }
-
-        let raw_database = std::fs::read(path).unwrap();
-        assert_ne!(&raw_database[..16], b"SQLite format 3\0");
-
-        let reopened = open_with_page_codec(io, path, codec.clone());
-        let conn = reopened
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
-            .unwrap();
-        assert_eq!(count_test_rows(&conn), 3);
-    }
-
-    #[cfg(feature = "fs")]
-    #[test]
-    fn page_codec_reopens_live_wal_then_checkpointed_database() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("codec-live-wal-recovery.db");
-        let path = path.to_str().unwrap();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let codec: Arc<dyn PageCodec> = Arc::new(LocationPageCodec);
-
-        {
-            let db = open_with_page_codec(io.clone(), path, codec.clone());
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
-                .unwrap();
-            conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
-            conn.execute(
-                "create table test(id integer primary key, value text);
-                 insert into test(value) values ('alpha'), ('bravo'), ('charlie');",
-            )
-            .unwrap();
-            assert_eq!(count_test_rows(&conn), 3);
-        }
-        let wal_path = format!("{path}-wal");
-        assert!(
-            std::fs::metadata(&wal_path).unwrap().len() > 0,
-            "the first reopen must recover committed codec-transformed WAL frames"
-        );
-
-        {
-            let db = open_with_page_codec(io.clone(), path, codec.clone());
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
-                .unwrap();
-            assert_eq!(count_test_rows(&conn), 3);
-            let checkpoint = conn
-                .checkpoint(crate::storage::wal::CheckpointMode::Full)
-                .unwrap();
-            assert!(
-                checkpoint.wal_checkpoint_backfilled > 0,
-                "the recovery checkpoint must backfill codec-transformed WAL frames"
-            );
-        }
-        let db = open_with_page_codec(io, path, codec.clone());
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
-            .unwrap();
-        assert_eq!(count_test_rows(&conn), 3);
     }
 
     #[cfg(feature = "fs")]
@@ -4525,99 +4617,24 @@ mod database_tests {
     }
 
     #[cfg(feature = "fs")]
-    #[test]
-    fn page_codec_rejects_database_already_in_mvcc_mode() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("codec-existing-mvcc.db");
-        let path_str = path.to_str().unwrap();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    fn open_with_page_codec(
+        io: Arc<dyn IO>,
+        path: &str,
+        codec: Arc<dyn PageCodec>,
+    ) -> Arc<Database> {
+        let file = io.open_file(path, OpenFlags::Create, true).unwrap();
+        let db_file: Arc<dyn DatabaseStorage> = Arc::new(DatabaseFile::new(file));
+        let mut state = OpenDbAsyncState::new();
+        let options = OpenOptions::new(Arc::new(DialectThatCannotParse))
+            .storage(db_file)
+            .flags(OpenFlags::Create)
+            .page_codec(codec);
 
-        {
-            let db = Database::open_file_with_flags(
-                io.clone(),
-                path_str,
-                OpenFlags::Create,
-                DatabaseOpts::new(),
-                None,
-                Arc::new(EngineDialect),
-            )
-            .unwrap();
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        loop {
+            match Database::open_async(&mut state, io.clone(), path, &options).unwrap() {
+                IOResult::Done(db) => return db,
+                IOResult::IO(completion) => completion.wait(&*io).unwrap(),
+            }
         }
-
-        let codec: Arc<dyn PageCodec> = Arc::new(XorPageCodec {
-            mask: 0,
-            reserved_bytes: if cfg!(feature = "checksum") {
-                crate::storage::checksum::CHECKSUM_REQUIRED_RESERVED_BYTES
-            } else {
-                0
-            },
-        });
-        let err = open_with_page_codec_result(io.clone(), path_str, codec).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("external page codecs are not supported with MVCC databases"),
-            "unexpected error: {err}"
-        );
-
-        let db = Database::open_file_with_flags(
-            io,
-            path_str,
-            OpenFlags::Create,
-            DatabaseOpts::new(),
-            None,
-            Arc::new(EngineDialect),
-        )
-        .unwrap();
-        db.connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-    }
-
-    #[cfg(feature = "fs")]
-    #[test]
-    fn location_page_codec_round_trips_wal_checkpoint_and_overflow_pages() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("location-codec.db");
-        let path = path.to_str().unwrap();
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
-        let codec: Arc<dyn PageCodec> = Arc::new(LocationPageCodec);
-
-        {
-            let db = open_with_page_codec(io.clone(), path, codec.clone());
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
-                .unwrap();
-            conn.execute(
-                "create table test(id integer primary key, value blob);
-                 insert into test(value) values (zeroblob(12000));
-                 delete from test where id = 1;
-                 insert into test(value)
-                 values (cast(replace(printf('%0*d', 16000, 0), '0', 'x') as blob));",
-            )
-            .unwrap();
-            let checkpoint = conn
-                .checkpoint(crate::storage::wal::CheckpointMode::Full)
-                .unwrap();
-            assert!(checkpoint.wal_checkpoint_backfilled > 0);
-        }
-
-        let raw_database = std::fs::read(path).unwrap();
-        assert_ne!(&raw_database[..16], b"SQLite format 3\0");
-        let reopened = open_with_page_codec(io, path, codec.clone());
-        let conn = reopened
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
-            .unwrap();
-        let mut values: Vec<(i64, String)> = Vec::new();
-        conn.prepare("select length(value), hex(substr(value, 1, 8)) from test order by id")
-            .unwrap()
-            .run_with_row_callback(|row| {
-                values.push((row.get(0).unwrap(), row.get(1).unwrap()));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(values, vec![(16_000, "7878787878787878".to_string())]);
     }
 }

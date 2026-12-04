@@ -8,6 +8,7 @@ use super::plan::OperatorStateDef;
 use super::stream::{
     emit_operator_rowid_delta, open_ephemeral_delta, DeltaIdentity, EphemeralDelta,
 };
+use crate::ast;
 use crate::incremental::dag;
 use crate::namespace::NamespaceId;
 use crate::schema::Schema;
@@ -18,7 +19,6 @@ use crate::vdbe::insn::{
     to_u32, CmpInsFlags, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral,
 };
 use crate::{LimboError, Result};
-use turso_parser::ast;
 
 /// Emit one compound-query node from its already-materialized branch deltas.
 ///
@@ -547,7 +547,7 @@ fn emit_deduplicating_set_op(
             start_reg: to_u32(key_start),
             count: to_u32(k + 1),
             dest_reg: to_u32(c_index_record_reg),
-            index_name: Some(state_index.name.clone()),
+            index_name: Some(state_index.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -738,7 +738,7 @@ fn emit_deduplicating_set_op(
                 start_reg: to_u32(index_key_start),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(c_index_record_reg),
-                index_name: Some(state_index.name.clone()),
+                index_name: Some(state_index.name.as_str().to_string()),
                 affinity_str: None,
             });
             program.emit_insn(Insn::IdxInsert {
@@ -766,11 +766,7 @@ fn emit_deduplicating_set_op(
             cursor: state_cursor_id,
             key_reg: c_srid_reg,
             record_reg: c_state_record_reg,
-            flag: InsertFlags(
-                InsertFlags::REQUIRE_SEEK
-                    | InsertFlags::SKIP_LAST_ROWID
-                    | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-            ),
+            flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
             table_name: state_table_name.clone(),
         });
 
@@ -894,18 +890,14 @@ fn emit_deduplicating_set_op(
             cursor: append_cursor_id,
             key_reg: a_srid_reg,
             record_reg: a_state_record_reg,
-            flag: InsertFlags(
-                InsertFlags::REQUIRE_SEEK
-                    | InsertFlags::SKIP_LAST_ROWID
-                    | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-            ),
+            flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
             table_name: append_table_name.clone(),
         });
         program.emit_insn(Insn::MakeRecord {
             start_reg: to_u32(akey_start),
             count: 3,
             dest_reg: to_u32(a_index_record_reg),
-            index_name: Some(append_index.name.clone()),
+            index_name: Some(append_index.name.as_str().to_string()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
@@ -992,11 +984,7 @@ fn emit_deduplicating_set_op(
             cursor: append_cursor_id,
             key_reg: a_srid_reg,
             record_reg: a_state_record_reg,
-            flag: InsertFlags(
-                InsertFlags::REQUIRE_SEEK
-                    | InsertFlags::SKIP_LAST_ROWID
-                    | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT,
-            ),
+            flag: InsertFlags(InsertFlags::REQUIRE_SEEK | InsertFlags::SKIP_STATEMENT_CHANGE_COUNT),
             table_name: append_table_name.clone(),
         });
 

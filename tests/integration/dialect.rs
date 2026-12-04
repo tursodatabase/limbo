@@ -1,4 +1,10 @@
+use std::cmp::Ordering as CmpOrdering;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use turso_core::ast::Cmd;
+use turso_core::ast::CreateTableBody;
+use turso_core::ast::QualifiedName;
+use turso_core::ast::Stmt;
 use turso_core::dialect::*;
 use turso_core::function::ScalarFunc;
 use turso_core::io::PlatformIO;
@@ -10,7 +16,11 @@ use turso_core::security::roles::SessionRole;
 use turso_core::storage::database::DatabaseFile;
 use turso_core::sync::atomic::AtomicUsize;
 use turso_core::sync::atomic::Ordering;
+use turso_core::type_ordering::{EnumRanks, OrderingDef, RankSource, TypeOrdering};
+use turso_core::types::Conversion;
+use turso_core::types::EnumValue;
 use turso_core::types::IOResultOr;
+use turso_core::types::Type;
 use turso_core::vdbe::Register;
 use turso_core::ConnectOpts;
 use turso_core::Connection;
@@ -26,6 +36,7 @@ use turso_core::OpenOptions;
 use turso_core::Result;
 use turso_core::StatementStatusCounter;
 use turso_core::Value;
+use turso_core::ValueRef;
 use turso_core::IO;
 use turso_ext::ConstraintInfo;
 use turso_ext::ConstraintUsage;
@@ -33,10 +44,6 @@ use turso_ext::IndexInfo;
 use turso_ext::OrderByInfo;
 use turso_ext::ResultCode;
 use turso_ext::VTabKind;
-use turso_parser::ast::Cmd;
-use turso_parser::ast::CreateTableBody;
-use turso_parser::ast::QualifiedName;
-use turso_parser::ast::Stmt;
 use turso_sqlite::SqliteDialect;
 
 /// A dialect that counts schema-row parses and strips a `/* test */ `
@@ -57,19 +64,30 @@ impl Dialect for TestDialect {
     fn parse_internal(
         &self,
         sql: &str,
-    ) -> turso_core::Result<(Option<turso_parser::ast::Cmd>, usize)> {
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
         turso_sqlite::SqliteDialect.parse_internal(sql)
     }
 
     fn parse_internal_column_definition(
         &self,
         sql: &str,
-    ) -> turso_core::Result<turso_parser::ast::ColumnDefinition> {
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -157,19 +175,30 @@ impl Dialect for StrictTestDialect {
     fn parse_internal(
         &self,
         sql: &str,
-    ) -> turso_core::Result<(Option<turso_parser::ast::Cmd>, usize)> {
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
         turso_sqlite::SqliteDialect.parse_internal(sql)
     }
 
     fn parse_internal_column_definition(
         &self,
         sql: &str,
-    ) -> turso_core::Result<turso_parser::ast::ColumnDefinition> {
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -540,19 +569,30 @@ impl Dialect for NoFunctionsDialect {
     fn parse_internal(
         &self,
         sql: &str,
-    ) -> turso_core::Result<(Option<turso_parser::ast::Cmd>, usize)> {
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
         turso_sqlite::SqliteDialect.parse_internal(sql)
     }
 
     fn parse_internal_column_definition(
         &self,
         sql: &str,
-    ) -> turso_core::Result<turso_parser::ast::ColumnDefinition> {
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -602,19 +642,30 @@ impl Dialect for ShoutingUpperDialect {
     fn parse_internal(
         &self,
         sql: &str,
-    ) -> turso_core::Result<(Option<turso_parser::ast::Cmd>, usize)> {
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
         turso_sqlite::SqliteDialect.parse_internal(sql)
     }
 
     fn parse_internal_column_definition(
         &self,
         sql: &str,
-    ) -> turso_core::Result<turso_parser::ast::ColumnDefinition> {
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -681,6 +732,383 @@ fn dialect_owns_builtin_scalar_function_behavior() {
             Value::build_text("HI!"),
             Value::build_text("abc"),
             Value::from_i64(7),
+        ]]
+    );
+    conn.close().unwrap();
+}
+
+/// A dialect that is SQLite's but has no `-` and no `<` for a text operand,
+/// and reads a string literal next to an integer as an integer.
+struct NoMinusForTextDialect;
+
+impl Dialect for NoMinusForTextDialect {
+    fn name(&self) -> &'static str {
+        "no-minus-for-text"
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
+    fn parse_internal(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
+        turso_sqlite::SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_internal_column_definition(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
+        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
+    }
+
+    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
+        turso_core::dialect::parse_table_sql_ast(self, sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        turso_core::dialect::table_sql_for_replay(self, sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        _input: &str,
+        tbl_name: &QualifiedName,
+        body: &CreateTableBody,
+    ) -> Result<String> {
+        turso_core::dialect::format_table_sql(tbl_name, body)
+    }
+
+    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn choose_list_operator(
+        &self,
+        _op: &str,
+        operands: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<OperatorChoice>> {
+        let values = operands().len() - 1;
+        if values > 1 {
+            return Err(LimboError::ParseError(format!(
+                "no IN list of {values} values"
+            )));
+        }
+        Ok(None)
+    }
+
+    fn choose_common_type(
+        &self,
+        results: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<Option<turso_core::ast::Type>> {
+        let has_integer = results().iter().any(|result| {
+            matches!(
+                result,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    ..
+                }
+            )
+        });
+        Ok(has_integer.then(|| turso_core::ast::Type {
+            name: "REAL".to_string(),
+            size: None,
+            array_dimensions: 0,
+        }))
+    }
+
+    fn choose_function(
+        &self,
+        name: &str,
+        _windowed: bool,
+        args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice> {
+        let args = args();
+        let is_integer = |arg: &OperandType| {
+            matches!(
+                arg,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    ..
+                }
+            )
+        };
+        let is_text = |arg: &OperandType| {
+            matches!(
+                arg,
+                OperandType::Engine {
+                    ty: EngineType::Text,
+                    ..
+                }
+            )
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "lower" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![Some(turso_core::ast::Type {
+                    name: "REAL".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                })],
+                cast_result: None,
+            })),
+            "upper" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: Some("typeof".to_string()),
+                cast_args: vec![],
+                cast_result: Some(turso_core::ast::Type {
+                    name: "BLOB".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            })),
+            "abs" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![],
+                cast_result: Some(turso_core::ast::Type {
+                    name: "REAL".to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            })),
+            "trim" if args.iter().any(is_text) => Err(LimboError::ParseError(
+                "no function trim for text".to_string(),
+            )),
+            _ => Ok(FunctionChoice::LeftToTheEngine),
+        }
+    }
+
+    fn choose_operator(
+        &self,
+        op: &str,
+        operands: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<OperatorChoice> {
+        let operands = operands();
+        let type_names: Vec<String> = operands
+            .iter()
+            .map(|operand| match operand {
+                OperandType::Registered(ty) => ty.name.to_ascii_lowercase(),
+                OperandType::Enum(ty) => format!("enum {}", ty.name.to_ascii_lowercase()),
+                OperandType::Engine { ty, .. } => ty.sql_name().to_ascii_lowercase(),
+                OperandType::StringLiteral(_) => "literal".to_string(),
+                OperandType::Untyped => "untyped".to_string(),
+                OperandType::Unnamed => "unnamed".to_string(),
+            })
+            .collect();
+        if op == "=" && type_names.iter().any(|name| name.starts_with("enum ")) {
+            return Err(LimboError::ParseError(format!(
+                "no operator = for {}",
+                type_names.join(" and ")
+            )));
+        }
+        if matches!(op, "-" | "<") && type_names.iter().any(|name| name == "text") {
+            return Err(LimboError::ParseError(format!(
+                "no operator {op} for {}",
+                type_names.join(" and ")
+            )));
+        }
+        let has_integer = operands.iter().any(|operand| {
+            matches!(
+                operand,
+                OperandType::Engine {
+                    ty: EngineType::Integer,
+                    ..
+                }
+            )
+        });
+        let integer = turso_core::ast::Type {
+            name: "INTEGER".to_string(),
+            size: None,
+            array_dimensions: 0,
+        };
+        Ok(if has_integer {
+            OperatorChoice::Chosen(ChosenOperator {
+                id: 0,
+                operands: vec![integer; operands.len()],
+                cast_operands: vec![],
+                function: None,
+            })
+        } else {
+            OperatorChoice::LeftToTheEngine
+        })
+    }
+}
+
+#[test]
+fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('5', 7)").unwrap();
+
+    let error = |sql: &str| conn.prepare(sql).err().map(|error| error.to_string());
+    for sql in [
+        "SELECT i IN (1, 2) FROM t",
+        "SELECT i IN (s, 1, 2) FROM t",
+        "SELECT i NOT IN (1, 2, 3) FROM t",
+    ] {
+        let error = error(sql).unwrap_or_else(|| panic!("{sql} did not fail"));
+        assert!(error.contains("no IN list of"), "{sql}: {error}");
+    }
+    for sql in ["SELECT i IN (1) FROM t", "SELECT i IN (s, 7) FROM t"] {
+        assert!(error(sql).is_none(), "{sql}");
+    }
+    conn.close().unwrap();
+}
+
+#[test]
+fn dialect_is_told_that_an_operand_is_an_enum() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    conn.execute("CREATE TABLE t (m mood, n INTEGER) STRICT")
+        .unwrap();
+
+    let error = conn.prepare("SELECT m FROM t WHERE m = 'sad'").err();
+    assert!(
+        error.as_ref().is_some_and(|error| error
+            .to_string()
+            .contains("no operator = for enum mood and literal")),
+        "{error:?}"
+    );
+    conn.prepare("SELECT n FROM t WHERE n = 1").unwrap();
+}
+
+#[test]
+fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('5', 7)").unwrap();
+
+    let error = |sql: &str| conn.prepare(sql).err().map(|error| error.to_string());
+    for (sql, message) in [
+        ("SELECT s - 1 FROM t", "no operator - for text and integer"),
+        ("SELECT 1 - s FROM t", "no operator - for integer and text"),
+        ("SELECT -s FROM t", "no operator - for text"),
+        (
+            "SELECT s - 'a' FROM t",
+            "no operator - for text and literal",
+        ),
+        ("SELECT s < 1 FROM t", "no operator < for text and integer"),
+        (
+            "SELECT (i, s) < (1, 1) FROM t",
+            "no operator < for text and integer",
+        ),
+        (
+            "SELECT 1 FROM t WHERE 0 AND i < s",
+            "no operator < for integer and text",
+        ),
+    ] {
+        let error = error(sql).unwrap_or_else(|| panic!("{sql} did not fail"));
+        assert!(error.contains(message), "{sql}: {error}");
+    }
+
+    let rows = conn
+        .prepare("SELECT i - 1, -i, i < 1, s + 1, s > 1, 7 = '7', i IN ('7') FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::from_i64(6),
+            Value::from_i64(-7),
+            Value::from_i64(0),
+            Value::from_i64(6),
+            Value::from_i64(1),
+            Value::from_i64(1),
+            Value::from_i64(1),
+        ]]
+    );
+    conn.close().unwrap();
+}
+
+#[test]
+fn dialect_chooses_a_function_by_the_types_of_its_arguments() {
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
+        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (s TEXT, i INTEGER) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('Ab', 7)").unwrap();
+
+    let error = conn
+        .prepare("SELECT trim(s) FROM t")
+        .err()
+        .map(|error| error.to_string())
+        .expect("the dialect refuses trim of a text");
+    assert!(error.contains("no function trim for text"), "{error}");
+
+    // The dialect casts a CASE whose results have an integer to a REAL.
+    let rows = conn
+        .prepare("SELECT CASE WHEN i > 0 THEN i ELSE 0 END, CASE WHEN i > 0 THEN s END FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_f64(7.0), Value::build_text("Ab")]]
+    );
+
+    // The dialect casts the argument of lower, replaces upper by typeof and
+    // casts its result to a BLOB, and casts the result of abs, which keeps
+    // its name. It leaves the calls whose arguments it does not choose on.
+    let rows = conn
+        .prepare("SELECT lower(i), upper(i), lower(s), upper(s), trim(i), abs(i) FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::build_text("7.0"),
+            turso_core::types::value_blob_from_slice(b"integer")
+                .map(Value::from_blob)
+                .expect(turso_core::alloc::ALLOC_ERR_MSG),
+            Value::build_text("ab"),
+            Value::build_text("AB"),
+            Value::build_text("7"),
+            Value::from_f64(7.0),
         ]]
     );
     conn.close().unwrap();
@@ -1125,19 +1553,30 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
     fn parse_internal(
         &self,
         sql: &str,
-    ) -> turso_core::Result<(Option<turso_parser::ast::Cmd>, usize)> {
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
         turso_sqlite::SqliteDialect.parse_internal(sql)
     }
 
     fn parse_internal_column_definition(
         &self,
         sql: &str,
-    ) -> turso_core::Result<turso_parser::ast::ColumnDefinition> {
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -1152,6 +1591,1501 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        turso_core::schema::builtin::schema_builder(self, enable_custom_types)
+        turso_core::schema::builtin::schema_builder(enable_custom_types)
     }
+}
+
+#[test]
+fn dialect_registers_a_type_written_in_rust() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-rust-type.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    // `bool` is another name of the boolean type of core.
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s loud, b boolean, b2 bool) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'Hello', 'si', 'no'), (2, NULL, NULL, NULL)")
+        .unwrap();
+    let rows = conn
+        .prepare("SELECT s, b, b2 FROM t ORDER BY id")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            // ENCODE stored HELLO, and DECODE added the question mark.
+            vec![
+                Value::build_text("HELLO?"),
+                Value::from_i64(1),
+                Value::from_i64(0)
+            ],
+            // Neither runs on NULL.
+            vec![Value::Null, Value::Null, Value::Null],
+        ]
+    );
+
+    // The boolean type of the dialect replaced the type of core, which
+    // reads `yes` as true, under both of its names.
+    for values in ["(3, 'x', 'yes', 'no')", "(3, 'x', 'si', 'yes')"] {
+        let error = conn
+            .execute(format!("INSERT INTO t VALUES {values}"))
+            .unwrap_err();
+        assert!(error.to_string().contains("not si or no"), "{error}");
+    }
+    conn.close().unwrap();
+}
+
+/// A type with a cast conversion takes values in a CAST that a column of the
+/// type refuses.
+#[test]
+fn cast_conversion_of_a_type_runs_in_a_cast_and_not_in_a_column() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-type-cast.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    // The conversion turns 5 into `si`, which ENCODE reads. It leaves text
+    // to ENCODE, and it does not run on NULL.
+    conn.execute("CREATE DOMAIN flag AS boolean").unwrap();
+    let rows = conn
+        .prepare(
+            "SELECT CAST(5 AS boolean), CAST(0 AS boolean), CAST('si' AS boolean), \
+             CAST(NULL AS boolean), CAST(5 AS flag)",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::from_i64(1),
+            Value::from_i64(0),
+            Value::from_i64(1),
+            Value::Null,
+            // A domain converts as the type it is based on.
+            Value::from_i64(1),
+        ]]
+    );
+
+    // Text that ENCODE refuses fails in a CAST too.
+    let error = conn
+        .prepare("SELECT CAST('yes' AS boolean)")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap_err();
+    assert!(error.to_string().contains("yes is not si or no"), "{error}");
+
+    // A column of the type does not run the conversion.
+    conn.execute("CREATE TABLE t (b boolean) STRICT").unwrap();
+    let error = conn.execute("INSERT INTO t VALUES (5)").unwrap_err();
+    assert!(error.to_string().contains("5 is not si or no"), "{error}");
+    conn.close().unwrap();
+}
+
+/// A comparison is reported as the type that a dialect registers for
+/// conditions.
+#[test]
+fn conditions_are_reported_as_the_type_a_dialect_registers_for_them() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-conditions.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (a INTEGER, f truth) STRICT")
+        .unwrap();
+
+    let declared_names = |sql: &str| -> Vec<String> {
+        let stmt = conn.prepare(sql).unwrap();
+        (0..stmt.num_columns())
+            .map(|index| {
+                stmt.get_column_type_info(index)
+                    .unwrap()
+                    .unwrap()
+                    .declared_name
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        declared_names(
+            "SELECT a < 2, NOT a, a IN (1, 2), a IS NULL, a BETWEEN 1 AND 2, \
+             'a' LIKE 'a', EXISTS (SELECT 1), a < 2 AND a > 0 FROM t"
+        ),
+        vec!["truth"; 8]
+    );
+    // A condition keeps its type through a subquery, and with a value of
+    // the type in a CASE.
+    assert_eq!(
+        declared_names(
+            "SELECT x, CASE WHEN x THEN f ELSE a < 2 END FROM (SELECT a < 2 AS x, a, f FROM t)"
+        ),
+        vec!["truth"; 2]
+    );
+    // A condition keeps its type in a VALUES list.
+    assert_eq!(declared_names("VALUES (1 < 2), (NOT 1)"), vec!["truth"]);
+    assert_eq!(
+        declared_names("SELECT column1 FROM (VALUES (1 < 2))"),
+        vec!["truth"]
+    );
+    assert_eq!(
+        declared_names("WITH c AS (VALUES (1 < 2)) SELECT * FROM c"),
+        vec!["truth"]
+    );
+    assert_eq!(
+        declared_names("VALUES (1 < 2) UNION ALL VALUES (NOT 1)"),
+        vec!["truth"]
+    );
+    // A condition and an integer in a CASE give an integer.
+    assert_eq!(
+        declared_names("SELECT CASE WHEN a THEN a < 2 ELSE 5 END FROM t"),
+        vec!["INTEGER"]
+    );
+    // A condition has the operators of the type, and truth declares none.
+    for sql in ["SELECT (a < 2) + 1 FROM t", "SELECT f + 1 FROM t"] {
+        let error = conn.prepare(sql).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("operator does not exist: truth + integer"),
+            "{error}"
+        );
+    }
+
+    // The value is still the integer 1 or 0.
+    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    let rows = conn
+        .prepare("SELECT a < 2, a > 2 FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows, vec![vec![Value::from_i64(1), Value::from_i64(0)]]);
+    conn.close().unwrap();
+}
+
+#[test]
+fn schema_has_at_most_one_type_of_conditions() {
+    let builder = || {
+        turso_core::schema::builtin::schema_builder(true)
+            .unwrap()
+            .builtin_type(&Truth)
+    };
+    assert!(builder().unwrap().builtin_type(&Truth).is_ok());
+    let Err(error) = builder().unwrap().builtin_type(&Verdict) else {
+        panic!("a second type of conditions was accepted");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("truth and verdict are both the type of conditions"),
+        "{error}"
+    );
+}
+
+/// A primary key of a type that can be a rowid alias is the rowid of its
+/// table, and the type still checks the values written to it.
+#[test]
+fn primary_key_of_a_type_that_can_be_a_rowid_alias_is_the_rowid() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-rowid-alias.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (k percent PRIMARY KEY, v TEXT) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (7, 'a')").unwrap();
+    let rows = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    assert_eq!(
+        rows("SELECT rowid, k FROM t"),
+        vec![vec![Value::from_i64(7), Value::from_i64(7)]]
+    );
+    assert_eq!(
+        rows("SELECT count(*) FROM sqlite_schema WHERE type = 'index'"),
+        vec![vec![Value::from_i64(0)]]
+    );
+
+    for sql in [
+        "INSERT INTO t VALUES (101, 'b')",
+        "UPDATE t SET k = 101",
+        "INSERT INTO t VALUES (7, 'b') ON CONFLICT (k) DO UPDATE SET k = 101",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert!(
+            error.to_string().contains("101 is not a percent"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(rows("SELECT k FROM t"), vec![vec![Value::from_i64(7)]]);
+
+    // A key of a type that does not say so has an index of its own.
+    conn.execute("CREATE TABLE u (k truth PRIMARY KEY) STRICT")
+        .unwrap();
+    assert_eq!(
+        rows("SELECT count(*) FROM sqlite_schema WHERE type = 'index'"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    conn.close().unwrap();
+}
+
+/// A zero of a type with BASE real is stored and read with its sign, from the
+/// table and from an index. A zero in a REAL column loses it, as in SQLite.
+#[test]
+fn zero_of_a_type_with_base_real_is_stored_with_its_sign() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-zero-sign.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (kept signed_real, dropped REAL) STRICT")
+        .unwrap();
+    conn.execute("CREATE INDEX t_kept ON t (kept)").unwrap();
+    conn.execute("CREATE INDEX t_dropped ON t (dropped)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (-0.0, -0.0), (2, 2)")
+        .unwrap();
+    conn.execute("UPDATE t SET kept = kept, dropped = dropped")
+        .unwrap();
+    let sign_is_negative = |sql: &str| {
+        let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+        let [Value::Numeric(Numeric::Float(zero))] = rows[0][..] else {
+            panic!("{sql} must give a REAL, got {rows:?}");
+        };
+        assert_eq!(f64::from(zero), 0.0, "{sql}");
+        f64::from(zero).is_sign_negative()
+    };
+    assert!(sign_is_negative(
+        "SELECT kept FROM t NOT INDEXED WHERE kept = 0"
+    ));
+    assert!(sign_is_negative(
+        "SELECT kept FROM t INDEXED BY t_kept WHERE kept = 0"
+    ));
+    assert!(sign_is_negative("SELECT CAST(-0.0 AS signed_real)"));
+    assert!(!sign_is_negative(
+        "SELECT dropped FROM t NOT INDEXED WHERE dropped = 0"
+    ));
+    assert!(!sign_is_negative(
+        "SELECT dropped FROM t INDEXED BY t_dropped WHERE dropped = 0"
+    ));
+    let rows = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+    assert_eq!(
+        rows("SELECT kept FROM t ORDER BY kept DESC LIMIT 1"),
+        vec![vec![Value::from_f64(2.0)]]
+    );
+    conn.close().unwrap();
+}
+
+/// The function that a dialect names for an operator runs it, and the result
+/// has the type the dialect gives.
+#[test]
+fn function_a_dialect_names_for_an_operator_runs_it() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(
+        &io,
+        "dialect-operator-function.db",
+        Arc::new(RustTypesDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (p percent, q percent) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (30, 40)").unwrap();
+    let row = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap()[0].clone();
+
+    // `+` of two percents is the larger one. The result is a percent, so the
+    // second `+` is too.
+    assert_eq!(
+        row("SELECT p + q, p + q + p FROM t"),
+        vec![Value::from_i64(40), Value::from_i64(40)]
+    );
+    // `||` of two percents is the smaller one, and `||` of a percent and text
+    // is the engine's concatenation, because the dialect chose no function.
+    assert_eq!(
+        row("SELECT p || q, p || q || q FROM t"),
+        vec![Value::from_i64(30), Value::from_i64(30)]
+    );
+    assert_eq!(
+        row("SELECT p || 'x' FROM t"),
+        vec![Value::build_text("30x")]
+    );
+    // `LIKE` is the operator `~~`: the dialect chose `min` for two percents, and
+    // `NOT LIKE` negates what the function gives. With a text operand the
+    // dialect chose nothing, so the engine's LIKE runs.
+    assert_eq!(
+        row("SELECT p LIKE q, p NOT LIKE q FROM t"),
+        vec![Value::from_i64(30), Value::from_i64(0)]
+    );
+    assert_eq!(
+        row("SELECT p LIKE '3%', p NOT LIKE '3%' FROM t"),
+        vec![Value::from_i64(1), Value::from_i64(0)]
+    );
+    // The dialect names no function for `-`, and the type has none.
+    let error = conn.prepare("SELECT q - p FROM t").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("operator does not exist: percent - percent"),
+        "{error}"
+    );
+    conn.close().unwrap();
+}
+
+#[test]
+fn a_type_with_an_encode_cannot_be_a_rowid_alias() {
+    let Err(error) = turso_core::schema::builtin::schema_builder(true)
+        .unwrap()
+        .builtin_type(&EncodedRowid)
+    else {
+        panic!("a rowid alias type with an ENCODE was accepted");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("must have BASE integer and no ENCODE or DECODE"),
+        "{error}"
+    );
+}
+
+/// A dialect that registers five types written in Rust: `loud`, a
+/// `boolean` that replaces the type of core, `truth`, the type of
+/// conditions, `percent`, whose primary key is the rowid, and
+/// `magnitude_int`, which has an order of its own.
+struct RustTypesDialect;
+
+impl Dialect for RustTypesDialect {
+    fn name(&self) -> &'static str {
+        "rust-types"
+    }
+
+    fn parse_internal(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
+        turso_sqlite::SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_internal_column_definition(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
+        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
+    }
+
+    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
+    fn schema_builder(
+        &self,
+        enable_custom_types: bool,
+    ) -> Result<turso_core::schema::SchemaBuilder> {
+        turso_core::schema::builtin::schema_builder(enable_custom_types)?
+            .builtin_type(&Loud)?
+            .builtin_type(&SiNoBoolean)?
+            .builtin_type(&Truth)?
+            .builtin_type(&Percent)?
+            .builtin_type(&MagnitudeInt)?
+            .builtin_type(&SignedReal)
+    }
+
+    fn choose_operator(
+        &self,
+        op: &str,
+        operands: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<OperatorChoice> {
+        let is_percent = |operand: &OperandType| matches!(operand, OperandType::Registered(ty) if ty.name == "percent");
+        let operands = operands();
+        if !matches!(op, "+" | "||" | "~~") || !operands.iter().all(is_percent) {
+            return Ok(OperatorChoice::LeftToTheEngine);
+        }
+        let percent = turso_core::ast::Type {
+            name: "percent".to_string(),
+            size: None,
+            array_dimensions: 0,
+        };
+        Ok(OperatorChoice::Chosen(ChosenOperator {
+            id: 0,
+            operands: vec![percent.clone(); operands.len()],
+            cast_operands: vec![],
+            function: Some(OperatorFunction {
+                name: if op == "+" { "max" } else { "min" }.to_string(),
+                result: percent,
+            }),
+        }))
+    }
+}
+
+/// Text that is stored in upper case and read with a question mark after it.
+#[derive(Debug)]
+struct Loud;
+
+impl Type for Loud {
+    fn name(&self) -> &str {
+        "loud"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("text")]
+    }
+
+    fn base(&self) -> &str {
+        "text"
+    }
+
+    fn encode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| {
+            Ok(Value::build_text(value.to_string().to_uppercase()))
+        }))
+    }
+
+    fn decode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| {
+            Ok(Value::build_text(format!("{value}?")))
+        }))
+    }
+
+    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
+        Some(turso_core::types::StorageClass::Text)
+    }
+}
+
+/// A boolean that reads `si` as true and `no` as false. A CAST to it also
+/// takes an integer.
+#[derive(Debug)]
+struct SiNoBoolean;
+
+impl Type for SiNoBoolean {
+    fn name(&self) -> &str {
+        "boolean"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("any")]
+    }
+
+    fn base(&self) -> &str {
+        "integer"
+    }
+
+    fn encode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| {
+            match value.to_string().as_str() {
+                "si" => Ok(Value::from_i64(1)),
+                "no" => Ok(Value::from_i64(0)),
+                other => Err(LimboError::Constraint(format!("{other} is not si or no"))),
+            }
+        }))
+    }
+
+    fn cast(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(0)) => Ok(Value::build_text("no")),
+            Value::Numeric(Numeric::Integer(_)) => Ok(Value::build_text("si")),
+            other => Ok(other.clone()),
+        }))
+    }
+}
+
+/// The type of conditions: it stores the integers 1 and 0 as they are.
+#[derive(Debug)]
+struct Truth;
+
+impl Type for Truth {
+    fn name(&self) -> &str {
+        "truth"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("integer")]
+    }
+
+    fn base(&self) -> &str {
+        "integer"
+    }
+
+    fn is_type_of_conditions(&self) -> bool {
+        true
+    }
+}
+
+/// A second type of conditions, which a schema refuses.
+#[derive(Debug)]
+struct Verdict;
+
+impl Type for Verdict {
+    fn name(&self) -> &str {
+        "verdict"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("integer")]
+    }
+
+    fn base(&self) -> &str {
+        "integer"
+    }
+
+    fn is_type_of_conditions(&self) -> bool {
+        true
+    }
+}
+
+/// An integer from 0 to 100. A primary key of the type is the rowid.
+#[derive(Debug)]
+struct Percent;
+
+impl Type for Percent {
+    fn name(&self) -> &str {
+        "percent"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("integer")]
+    }
+
+    fn base(&self) -> &str {
+        "integer"
+    }
+
+    fn coerce(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(0..=100)) => Ok(value.clone()),
+            other => Err(LimboError::Constraint(format!("{other} is not a percent"))),
+        }))
+    }
+
+    fn can_be_rowid_alias(&self) -> bool {
+        true
+    }
+}
+
+/// A type with BASE real.
+#[derive(Debug)]
+struct SignedReal;
+
+impl Type for SignedReal {
+    fn name(&self) -> &str {
+        "signed_real"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("real")]
+    }
+
+    fn base(&self) -> &str {
+        "real"
+    }
+
+    fn coerce(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(integer)) => Ok(Value::from_f64(*integer as f64)),
+            Value::Numeric(Numeric::Float(_)) => Ok(value.clone()),
+            other => Err(LimboError::Constraint(format!("{other} is not a number"))),
+        }))
+    }
+}
+
+/// A type that says its primary key is the rowid although it has an ENCODE,
+/// which a schema refuses.
+#[derive(Debug)]
+struct EncodedRowid;
+
+impl Type for EncodedRowid {
+    fn name(&self) -> &str {
+        "encoded_rowid"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("integer")]
+    }
+
+    fn base(&self) -> &str {
+        "integer"
+    }
+
+    fn encode(&self) -> Option<Conversion> {
+        Some(Conversion::Unchanged)
+    }
+
+    fn can_be_rowid_alias(&self) -> bool {
+        true
+    }
+}
+
+fn value_param(ty: &str) -> turso_core::ast::TypeParam {
+    turso_core::ast::TypeParam {
+        name: "value".to_string(),
+        ty: Some(ty.to_string()),
+    }
+}
+
+/// A dialect that is SQLite's with catalog `C`, and with namespaces when
+/// `namespaces` is set.
+struct DialectWithCatalog<C> {
+    catalog: C,
+    namespaces: bool,
+}
+
+impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
+    fn name(&self) -> &'static str {
+        "catalog-test"
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse(sql)
+    }
+
+    fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_internal_column_definition(
+        &self,
+        sql: &str,
+    ) -> Result<turso_core::ast::ColumnDefinition> {
+        SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
+        SqliteDialect.parameter_marker_ranges(sql)
+    }
+
+    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn catalog(&self) -> &dyn turso_core::Catalog {
+        &self.catalog
+    }
+
+    fn supports_namespaces(&self) -> bool {
+        self.namespaces
+    }
+}
+
+struct CatalogWithAStep {
+    /// One entry for each run of the step: did the schema have table `t`?
+    table_seen_by_each_load: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl turso_core::Catalog for CatalogWithAStep {
+    fn emit(
+        &self,
+        program: &mut turso_core::ProgramBuilder,
+        ctx: &turso_core::CmdContext<'_>,
+        cmd: &turso_core::CatalogCmd<'_>,
+    ) -> Result<()> {
+        turso_core::SqliteCatalog.emit(program, ctx, cmd)
+    }
+
+    fn load_steps(&self) -> Vec<Box<dyn turso_core::LoadStep>> {
+        vec![Box::new(LooksForTheTable {
+            queried: false,
+            table_seen_by_each_load: self.table_seen_by_each_load.clone(),
+        })]
+    }
+}
+
+/// A step that reads one row and notes whether table `t` is in the schema
+/// being loaded.
+struct LooksForTheTable {
+    queried: bool,
+    table_seen_by_each_load: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl turso_core::LoadStep for LooksForTheTable {
+    fn next_query(
+        &mut self,
+        _load: &mut turso_core::SchemaLoad,
+    ) -> Result<Option<turso_core::LoadQuery>> {
+        let query = (!self.queried).then(|| {
+            turso_core::LoadQuery::engine_metadata_read("SELECT count(*) FROM sqlite_schema")
+        });
+        self.queried = true;
+        Ok(query)
+    }
+
+    fn row(&mut self, load: &mut turso_core::SchemaLoad, _row: &turso_core::Row) -> Result<()> {
+        self.table_seen_by_each_load
+            .lock()
+            .unwrap()
+            .push(load.schema().has_table(turso_core::NamespaceId::ROOT, "t"));
+        Ok(())
+    }
+}
+
+/// A catalog's step runs after the engine's steps, so it can see the tables
+/// that they loaded.
+#[test]
+fn steps_of_the_catalog_run_after_the_engine_steps_at_open_and_at_reload() {
+    let table_seen_by_each_load = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dialect = Arc::new(DialectWithCatalog {
+        catalog: CatalogWithAStep {
+            table_seen_by_each_load: table_seen_by_each_load.clone(),
+        },
+        namespaces: false,
+    });
+    let db = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", dialect).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(*table_seen_by_each_load.lock().unwrap(), [false]);
+    conn.execute("CREATE TABLE t (x)").unwrap();
+
+    conn.force_reparse_schema_without_publish().unwrap();
+
+    assert_eq!(*table_seen_by_each_load.lock().unwrap(), [false, true]);
+}
+
+/// A catalog that stores what SQLite's stores and notes the commands about
+/// triggers, virtual tables, types and schemas that it gets.
+struct NotesCommands {
+    commands: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl turso_core::Catalog for NotesCommands {
+    fn emit(
+        &self,
+        program: &mut turso_core::ProgramBuilder,
+        ctx: &turso_core::CmdContext<'_>,
+        cmd: &turso_core::CatalogCmd<'_>,
+    ) -> Result<()> {
+        match cmd {
+            turso_core::CatalogCmd::CreateTrigger(trigger) => {
+                self.commands.lock().unwrap().push(format!(
+                    "create {} on {}: {}",
+                    trigger.name, trigger.table, trigger.sql
+                ));
+            }
+            turso_core::CatalogCmd::DropTrigger(trigger) => {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("drop {}", trigger.name));
+            }
+            turso_core::CatalogCmd::CreateVirtualTable(table) => {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("create virtual table {}", table.name));
+            }
+            turso_core::CatalogCmd::CreateType(ty) => {
+                let sql = match ty.sql {
+                    turso_core::TypeText::Literal(sql) => sql.to_string(),
+                    turso_core::TypeText::Register(reg) => format!("built in r[{reg}]"),
+                };
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("create type {}: {sql}", ty.name));
+            }
+            turso_core::CatalogCmd::DropType(ty) => {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("drop type {}", ty.name));
+            }
+            turso_core::CatalogCmd::CreateSchema(schema) => {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("create schema {}", schema.name));
+            }
+            turso_core::CatalogCmd::DropSchema(schema) => {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(format!("drop schema {}", schema.name));
+            }
+            _ => {}
+        }
+        turso_core::SqliteCatalog.emit(program, ctx, cmd)
+    }
+}
+
+#[test]
+fn the_catalog_gets_a_new_trigger_and_a_dropped_trigger() {
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dialect = Arc::new(DialectWithCatalog {
+        catalog: NotesCommands {
+            commands: commands.clone(),
+        },
+        namespaces: false,
+    });
+    let db = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", dialect).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (x)").unwrap();
+
+    conn.execute("CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END")
+        .unwrap();
+    conn.execute("DROP TRIGGER tr").unwrap();
+
+    assert_eq!(
+        *commands.lock().unwrap(),
+        [
+            "create tr on t: CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
+            "drop tr"
+        ]
+    );
+}
+
+#[test]
+fn the_catalog_gets_a_new_virtual_table() {
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dialect = Arc::new(DialectWithCatalog {
+        catalog: NotesCommands {
+            commands: commands.clone(),
+        },
+        namespaces: false,
+    });
+    let options = OpenOptions::new(dialect).native_module(
+        "one_row",
+        turso_ext::VTabKind::VirtualTable,
+        TestCatalogTable,
+    );
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    conn.execute("CREATE VIRTUAL TABLE v USING one_row")
+        .unwrap();
+
+    assert_eq!(*commands.lock().unwrap(), ["create virtual table v"]);
+}
+
+#[test]
+fn the_catalog_gets_new_and_dropped_types_and_domains() {
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dialect = Arc::new(DialectWithCatalog {
+        catalog: NotesCommands {
+            commands: commands.clone(),
+        },
+        namespaces: false,
+    });
+    let options = OpenOptions::new(dialect);
+    let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100")
+        .unwrap();
+    conn.execute("CREATE DOMAIN positive AS integer CHECK (value > 0)")
+        .unwrap();
+    conn.execute("DROP TYPE cents").unwrap();
+    conn.execute("DROP DOMAIN positive").unwrap();
+
+    let commands = commands.lock().unwrap();
+    let names: Vec<&str> = commands
+        .iter()
+        .map(|command| command.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "create type cents",
+            "create type positive",
+            "drop type cents",
+            "drop type positive"
+        ]
+    );
+    assert!(commands[0].contains("CREATE TYPE cents"), "{}", commands[0]);
+    assert!(
+        commands[1].contains("CREATE DOMAIN positive"),
+        "{}",
+        commands[1]
+    );
+}
+
+#[test]
+fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
+    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dialect = Arc::new(DialectWithCatalog {
+        catalog: NotesCommands {
+            commands: commands.clone(),
+        },
+        namespaces: true,
+    });
+    let db = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", dialect).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    conn.create_namespace("app").unwrap();
+    conn.drop_namespace("app").unwrap();
+
+    assert_eq!(
+        *commands.lock().unwrap(),
+        ["create schema app", "drop schema app"]
+    );
+}
+
+struct DialectThatKeepsNan;
+
+impl Dialect for DialectThatKeepsNan {
+    fn name(&self) -> &'static str {
+        "nan-test"
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse(sql)
+    }
+
+    fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_internal_column_definition(
+        &self,
+        sql: &str,
+    ) -> Result<turso_core::ast::ColumnDefinition> {
+        SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
+        SqliteDialect.parameter_marker_ranges(sql)
+    }
+
+    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn nan_is_a_value(&self) -> bool {
+        true
+    }
+}
+
+fn first_column(conn: &Arc<Connection>, sql: &str) -> Vec<Value> {
+    conn.prepare(sql)
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+}
+
+/// An integer that is stored as 8 bytes, which sort in another order than the
+/// integers, and that compares by its absolute value: -5 equals 5.
+#[derive(Debug)]
+struct MagnitudeInt;
+
+impl Type for MagnitudeInt {
+    fn name(&self) -> &str {
+        "magnitude_int"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("integer")]
+    }
+
+    fn base(&self) -> &str {
+        "blob"
+    }
+
+    fn encode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(integer)) => {
+                Ok(Value::from_blob(integer.to_be_bytes().to_vec()))
+            }
+            other => Err(LimboError::Constraint(format!("{other} is not an integer"))),
+        }))
+    }
+
+    fn decode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Blob(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
+                Ok(bytes) => Ok(Value::from_i64(i64::from_be_bytes(bytes))),
+                Err(_) => Err(LimboError::Constraint("not 8 bytes".to_string())),
+            },
+            other => Ok(other.clone()),
+        }))
+    }
+
+    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
+        Some(turso_core::types::StorageClass::Integer)
+    }
+
+    fn ordering(&self) -> Option<TypeOrdering> {
+        Some(TypeOrdering::new(&BY_MAGNITUDE))
+    }
+}
+
+static BY_MAGNITUDE: OrderingDef = OrderingDef {
+    name: "by_magnitude",
+    compare: magnitude_compare,
+    compare_operands: None,
+    reads_text_operands: true,
+    hash: magnitude_hash,
+};
+
+/// The absolute value of a stored integer or of a plain integer, which is what
+/// a comparison with a literal brings.
+fn magnitude(value: ValueRef) -> Option<u64> {
+    match value {
+        ValueRef::Blob(bytes) => <[u8; 8]>::try_from(bytes)
+            .ok()
+            .map(|bytes| i64::from_be_bytes(bytes).unsigned_abs()),
+        ValueRef::Numeric(Numeric::Integer(integer)) => Some(integer.unsigned_abs()),
+        _ => None,
+    }
+}
+
+fn magnitude_compare(left: ValueRef, right: ValueRef) -> CmpOrdering {
+    match (magnitude(left), magnitude(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (None, None) => left.cmp(&right),
+        (None, Some(_)) => CmpOrdering::Less,
+        (Some(_), None) => CmpOrdering::Greater,
+    }
+}
+
+fn magnitude_hash(value: ValueRef, mut state: &mut dyn Hasher) {
+    magnitude(value).hash(&mut state);
+}
+
+fn integers(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<i64>> {
+    conn.prepare(sql)
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .iter()
+        .map(|row| row.iter().map(|value| value.as_int().unwrap()).collect())
+        .collect()
+}
+
+#[test]
+fn a_dialect_that_keeps_nan_stores_it_and_reads_it_back() {
+    const NAN: &str = "(9e999 - 9e999)";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stored-nan.db");
+    for reopen in [false, true] {
+        let db = crate::common::TempDatabase::builder()
+            .with_db_path(&path)
+            .with_dialect(Arc::new(DialectThatKeepsNan))
+            .build();
+        let conn = db.connect_limbo();
+        if !reopen {
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x REAL)")
+                .unwrap();
+            conn.execute("CREATE UNIQUE INDEX t_x ON t(x)").unwrap();
+            conn.execute(format!(
+                "INSERT INTO t VALUES (1, {NAN}), (2, 1.5), (3, 9e999)"
+            ))
+            .unwrap();
+        }
+        let [nan_row, number, infinity] = [1, 2, 3].map(Value::from_i64);
+        assert_eq!(
+            first_column(&conn, "SELECT id FROM t ORDER BY x DESC"),
+            [nan_row.clone(), infinity, number]
+        );
+        assert_eq!(
+            first_column(&conn, &format!("SELECT id FROM t WHERE x = {NAN}")),
+            [nan_row.clone()]
+        );
+        assert_eq!(
+            first_column(&conn, "SELECT id FROM t INDEXED BY t_x WHERE x > 9e999"),
+            [nan_row]
+        );
+        assert!(first_column(&conn, "SELECT id FROM t WHERE x IS NULL").is_empty());
+        assert!(first_column(&conn, "SELECT x FROM t WHERE id = 1")[0].is_nan());
+        assert!(conn
+            .execute(format!("INSERT INTO t VALUES (4, -{NAN})"))
+            .is_err());
+        assert_eq!(
+            first_column(&conn, "PRAGMA integrity_check"),
+            [Value::build_text("ok")]
+        );
+        if reopen {
+            conn.execute(format!("DELETE FROM t WHERE x = {NAN}"))
+                .unwrap();
+            assert_eq!(
+                first_column(&conn, "SELECT count(*) FROM t"),
+                [Value::from_i64(2)]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dialect_that_keeps_nan_sorts_and_groups_all_nans_alike() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(DialectThatKeepsNan))
+        .build();
+    let conn = db.connect_limbo();
+    let nans = [
+        f64::NAN,
+        f64::from_bits(0xfff8_0000_0000_0001),
+        f64::from_bits(0x7ff0_0000_0000_0001),
+    ];
+    for sql in [
+        "SELECT v FROM (SELECT ?1 AS v UNION ALL SELECT ?2 UNION ALL SELECT ?3 UNION ALL SELECT 9e999) ORDER BY v",
+        "SELECT ?1 AS v UNION SELECT ?2 UNION SELECT ?3 UNION SELECT 9e999 ORDER BY v",
+        "SELECT DISTINCT v FROM (SELECT ?1 AS v UNION ALL SELECT ?2 UNION ALL SELECT ?3 UNION ALL SELECT 9e999) ORDER BY v",
+        "SELECT v FROM (SELECT ?1 AS v UNION ALL SELECT ?2 UNION ALL SELECT ?3 UNION ALL SELECT 9e999) GROUP BY v ORDER BY v",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        for (index, nan) in nans.into_iter().enumerate() {
+            stmt.bind_at(
+                std::num::NonZeroUsize::new(index + 1).unwrap(),
+                Value::from_f64(nan),
+            )
+            .unwrap();
+        }
+        let rows = stmt.run_collect_rows().unwrap();
+        let all_rows = sql.contains("UNION ALL") && !sql.contains("DISTINCT") && !sql.contains("GROUP BY");
+        assert_eq!(rows.len(), if all_rows { 4 } else { 2 }, "{sql}: {rows:?}");
+        assert_eq!(rows[0][0], Value::from_f64(f64::INFINITY), "{sql}");
+        assert!(rows[1..].iter().all(|row| row[0].is_nan()), "{sql}: {rows:?}");
+    }
+}
+
+#[test]
+fn a_type_sorts_and_compares_in_its_own_order() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-order.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, m magnitude_int) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, -5), (2, 3), (3, -1), (4, 1), (5, 5)")
+        .unwrap();
+
+    assert_eq!(
+        integers(&conn, "SELECT m FROM t ORDER BY m, id"),
+        vec![vec![-1], vec![1], vec![3], vec![-5], vec![5]]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT id FROM t WHERE m = 1 ORDER BY id"),
+        vec![vec![3], vec![4]]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT id FROM t WHERE m = -5 ORDER BY id"),
+        vec![vec![1], vec![5]]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT id FROM t WHERE m < 3 ORDER BY id"),
+        vec![vec![3], vec![4]]
+    );
+    assert_eq!(
+        integers(
+            &conn,
+            "SELECT id FROM t WHERE m BETWEEN 2 AND 4 ORDER BY id"
+        ),
+        vec![vec![2]]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT count(*) FROM (SELECT DISTINCT m FROM t)"),
+        vec![vec![3]]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT count(*) FROM t GROUP BY m ORDER BY 1"),
+        vec![vec![1], vec![2], vec![2]]
+    );
+
+    conn.execute("CREATE TABLE u (n magnitude_int) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES (-3), (1)").unwrap();
+    assert_eq!(
+        integers(
+            &conn,
+            "SELECT t.id, u.n FROM t JOIN u ON t.m = u.n ORDER BY t.id"
+        ),
+        vec![vec![2, -3], vec![3, 1], vec![4, 1]]
+    );
+    conn.close().unwrap();
+}
+
+#[test]
+fn an_index_on_a_type_with_its_own_order_keeps_that_order() {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = open_db(&io, "dialect-order-index.db", Arc::new(RustTypesDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("CREATE TABLE u (n magnitude_int) STRICT")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX u_n ON u (n)").unwrap();
+    conn.execute("INSERT INTO u VALUES (-3), (1), (-7)")
+        .unwrap();
+
+    let error = conn.execute("INSERT INTO u VALUES (3)").unwrap_err();
+    assert!(error.to_string().contains("UNIQUE"), "{error}");
+    assert_eq!(
+        integers(&conn, "SELECT n FROM u WHERE n = 3"),
+        vec![vec![-3]]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT n FROM u WHERE n > 2 ORDER BY n"),
+        vec![vec![-3], vec![-7]]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT n FROM u ORDER BY n DESC"),
+        vec![vec![-7], vec![-3], vec![1]]
+    );
+    conn.close().unwrap();
+}
+
+const LABEL_IDS: [(&str, i64); 3] = [("a", 30), ("b", 10), ("c", 20)];
+
+/// A type that stores the id of a label and sorts by the order of a
+/// definition that lists some of the labels `a`, `b` and `c`.
+#[derive(Debug)]
+struct Labelled(TypeOrdering);
+
+impl Type for Labelled {
+    fn name(&self) -> &str {
+        "labelled"
+    }
+
+    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
+        vec![value_param("text")]
+    }
+
+    fn base(&self) -> &str {
+        "integer"
+    }
+
+    fn encode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| {
+            let id = LABEL_IDS
+                .iter()
+                .find(|(label, _)| value.to_string() == *label)
+                .map(|(_, id)| *id);
+            id.map(Value::from_i64)
+                .ok_or_else(|| LimboError::Constraint(format!("{value} is not a label")))
+        }))
+    }
+
+    fn decode(&self) -> Option<Conversion> {
+        Some(Conversion::Function(|value, _params| match value {
+            Value::Numeric(Numeric::Integer(id)) => LABEL_IDS
+                .iter()
+                .find(|(_, label_id)| label_id == id)
+                .map(|(label, _)| Value::build_text(*label))
+                .ok_or_else(|| LimboError::Constraint(format!("{id} is not a label id"))),
+            other => Ok(other.clone()),
+        }))
+    }
+
+    fn reads_as(&self) -> Option<turso_core::types::StorageClass> {
+        Some(turso_core::types::StorageClass::Text)
+    }
+
+    fn ordering(&self) -> Option<TypeOrdering> {
+        Some(self.0.clone())
+    }
+}
+
+/// A dialect with the type `labelled`, whose order is that of `ordering`.
+struct LabelledDialect(TypeOrdering);
+
+impl Dialect for LabelledDialect {
+    fn name(&self) -> &'static str {
+        "labelled"
+    }
+
+    fn parse_internal(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn parse_internal_column_definition(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
+        SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parameter_marker_ranges(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+        SqliteDialect.parameter_marker_ranges(sql)
+    }
+
+    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+        SqliteDialect.parse_internal(sql)
+    }
+
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
+    fn schema_builder(
+        &self,
+        enable_custom_types: bool,
+    ) -> Result<turso_core::schema::SchemaBuilder> {
+        turso_core::schema::builtin::schema_builder(enable_custom_types)?
+            .builtin_type(&Labelled(self.0.clone()))
+    }
+}
+
+fn labelled_order(ranks: &turso_core::type_ordering::EnumRanks, labels: &[&str]) -> TypeOrdering {
+    let values: Vec<EnumValue> = LABEL_IDS
+        .iter()
+        .filter(|(label, _)| labels.contains(label))
+        .map(|(label, id)| EnumValue {
+            id: *id,
+            label: label.to_string(),
+        })
+        .collect();
+    ranks.order(1, &values, RankSource::Added).unwrap()
+}
+
+fn labels(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
+    first_column(conn, sql)
+        .iter()
+        .map(|value| value.to_string())
+        .collect()
+}
+
+#[test]
+fn a_ranked_order_sorts_and_compares_by_position_and_survives_a_new_label() {
+    let ranks = EnumRanks::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ranked.db");
+    let open = |order: TypeOrdering| {
+        crate::common::TempDatabase::builder()
+            .with_db_path(&path)
+            .with_dialect(Arc::new(LabelledDialect(order)))
+            .build()
+    };
+
+    {
+        let db = open(labelled_order(&ranks, &["a", "c"]));
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v labelled) STRICT")
+            .unwrap();
+        conn.execute("CREATE INDEX t_v ON t (v)").unwrap();
+        conn.execute("CREATE TABLE u (v labelled) STRICT").unwrap();
+        conn.execute("CREATE UNIQUE INDEX u_v ON u (v)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'c'), (2, 'a'), (3, 'c'), (4, 'a'), (5, NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO u VALUES ('c'), ('a')").unwrap();
+        assert_eq!(
+            labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v, id"),
+            ["", "a", "a", "c", "c"]
+        );
+        conn.close().unwrap();
+    }
+
+    let db = open(labelled_order(&ranks, &["a", "b", "c"]));
+    let conn = db.connect_limbo();
+    conn.execute("INSERT INTO t VALUES (6, 'b'), (7, 'b')")
+        .unwrap();
+    conn.execute("INSERT INTO u VALUES ('b')").unwrap();
+    assert!(conn
+        .execute("INSERT INTO u VALUES ('b')")
+        .unwrap_err()
+        .to_string()
+        .contains("UNIQUE"));
+
+    assert_eq!(
+        labels(&conn, "SELECT v FROM t ORDER BY v, id"),
+        ["", "a", "a", "b", "b", "c", "c"]
+    );
+    assert_eq!(
+        labels(&conn, "SELECT v FROM t INDEXED BY t_v ORDER BY v DESC, id"),
+        ["c", "c", "b", "b", "a", "a", ""]
+    );
+    assert_eq!(
+        labels(&conn, "SELECT v FROM u INDEXED BY u_v ORDER BY v"),
+        ["a", "b", "c"]
+    );
+    for (condition, expected) in [
+        ("v = 'b'", vec![6, 7]),
+        ("v < 'b'", vec![2, 4]),
+        ("v >= 'b'", vec![1, 3, 6, 7]),
+        ("v BETWEEN 'a' AND 'b'", vec![2, 4, 6, 7]),
+        ("v IN ('a', 'c')", vec![1, 2, 3, 4]),
+    ] {
+        let expected: Vec<Vec<i64>> = expected.into_iter().map(|id| vec![id]).collect();
+        assert_eq!(
+            integers(
+                &conn,
+                &format!("SELECT id FROM t WHERE {condition} ORDER BY id")
+            ),
+            expected,
+            "{condition}"
+        );
+        assert_eq!(
+            integers(
+                &conn,
+                &format!("SELECT id FROM t INDEXED BY t_v WHERE {condition} ORDER BY id")
+            ),
+            expected,
+            "{condition} through the index"
+        );
+    }
+    assert_eq!(
+        labels(&conn, "SELECT v FROM t GROUP BY v ORDER BY v"),
+        ["", "a", "b", "c"]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT count(*) FROM (SELECT DISTINCT v FROM t)"),
+        vec![vec![4]]
+    );
+    assert_eq!(
+        integers(
+            &conn,
+            "SELECT t.id FROM t JOIN u ON t.v = u.v WHERE u.v = 'b' ORDER BY t.id"
+        ),
+        vec![vec![6], vec![7]]
+    );
+    assert_eq!(
+        first_column(&conn, "PRAGMA integrity_check"),
+        [Value::build_text("ok")]
+    );
+    conn.close().unwrap();
 }

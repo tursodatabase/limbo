@@ -5,10 +5,11 @@
 //! wire protocol should report for it asks here instead of matching on expression
 //! shapes itself.
 
-use turso_parser::ast;
+use crate::ast;
 
 use super::custom_type_operators::find_operator_call;
 use super::get_expr_affinity;
+use crate::dialect::{CastSource, EngineType, OperandType, TypeIdentity, TypeRef};
 use crate::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
 use crate::schema::{BTreeTable, Column, Schema, Table, TypeDef};
 use crate::sync::Arc;
@@ -16,7 +17,7 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::{Plan, SelectPlan, TableReferences};
 use crate::type_ordering::TypeOrdering;
-use crate::types::{StorageClass, StrictType};
+use crate::types::{Conversion, StorageClass, StrictType, TextOutput};
 use crate::vdbe::affinity::Affinity;
 use crate::{Result, SymbolTable};
 
@@ -65,6 +66,12 @@ pub enum BuiltinType {
     Decimal,
     /// A number that may be an integer or a real.
     Numeric,
+    /// The result of a comparison, `NOT`, `IN`, `LIKE`, `EXISTS` and the
+    /// like: 1, 0 or NULL. SQLite has no boolean type, so this is an integer
+    /// wherever SQLite computes with it. A result column of this type is
+    /// reported as the type that the schema has for conditions, if it has
+    /// one (see `Type::is_type_of_conditions`), and as INTEGER otherwise.
+    Boolean,
     Text,
     Blob,
     /// Any value: a column without a declared type, or a SQLite function that may
@@ -75,7 +82,7 @@ pub enum BuiltinType {
 impl BuiltinType {
     pub(crate) fn affinity(self) -> Affinity {
         match self {
-            Self::Integer => Affinity::Integer,
+            Self::Integer | Self::Boolean => Affinity::Integer,
             Self::Real | Self::Decimal => Affinity::Real,
             Self::Numeric => Affinity::Numeric,
             Self::Text => Affinity::Text,
@@ -88,7 +95,7 @@ impl BuiltinType {
     /// written in the statement is a REAL to SQLite.
     pub(crate) fn sqlite_name(self) -> &'static str {
         match self {
-            Self::Integer => "INTEGER",
+            Self::Integer | Self::Boolean => "INTEGER",
             Self::Real | Self::Decimal => "REAL",
             Self::Numeric => "NUMERIC",
             Self::Text => "TEXT",
@@ -113,6 +120,31 @@ impl ExprType {
                 element: Box::new(element),
                 dimensions,
             },
+        }
+    }
+
+    /// The OUTPUT of the element type of a one-dimensional array. A condition
+    /// is a value of the schema's type for conditions, and a domain has the
+    /// OUTPUT of its base type.
+    pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
+        let Self::Array {
+            element,
+            dimensions: 1,
+        } = self
+        else {
+            return None;
+        };
+        element.output(schema)
+    }
+
+    /// The OUTPUT of a value of this type, when the type is not an array.
+    pub(crate) fn output(&self, schema: &Schema) -> Option<TextOutput> {
+        match self {
+            Self::Custom { type_def, .. } => schema.type_output(&type_def.name, true),
+            Self::Builtin(BuiltinType::Boolean) => {
+                schema.type_output(&schema.type_of_conditions()?.name, true)
+            }
+            _ => None,
         }
     }
 
@@ -146,6 +178,18 @@ impl ExprType {
     }
 }
 
+impl ExprType {
+    /// Whether the value is a condition: a comparison, or a value of the
+    /// schema's type for conditions.
+    pub(crate) fn is_condition(&self) -> bool {
+        match self {
+            Self::Builtin(BuiltinType::Boolean) => true,
+            Self::Custom { type_def, .. } => type_def.is_type_of_conditions,
+            _ => false,
+        }
+    }
+}
+
 /// The type's name for an error message, as a column declares it: `date`,
 /// `integer[]`. An array whose element type nothing declares is `anyarray`,
 /// as in PostgreSQL.
@@ -159,7 +203,9 @@ impl std::fmt::Display for ExprType {
                 dimensions,
             } => write!(f, "{element}{}", "[]".repeat(*dimensions as usize)),
             Self::Builtin(builtin) => f.write_str(match builtin {
-                BuiltinType::Integer => "integer",
+                // SQLite has no boolean type, so a message names it as SQLite
+                // computes with it.
+                BuiltinType::Integer | BuiltinType::Boolean => "integer",
                 BuiltinType::Real => "real",
                 BuiltinType::Decimal | BuiltinType::Numeric => "numeric",
                 BuiltinType::Text => "text",
@@ -244,14 +290,14 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    fn tables(&self) -> Option<&TableReferences> {
+    pub(super) fn tables(&self) -> Option<&TableReferences> {
         match self {
             Self::Statement { tables, .. } => *tables,
             Self::Table { .. } | Self::TypeBody { .. } => None,
         }
     }
 
-    fn resolver(&self) -> Option<&Resolver<'a>> {
+    pub(super) fn resolver(&self) -> Option<&Resolver<'a>> {
         match self {
             Self::Statement { resolver, .. } => Some(resolver),
             Self::Table { .. } | Self::TypeBody { .. } => None,
@@ -314,7 +360,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             ..
         } => cast_type(type_name, env.schema()),
         ast::Expr::Unary(op, inner) => match op {
-            ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Integer),
+            ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
             ast::UnaryOperator::BitwiseNot => {
                 custom_operator_type(expr, &[type_of(inner, env)], env)
                     .unwrap_or(ExprType::Builtin(BuiltinType::Integer))
@@ -341,14 +387,14 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             env,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, env),
+        ast::Expr::AggregateOfEnclosingQuery { call, .. } => type_of(call, env),
         ast::Expr::SubqueryResult {
             subquery_id,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs: 1,
-                    ..
-                },
+            query_type: ast::SubqueryType::RowValue {
+                num_regs: 1,
+                column,
+                ..
+            },
             ..
         } => {
             let Some(resolver) = env.resolver() else {
@@ -357,7 +403,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             let Some(subquery) = resolver.row_value_subqueries.get(*subquery_id) else {
                 return ExprType::Unknown;
             };
-            match subquery.column(*result_reg_start) {
+            match subquery.column(*column) {
                 Some(column) => column.expr_type.clone(),
                 None => ExprType::Unknown,
             }
@@ -385,7 +431,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
         | ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::Exists { .. } | ast::SubqueryType::In { .. },
             ..
-        } => ExprType::Builtin(BuiltinType::Integer),
+        } => ExprType::Builtin(BuiltinType::Boolean),
         // `x REGEXP p` calls regexp(p, x), which an extension may define.
         ast::Expr::Like {
             op: ast::LikeOperator::Regexp,
@@ -414,7 +460,8 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             type_name: None, ..
         } => affinity_type(expr, env),
         ast::Expr::Id(name) | ast::Expr::Name(name) => env.name_type(name.as_str()),
-        // Not bound or planned yet: subqueries and `DEFAULT`.
+        // A name or a subquery that is not bound yet, and `DEFAULT`, which is
+        // not bound.
         ast::Expr::Qualified(..)
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Subquery(_)
@@ -441,15 +488,19 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
 /// `type_of` is enough and this goes away.
 pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ColumnCustomType> {
     match without_wrappers(expr) {
-        ast::Expr::Column { table, column, .. } => {
-            match base_table_column_type(*table, *column, env)? {
-                ExprType::Custom { type_def, params } => {
-                    Some(ColumnCustomType { type_def, params })
-                }
-                _ => None,
-            }
-        }
-        ast::Expr::Register { custom_type, .. } => Some(ColumnCustomType::from_type_name(
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => match base_table_column_type(*table, *column, env)? {
+            ExprType::Custom { type_def, params } => Some(ColumnCustomType { type_def, params }),
+            _ => None,
+        },
+        ast::Expr::Register {
+            custom_type,
+            register: _register,
+        } => Some(ColumnCustomType::from_type_name(
             custom_type.as_deref()?,
             env.schema(),
         )),
@@ -557,6 +608,7 @@ fn literal_type(literal: &ast::Literal) -> ExprType {
         ast::Literal::Null => ExprType::Null,
         ast::Literal::String(_) => ExprType::Untyped,
         ast::Literal::Blob(_) => ExprType::Builtin(BuiltinType::Blob),
+        ast::Literal::True | ast::Literal::False => ExprType::Builtin(BuiltinType::Boolean),
         _ => {
             match crate::translate::alter::literal_default_value(literal).map(|v| v.value_type()) {
                 Ok(crate::types::ValueType::Integer) => ExprType::Builtin(BuiltinType::Integer),
@@ -624,14 +676,19 @@ pub(crate) fn compound_column_type<'p>(
     )
 }
 
-fn select_column_type(select: &SelectPlan, column: usize, resolver: &Resolver) -> ExprType {
-    match select.result_columns.get(column) {
-        Some(result_column) => type_of(
-            &result_column.expr,
-            &TypeEnv::new(Some(&select.table_references), resolver),
-        ),
-        None => ExprType::Unknown,
+/// The type of column `column` of one SELECT or VALUES list. The result
+/// columns of a VALUES list only hold its column names, so its type is the
+/// common type of the column in every row.
+pub(crate) fn select_column_type(
+    select: &SelectPlan,
+    column: usize,
+    resolver: &Resolver,
+) -> ExprType {
+    let env = TypeEnv::new(Some(&select.table_references), resolver);
+    if column >= select.result_columns.len() {
+        return ExprType::Unknown;
     }
+    common_type(select.column_exprs(column), &env)
 }
 
 /// The type of a column of a table or of the table being written. Derived
@@ -652,16 +709,33 @@ fn base_table_column_type(
         ) {
             return None;
         }
-        return Some(column_type(
-            table.get_column_at(column)?,
-            table.is_strict(),
-            env.schema(),
-        ));
+        return Some(table_column_type(table, table.get_column_at(column)?, env));
     }
     if table.is_self_table() {
         return env.self_table_column_type(column);
     }
     None
+}
+
+/// The type of a column of `table`, which for a virtual table is its declared registered type.
+fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType {
+    let schema = env.schema();
+    let declared = matches!(table, Table::Virtual(_))
+        && env.resolver().is_some_and(|resolver| {
+            resolver
+                .catalog
+                .dialect
+                .virtual_columns_have_declared_types()
+        });
+    if declared {
+        if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
+            return ExprType::Custom {
+                type_def: Arc::clone(type_def),
+                params: column.ty_params.clone(),
+            };
+        }
+    }
+    column_type(column, table.is_strict(), schema)
 }
 
 /// The type of a struct field or union variant, as declared in CREATE TYPE.
@@ -708,9 +782,9 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
                 ExprType::Builtin(BuiltinType::Text) | ExprType::Untyped
             );
             Some(if element_is_text {
-                TypeOrdering::TextArray
+                TypeOrdering::text_array()
             } else {
-                TypeOrdering::Array
+                TypeOrdering::array()
             })
         }
         ExprType::Builtin(_)
@@ -821,8 +895,8 @@ fn binary_type(
             custom_operator_type(expr, &[type_of(lhs, env), type_of(rhs, env)], env)
                 .unwrap_or(ExprType::Builtin(BuiltinType::Integer))
         }
-        Operator::BitwiseNot
-        | Operator::Equals
+        Operator::BitwiseNot => ExprType::Builtin(BuiltinType::Integer),
+        Operator::Equals
         | Operator::NotEquals
         | Operator::Less
         | Operator::LessEquals
@@ -833,15 +907,24 @@ fn binary_type(
         | Operator::And
         | Operator::Or
         | Operator::ArrayContains
-        | Operator::ArrayOverlap => ExprType::Builtin(BuiltinType::Integer),
+        | Operator::ArrayOverlap => ExprType::Builtin(BuiltinType::Boolean),
         // `||` joins arrays when either side is an array.
         Operator::Concat => {
-            let lhs = type_of(lhs, env);
+            let types = [type_of(lhs, env), type_of(rhs, env)];
+            if let Some(ty) = custom_operator_type(expr, &types, env) {
+                return ty;
+            }
+            let [lhs, rhs] = types.map(|ty| array_valued_type(ty, env.schema()));
             if lhs.is_array() {
                 return lhs;
             }
-            let rhs = type_of(rhs, env);
             if rhs.is_array() {
+                return rhs;
+            }
+            // `||` of two blobs is a blob at runtime (`Value::exec_concat`).
+            if matches!(lhs, ExprType::Builtin(BuiltinType::Blob))
+                && matches!(rhs, ExprType::Builtin(BuiltinType::Blob))
+            {
                 return rhs;
             }
             ExprType::Builtin(BuiltinType::Text)
@@ -852,6 +935,24 @@ fn binary_type(
         // `->>` gives the SQL value it extracts, whose kind varies.
         Operator::ArrowRightShift => affinity_type(expr, env),
     }
+}
+
+/// The array that a value of `ty` is when its type has arrays as values, else `ty`.
+pub(crate) fn array_valued_type(ty: ExprType, schema: &Schema) -> ExprType {
+    let ExprType::Custom { type_def, .. } = &ty else {
+        return ty;
+    };
+    let Some(element) = type_def.array_element.as_deref() else {
+        return ty;
+    };
+    let scalar = match schema.get_type_def_unchecked(element) {
+        Some(type_def) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        },
+        None => ExprType::Builtin(builtin_type_of_affinity(Affinity::of_written_type(element))),
+    };
+    ExprType::array(scalar, 1)
 }
 
 /// The type of the operator expression `expr` when a custom type's function runs
@@ -886,6 +987,7 @@ fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) ->
     match &ty {
         ExprType::Custom { type_def, .. } => custom_type(type_def),
         ExprType::Builtin(BuiltinType::Decimal) => ExprType::Builtin(BuiltinType::Real),
+        ExprType::Builtin(BuiltinType::Boolean) => ExprType::Builtin(BuiltinType::Integer),
         ExprType::Builtin(_)
         | ExprType::Array { .. }
         | ExprType::Untyped
@@ -954,7 +1056,13 @@ pub(crate) fn decode_type(
     if type_def.decode_returns_value_unchanged() {
         return None;
     }
-    let decode = type_def.decode()?;
+    let decode = match type_def.decode()? {
+        Conversion::Expr(decode) => decode,
+        // A type written in Rust says what its DECODE gives when it is
+        // registered.
+        Conversion::Function(_) => return Some(ExprType::Builtin(type_def.value_type())),
+        Conversion::Unchanged => return None,
+    };
     Some(type_of(
         decode,
         &TypeEnv::TypeBody {
@@ -1006,6 +1114,7 @@ pub(crate) fn value_kind(ty: &ExprType, schema: &Schema) -> Option<BuiltinType> 
         | ExprType::NotKnownYet
         | ExprType::RowValue => None,
         ExprType::Builtin(BuiltinType::Decimal) => Some(BuiltinType::Real),
+        ExprType::Builtin(BuiltinType::Boolean) => Some(BuiltinType::Integer),
         ExprType::Builtin(
             builtin @ (BuiltinType::Integer
             | BuiltinType::Real
@@ -1074,16 +1183,6 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], env: &TypeEnv) -> Ex
                 .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),
             1,
         ),
-        // A value of another row: its own argument's type, or for lag and
-        // lead the common type of the argument and the default (the third
-        // argument).
-        Func::Window(WindowFunc::Lag | WindowFunc::Lead) => common_type(
-            args.iter()
-                .enumerate()
-                .filter(|(i, _)| *i != 1)
-                .map(|(_, arg)| arg.as_ref()),
-            env,
-        ),
         Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => args
             .first()
             .map_or(ExprType::Builtin(BuiltinType::Any), |arg| type_of(arg, env)),
@@ -1100,8 +1199,19 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], env: &TypeEnv) 
     match result_type {
         ResultType::Declared(return_type) => declared_return_type(return_type, args, env),
         ResultType::FirstArgument => first_argument().unwrap_or(any),
+        // PostgreSQL resolves a domain argument as its base type.
+        ResultType::Argument(index) => args.get(index).map_or(any, |arg| {
+            let ty = type_of(arg, env);
+            match env.resolver() {
+                Some(resolver) => without_domain(ty, resolver.schema()),
+                None => ty,
+            }
+        }),
         ResultType::OneOfTheArguments => common_type(args.iter().map(|arg| arg.as_ref()), env),
         ResultType::OneOfTheIifValues => common_type(iif_values(args).map(|arg| arg.as_ref()), env),
+        ResultType::OneOfTheFirstAndThirdArguments => {
+            common_type(first_and_third_arguments(args).map(|arg| arg.as_ref()), env)
+        }
         ResultType::NumberOfTheFirstArgumentsType => match first_argument() {
             Some(ty) => negated_type(ty),
             None => any,
@@ -1134,6 +1244,7 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], env: &TypeEnv) 
             Some(
                 ExprType::Builtin(
                     BuiltinType::Integer
+                    | BuiltinType::Boolean
                     | BuiltinType::Real
                     | BuiltinType::Numeric
                     | BuiltinType::Decimal
@@ -1164,6 +1275,17 @@ pub(crate) fn iif_values(args: &[Box<ast::Expr>]) -> impl Iterator<Item = &Box<a
         .map(|(_, arg)| arg)
 }
 
+/// The arguments of `lag(x, n, default)` that the result is one of: x and the
+/// default.
+pub(crate) fn first_and_third_arguments(
+    args: &[Box<ast::Expr>],
+) -> impl Iterator<Item = &Box<ast::Expr>> + Clone {
+    args.iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(_, arg)| arg)
+}
+
 /// The type of a call to a function that declares the type it returns.
 fn declared_return_type(
     return_type: ReturnType,
@@ -1172,6 +1294,7 @@ fn declared_return_type(
 ) -> ExprType {
     match return_type {
         ReturnType::Integer => ExprType::Builtin(BuiltinType::Integer),
+        ReturnType::Boolean => ExprType::Builtin(BuiltinType::Boolean),
         ReturnType::Real => ExprType::Builtin(BuiltinType::Real),
         ReturnType::Text => ExprType::Builtin(BuiltinType::Text),
         ReturnType::Blob => ExprType::Builtin(BuiltinType::Blob),
@@ -1215,6 +1338,165 @@ pub(crate) fn common_type<'e>(
     env: &TypeEnv,
 ) -> ExprType {
     common_of_types(exprs.map(|expr| type_of(expr, env)), env.schema())
+}
+
+/// The type of the operand `expr`, whose type is `ty`, as a dialect sees it.
+/// A plain type is only named for a value whose type is declared (see
+/// [reads_only_declared_types]).
+pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv) -> OperandType {
+    let schema = env.schema();
+    let (element, dimensions) = match without_domain(ty, schema) {
+        ExprType::Array {
+            element,
+            dimensions,
+        } => (without_domain(*element, schema), dimensions),
+        scalar => (scalar, 0),
+    };
+    let registered = |name: &str| {
+        OperandType::Registered(ast::Type {
+            name: name.to_string(),
+            size: None,
+            array_dimensions: dimensions,
+        })
+    };
+    let engine = |ty| OperandType::Engine {
+        ty,
+        array_dimensions: dimensions,
+    };
+    match element {
+        ExprType::Untyped => match without_wrappers(expr) {
+            ast::Expr::Literal(ast::Literal::String(text)) => {
+                OperandType::StringLiteral(super::sanitize_string(text))
+            }
+            // Only a string literal itself takes its type from where it is
+            // used. A CASE, a subquery, a column of a VALUES list or an array
+            // whose values are string literals holds their text, and
+            // PostgreSQL resolves such an expression to text too.
+            _ => engine(EngineType::Text),
+        },
+        ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
+        ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
+            OperandType::Enum(ast::Type {
+                name: type_def.name.clone(),
+                size: None,
+                array_dimensions: dimensions,
+            })
+        }
+        ExprType::Custom { type_def, .. } => registered(&type_def.name),
+        ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
+            Some(type_def) => registered(&type_def.name),
+            None => engine(EngineType::Integer),
+        },
+        ExprType::Builtin(builtin) if reads_only_declared_types(expr, env) => {
+            engine(match builtin {
+                BuiltinType::Integer | BuiltinType::Boolean => EngineType::Integer,
+                BuiltinType::Real => EngineType::Real,
+                BuiltinType::Decimal => EngineType::Decimal,
+                BuiltinType::Numeric => EngineType::Number,
+                BuiltinType::Text => EngineType::Text,
+                BuiltinType::Blob => EngineType::Blob,
+                BuiltinType::Any => return OperandType::Untyped,
+            })
+        }
+        _ => OperandType::Unnamed,
+    }
+}
+
+/// FIXME(registered-types): The catalog tables declare some columns with another type than PostgreSQL (a boolean as INTEGER, a regproc as TEXT), and a subquery column does not say what type it has. So an operand that reads any of them is not checked. Once types are registered, every column and subquery column has its own type and this function goes away.
+/// Whether every value that `expr` reads has a declared type. A column of a
+/// table that is not STRICT, such as a virtual table, may hold any value, and
+/// the type of a subquery's column does not say where its values come from.
+fn reads_only_declared_types(expr: &ast::Expr, env: &TypeEnv) -> bool {
+    let mut declared = true;
+    let _ = super::walk_expr(
+        expr,
+        &mut |expr: &ast::Expr| -> Result<super::WalkControl> {
+            declared &= match expr {
+                ast::Expr::Column {
+                    table,
+                    database: _database,
+                    column: _column,
+                    is_rowid_alias: _is_rowid_alias,
+                } => env
+                    .tables()
+                    .and_then(|tables| tables.find_table_by_internal_id(*table))
+                    .is_some_and(|(_, table)| table.is_strict()),
+                ast::Expr::SubqueryResult { .. }
+                | ast::Expr::Subquery(_)
+                | ast::Expr::Register { .. } => false,
+                _ => true,
+            };
+            Ok(super::WalkControl::Continue)
+        },
+    );
+    declared
+}
+
+/// The source of a value read from `column`.
+pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> CastSource {
+    if column.ty_str.is_empty() {
+        return CastSource::Unnamed;
+    }
+    CastSource::Typed(type_ref_of_name(
+        &column.ty_str,
+        column.array_dimensions(),
+        schema,
+    ))
+}
+
+/// The source of a value that is the result of `expr`, as a dialect sees it.
+/// A parameter has no type of its own, as a string literal has none.
+pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -> CastSource {
+    let ty = type_of(expr, env);
+    let is_parameter = matches!(without_wrappers(expr), ast::Expr::Variable(_));
+    if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
+        return CastSource::Untyped;
+    }
+    dialect_cast_source(ty, schema)
+}
+
+/// The type of a cast operand as a dialect sees it.
+pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
+    let typed = |identity, array_dimensions| {
+        CastSource::Typed(TypeRef {
+            identity,
+            array_dimensions,
+        })
+    };
+    let named = |name: &str| typed(TypeIdentity::Name(name.to_string()), 0);
+    match without_domain(ty, schema) {
+        ExprType::Untyped => CastSource::Untyped,
+        // A value of any kind, such as the result of most functions.
+        ExprType::Builtin(BuiltinType::Any) => CastSource::Unnamed,
+        ExprType::Builtin(BuiltinType::Decimal | BuiltinType::Numeric) => named("NUMERIC"),
+        ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
+            Some(type_def) => typed(TypeIdentity::Registered(Arc::clone(type_def)), 0),
+            None => named(BuiltinType::Boolean.sqlite_name()),
+        },
+        ExprType::Builtin(builtin) => named(builtin.sqlite_name()),
+        ExprType::Custom { type_def, .. } => typed(TypeIdentity::Registered(type_def), 0),
+        ExprType::Array {
+            element,
+            dimensions,
+        } => match dialect_cast_source(*element, schema) {
+            CastSource::Typed(element) => typed(element.identity, dimensions),
+            other => other,
+        },
+        _ => CastSource::Unnamed,
+    }
+}
+
+/// The type written as `name`, with `array_dimensions` dimensions: the
+/// registered type of that name when the schema has one.
+pub(crate) fn type_ref_of_name(name: &str, array_dimensions: u32, schema: &Schema) -> TypeRef {
+    let identity = match schema.get_type_def_unchecked(name) {
+        Some(type_def) => TypeIdentity::Registered(Arc::clone(type_def)),
+        None => TypeIdentity::Name(name.to_string()),
+    };
+    TypeRef {
+        identity,
+        array_dimensions,
+    }
 }
 
 fn common_of_types(types: impl Iterator<Item = ExprType>, schema: &Schema) -> ExprType {
@@ -1264,6 +1546,20 @@ fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
             ExprType::Untyped | ExprType::Builtin(Text),
         ) => ExprType::Builtin(Text),
         (ExprType::Builtin(a), ExprType::Builtin(b)) if a == b => ExprType::Builtin(a),
+        // The result of a comparison mixed with a value of the schema's type
+        // for conditions is a value of that type: `coalesce(a < b, flag)`.
+        (ExprType::Builtin(BuiltinType::Boolean), conditions @ ExprType::Custom { .. })
+        | (conditions @ ExprType::Custom { .. }, ExprType::Builtin(BuiltinType::Boolean))
+            if matches!(&conditions, ExprType::Custom { type_def, .. } if type_def.is_type_of_conditions) =>
+        {
+            conditions
+        }
+        // Mixed with another type it is an integer, as it is to SQLite:
+        // `CASE WHEN c THEN a < b ELSE 5 END`.
+        (ExprType::Builtin(BuiltinType::Boolean), other)
+        | (other, ExprType::Builtin(BuiltinType::Boolean)) => {
+            common_scalar_type(ExprType::Builtin(Integer), other, schema)
+        }
         (ExprType::Builtin(Decimal), ExprType::Builtin(Integer))
         | (ExprType::Builtin(Integer), ExprType::Builtin(Decimal)) => ExprType::Builtin(Decimal),
         (
@@ -1353,14 +1649,22 @@ fn is_domain(ty: &ExprType) -> bool {
 }
 
 /// The type's name with each domain replaced by its base type: `boolean[]`
-/// for an array of a domain over boolean.
+/// for an array of a domain over boolean. A condition, such as `1 = 1`, has
+/// the name of the schema's type of conditions when the schema has one.
 pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
+    let scalar = |ty: ExprType| match (without_domain(ty, schema), schema.type_of_conditions()) {
+        (ExprType::Builtin(BuiltinType::Boolean), Some(type_def)) => ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        },
+        (ty, _) => ty,
+    };
     match ty {
         ExprType::Array {
             element,
             dimensions,
-        } => ExprType::array(without_domain(*element, schema), dimensions).to_string(),
-        scalar => without_domain(scalar, schema).to_string(),
+        } => ExprType::array(scalar(*element), dimensions).to_string(),
+        ty => scalar(ty).to_string(),
     }
 }
 
@@ -1407,10 +1711,12 @@ fn builtin_type_of_affinity(affinity: Affinity) -> BuiltinType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::{Expr, Literal, Name, Operator, UnaryOperator};
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::schema::SchemaBuilder;
     use crate::translate::emitter::DoubleQuotedDml;
     use crate::{DatabaseCatalog, RwLock, SymbolTable};
     use rustc_hash::FxHashMap as HashMap;
-    use turso_parser::ast::{Cmd, OneSelect, ResultColumn, Stmt};
 
     impl PartialEq for ExprType {
         fn eq(&self, other: &Self) -> bool {
@@ -1447,23 +1753,66 @@ mod tests {
     #[test]
     fn literals_and_casts() {
         check(&[
-            ("1", builtin(BuiltinType::Integer)),
-            ("1.5", builtin(BuiltinType::Decimal)),
-            ("-1.5", builtin(BuiltinType::Decimal)),
-            ("abs(-1.5)", builtin(BuiltinType::Decimal)),
-            ("'a'", ExprType::Untyped),
-            ("x'00'", builtin(BuiltinType::Blob)),
-            ("NULL", ExprType::Null),
-            ("CAST(1 AS TEXT)", builtin(BuiltinType::Text)),
-            ("CAST(1 AS BLOB)", builtin(BuiltinType::Blob)),
-            ("CAST(1 AS cents)", custom("cents", &[])),
-            ("CAST(1 AS numeric(10, 2))", custom("numeric", &["10", "2"])),
-            // numeric needs a precision and a scale, so without them this is
-            // SQLite's NUMERIC.
-            ("CAST(1 AS numeric)", builtin(BuiltinType::Numeric)),
+            (int(1), builtin(BuiltinType::Integer)),
+            (num("1.5"), builtin(BuiltinType::Decimal)),
+            (neg(num("1.5")), builtin(BuiltinType::Decimal)),
             (
-                "CAST(1 AS cents[])",
+                call("abs", vec![neg(num("1.5"))]),
+                builtin(BuiltinType::Decimal),
+            ),
+            (text("a"), ExprType::Untyped),
+            (blob("00"), builtin(BuiltinType::Blob)),
+            (Expr::Literal(Literal::Null), ExprType::Null),
+            (cast(int(1), ty("TEXT")), builtin(BuiltinType::Text)),
+            (cast(int(1), ty("BLOB")), builtin(BuiltinType::Blob)),
+            (cast(int(1), ty("cents")), custom("cents", &[])),
+            (cast(int(1), numeric(10, 2)), custom("numeric", &[10, 2])),
+            (cast(int(1), ty("numeric")), custom("numeric", &[])),
+            (
+                cast(int(1), array_of("cents", 1)),
                 ExprType::array(custom("cents", &[]), 1),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn conditions() {
+        let less = || binary(int(1), Operator::Less, int(2));
+        check(&[
+            (less(), builtin(BuiltinType::Boolean)),
+            (
+                binary(less(), Operator::And, less()),
+                builtin(BuiltinType::Boolean),
+            ),
+            (
+                Expr::Unary(UnaryOperator::Not, Box::new(int(1))),
+                builtin(BuiltinType::Boolean),
+            ),
+            (
+                Expr::IsNull(Box::new(int(1))),
+                builtin(BuiltinType::Boolean),
+            ),
+            (
+                call("like", vec![text("a"), text("a")]),
+                builtin(BuiltinType::Boolean),
+            ),
+            (
+                case_when(int(1), less(), Some(less())),
+                builtin(BuiltinType::Boolean),
+            ),
+            // SQLite computes with a condition as an integer.
+            (
+                binary(less(), Operator::Add, int(1)),
+                builtin(BuiltinType::Integer),
+            ),
+            (neg(less()), builtin(BuiltinType::Integer)),
+            (
+                case_when(int(1), less(), Some(int(5))),
+                builtin(BuiltinType::Integer),
+            ),
+            (
+                case_when(int(1), less(), Some(num("2.5"))),
+                builtin(BuiltinType::Decimal),
             ),
         ]);
     }
@@ -1472,78 +1821,126 @@ mod tests {
     fn values_from_several_branches() {
         check(&[
             (
-                "CASE WHEN 1 THEN 1 ELSE 2.5 END",
+                case_when(int(1), int(1), Some(num("2.5"))),
                 builtin(BuiltinType::Decimal),
             ),
             (
-                "CASE WHEN 1 THEN CAST(1 AS REAL) ELSE 2.5 END",
+                case_when(int(1), cast(int(1), ty("REAL")), Some(num("2.5"))),
                 builtin(BuiltinType::Real),
             ),
-            ("CASE WHEN 1 THEN 'a' END", ExprType::Untyped),
+            (case_when(int(1), text("a"), None), ExprType::Untyped),
             (
-                "coalesce(NULL, 'a', CAST(1 AS TEXT))",
+                call(
+                    "coalesce",
+                    vec![
+                        Expr::Literal(Literal::Null),
+                        text("a"),
+                        cast(int(1), ty("TEXT")),
+                    ],
+                ),
                 builtin(BuiltinType::Text),
             ),
-            ("coalesce(1, 'a')", builtin(BuiltinType::Any)),
             (
-                "coalesce(CAST(1 AS cents), CAST(2 AS cents))",
+                call("coalesce", vec![int(1), text("a")]),
+                builtin(BuiltinType::Any),
+            ),
+            (
+                call("coalesce", vec![cents(1), cents(2)]),
                 custom("cents", &[]),
             ),
             (
-                "coalesce(CAST(1 AS numeric(10, 2)), CAST(2 AS numeric(10, 2)))",
-                custom("numeric", &["10", "2"]),
+                call(
+                    "coalesce",
+                    vec![cast(int(1), numeric(10, 2)), cast(int(2), numeric(10, 2))],
+                ),
+                custom("numeric", &[10, 2]),
             ),
             (
-                "coalesce(CAST(1 AS numeric(10, 2)), CAST(2 AS numeric(5, 1)))",
+                call(
+                    "coalesce",
+                    vec![cast(int(1), numeric(10, 2)), cast(int(2), numeric(5, 1))],
+                ),
                 custom("numeric", &[]),
             ),
             // A custom value and a plain one have the custom type's stored type.
             (
-                "coalesce(CAST(1 AS cents), 1)",
+                call("coalesce", vec![cents(1), int(1)]),
                 builtin(BuiltinType::Integer),
             ),
             // Except that a number mixed with numeric is a numeric, so the
             // values compare in numeric order.
             (
-                "coalesce(CAST(1 AS numeric(10, 2)), 0)",
+                call("coalesce", vec![cast(int(1), numeric(10, 2)), int(0)]),
                 custom("numeric", &[]),
             ),
             (
-                "coalesce(CAST(1 AS numeric(10, 2)), 0.5)",
+                call("coalesce", vec![cast(int(1), numeric(10, 2)), num("0.5")]),
                 custom("numeric", &[]),
             ),
             (
-                "coalesce(CAST(1 AS numeric(10, 2)), CAST(0.5 AS REAL))",
+                call(
+                    "coalesce",
+                    vec![cast(int(1), numeric(10, 2)), cast(num("0.5"), ty("REAL"))],
+                ),
                 custom("numeric", &[]),
             ),
             // Two different custom types have their common stored type.
             (
-                "coalesce(CAST(1 AS cents), CAST(2 AS smallint))",
+                call("coalesce", vec![cents(1), cast(int(2), ty("smallint"))]),
                 builtin(BuiltinType::Integer),
             ),
-            ("iif(1, NULL, 2)", builtin(BuiltinType::Integer)),
+            (
+                call("iif", vec![int(1), Expr::Literal(Literal::Null), int(2)]),
+                builtin(BuiltinType::Integer),
+            ),
         ]);
     }
 
     #[test]
     fn arithmetic() {
         check(&[
-            ("1 + 2", builtin(BuiltinType::Integer)),
-            ("1 + 2.5", builtin(BuiltinType::Real)),
-            ("0.5 + 2.5", builtin(BuiltinType::Real)),
-            ("1 + 'a'", builtin(BuiltinType::Numeric)),
-            ("-CAST(1 AS REAL)", builtin(BuiltinType::Real)),
+            (
+                binary(int(1), Operator::Add, int(2)),
+                builtin(BuiltinType::Integer),
+            ),
+            (
+                binary(int(1), Operator::Add, num("2.5")),
+                builtin(BuiltinType::Real),
+            ),
+            (
+                binary(num("0.5"), Operator::Add, num("2.5")),
+                builtin(BuiltinType::Real),
+            ),
+            (
+                binary(int(1), Operator::Add, text("a")),
+                builtin(BuiltinType::Numeric),
+            ),
+            (neg(cast(int(1), ty("REAL"))), builtin(BuiltinType::Real)),
             // cents declares no `+`, so the statement fails with "operator does not exist".
-            ("CAST(1 AS cents) + 1", ExprType::Unknown),
+            (binary(cents(1), Operator::Add, int(1)), ExprType::Unknown),
             // Nor any other operator.
-            ("-CAST(1 AS cents)", ExprType::Unknown),
-            ("~CAST(1 AS cents)", ExprType::Unknown),
-            ("CAST(1 AS cents) & 1", ExprType::Unknown),
-            ("-CAST(1 AS numeric(10, 2))", custom("numeric", &[])),
-            ("-CAST(1 AS smallint)", builtin(BuiltinType::Integer)),
-            ("CAST(1 AS smallint) << 1", builtin(BuiltinType::Integer)),
-            ("abs(CAST(1 AS cents))", builtin(BuiltinType::Integer)),
-            ("1 || 2", builtin(BuiltinType::Text)),
+            (neg(cents(1)), ExprType::Unknown),
+            (
+                Expr::Unary(UnaryOperator::BitwiseNot, Box::new(cents(1))),
+                ExprType::Unknown,
+            ),
+            (
+                binary(cents(1), Operator::BitwiseAnd, int(1)),
+                ExprType::Unknown,
+            ),
+            (
+                neg(cast(int(1), ty("smallint"))),
+                builtin(BuiltinType::Integer),
+            ),
+            (
+                binary(cast(int(1), ty("smallint")), Operator::LeftShift, int(1)),
+                builtin(BuiltinType::Integer),
+            ),
+            (call("abs", vec![cents(1)]), builtin(BuiltinType::Integer)),
+            (
+                binary(int(1), Operator::Concat, int(2)),
+                builtin(BuiltinType::Text),
+            ),
         ]);
     }
 
@@ -1551,25 +1948,35 @@ mod tests {
     fn arrays_never_nest() {
         check(&[
             (
-                "array_agg(CAST(1 AS INTEGER[]))",
+                call("array_agg", vec![cast(int(1), array_of("INTEGER", 1))]),
                 ExprType::array(builtin(BuiltinType::Integer), 2),
             ),
             (
-                "array_element(CAST(1 AS INTEGER[][]), 1)",
+                call(
+                    "array_element",
+                    vec![cast(int(1), array_of("INTEGER", 2)), int(1)],
+                ),
                 ExprType::array(builtin(BuiltinType::Integer), 1),
             ),
             (
-                "array_element(CAST(1 AS INTEGER[]), 1)",
+                call(
+                    "array_element",
+                    vec![cast(int(1), array_of("INTEGER", 1)), int(1)],
+                ),
                 builtin(BuiltinType::Integer),
             ),
             (
-                "CAST(1 AS INTEGER[]) || 2",
+                binary(
+                    cast(int(1), array_of("INTEGER", 1)),
+                    Operator::Concat,
+                    int(2),
+                ),
                 ExprType::array(builtin(BuiltinType::Integer), 1),
             ),
         ]);
     }
 
-    fn check(cases: &[(&str, ExprType)]) {
+    fn check(cases: &[(Expr, ExprType)]) {
         let schema = test_schema();
         let syms = SymbolTable::new();
         let database_schemas = RwLock::new(HashMap::default());
@@ -1585,17 +1992,18 @@ mod tests {
             &syms,
             true,
             DoubleQuotedDml::Enabled,
-            Arc::new(crate::EngineDialect),
+            Arc::new(DialectThatCannotParse),
             None,
             crate::security::roles::RoleId::SUPERUSER,
+            crate::statement::StatementOrigin::InternalHelper,
         );
         let env = TypeEnv::new(None, &resolver);
         let mismatches: Vec<String> = cases
             .iter()
-            .filter_map(|(sql, expected)| {
-                let actual = type_of(&parse_expr(sql), &env);
+            .filter_map(|(expr, expected)| {
+                let actual = type_of(expr, &env);
                 (actual != *expected)
-                    .then(|| format!("  {sql}: expected {expected:?}, got {actual:?}"))
+                    .then(|| format!("  {expr}: expected {expected:?}, got {actual:?}"))
             })
             .collect();
         assert!(
@@ -1626,54 +2034,213 @@ mod tests {
             ),
             (custom("cents", &[]), Some(BuiltinType::Integer)),
             // numeric compares in its own order, which no affinity gives.
-            (custom("numeric", &["10", "2"]), None),
+            (custom("numeric", &[10, 2]), None),
         ];
         for (ty, expected) in cases {
             assert_eq!(value_kind(&ty, &schema), expected, "{ty:?}");
         }
     }
 
-    fn parse_expr(sql: &str) -> ast::Expr {
-        let select_sql = format!("SELECT {sql}");
-        let Ok(Some(Cmd::Stmt(Stmt::Select(select)))) =
-            crate::dialect::parse_statement(&crate::EngineDialect, &select_sql)
-        else {
-            panic!("not a SELECT: {sql}");
-        };
-        let OneSelect::Select { mut columns, .. } = select.body.select else {
-            panic!("not a plain SELECT: {sql}");
-        };
-        let ResultColumn::Expr(expr, _) = columns.remove(0) else {
-            panic!("not an expression: {sql}");
-        };
-        *expr
-    }
-
     fn builtin(ty: BuiltinType) -> ExprType {
         ExprType::Builtin(ty)
     }
 
-    /// A custom type from the test schema, with its parameters as written.
-    fn custom(name: &str, params: &[&str]) -> ExprType {
+    /// A custom type from the test schema, with its integer parameters.
+    fn custom(name: &str, params: &[i64]) -> ExprType {
         let schema = test_schema();
         ExprType::Custom {
             type_def: Arc::clone(schema.get_type_def_unchecked(name).unwrap()),
-            params: params.iter().map(|p| Box::new(parse_expr(p))).collect(),
+            params: params.iter().map(|&p| Box::new(int(p))).collect(),
         }
     }
 
-    /// The built-in types plus `cents`.
+    fn int(value: i64) -> Expr {
+        num(&value.to_string())
+    }
+
+    fn num(text: &str) -> Expr {
+        Expr::Literal(Literal::Numeric(text.to_string()))
+    }
+
+    fn text(value: &str) -> Expr {
+        Expr::Literal(Literal::String(format!("'{value}'")))
+    }
+
+    fn blob(hex: &str) -> Expr {
+        Expr::Literal(Literal::Blob(format!("x'{hex}'")))
+    }
+
+    fn id(name: &str) -> Expr {
+        Expr::Id(Name::exact(name.to_string()))
+    }
+
+    fn neg(expr: Expr) -> Expr {
+        Expr::Unary(UnaryOperator::Negative, Box::new(expr))
+    }
+
+    fn binary(lhs: Expr, op: Operator, rhs: Expr) -> Expr {
+        Expr::Binary(Box::new(lhs), op, Box::new(rhs))
+    }
+
+    fn call(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::FunctionCall {
+            name: Name::exact(name.to_string()),
+            distinctness: None,
+            args: args.into_iter().map(Box::new).collect(),
+            order_by: vec![],
+            within_group: vec![],
+            filter_over: ast::FunctionTail {
+                filter_clause: None,
+                over_clause: None,
+            },
+        }
+    }
+
+    /// `CASE WHEN <when> THEN <then> [ELSE <otherwise>] END`
+    fn case_when(when: Expr, then: Expr, otherwise: Option<Expr>) -> Expr {
+        Expr::Case {
+            base: None,
+            when_then_pairs: vec![(Box::new(when), Box::new(then))],
+            else_expr: otherwise.map(Box::new),
+        }
+    }
+
+    fn cast(expr: Expr, type_name: ast::Type) -> Expr {
+        Expr::Cast {
+            expr: Box::new(expr),
+            type_name: Some(type_name),
+        }
+    }
+
+    /// `CAST(<value> AS cents)`
+    fn cents(value: i64) -> Expr {
+        cast(int(value), ty("cents"))
+    }
+
+    fn ty(name: &str) -> ast::Type {
+        array_of(name, 0)
+    }
+
+    fn array_of(name: &str, dimensions: u32) -> ast::Type {
+        ast::Type {
+            name: name.to_string(),
+            size: None,
+            array_dimensions: dimensions,
+        }
+    }
+
+    /// `numeric(<precision>, <scale>)`
+    fn numeric(precision: i64, scale: i64) -> ast::Type {
+        ast::Type {
+            name: "numeric".to_string(),
+            size: Some(ast::TypeSize::TypeSize(
+                Box::new(int(precision)),
+                Box::new(int(scale)),
+            )),
+            array_dimensions: 0,
+        }
+    }
+
+    /// A numeric type that has the parameters, the order and the operators of
+    /// the PostgreSQL numeric.
+    #[derive(Debug)]
+    struct TestNumeric;
+
+    impl crate::types::Type for TestNumeric {
+        fn name(&self) -> &str {
+            "numeric"
+        }
+
+        fn params(&self) -> Vec<ast::TypeParam> {
+            ["precision", "scale"]
+                .map(|name| ast::TypeParam {
+                    name: name.to_string(),
+                    ty: Some("integer".to_string()),
+                })
+                .to_vec()
+        }
+
+        fn base(&self) -> &str {
+            "blob"
+        }
+
+        fn params_optional(&self) -> bool {
+            true
+        }
+
+        fn range_offsets(&self) -> crate::schema::RangeOffsets {
+            crate::schema::RangeOffsets::Numeric
+        }
+
+        fn ordering(&self) -> Option<crate::type_ordering::TypeOrdering> {
+            Some(crate::type_ordering::TypeOrdering::numeric())
+        }
+
+        fn operator_signatures(&self) -> Vec<crate::schema::OperatorSignature> {
+            use crate::schema::{OperatorArg, OperatorSignature};
+            let mut signatures: Vec<OperatorSignature> = ["+", "-", "*", "/", "%"]
+                .into_iter()
+                .flat_map(|op| {
+                    [
+                        [OperatorArg::Value, OperatorArg::Value],
+                        [OperatorArg::Value, OperatorArg::Exact],
+                        [OperatorArg::Exact, OperatorArg::Value],
+                    ]
+                    .map(|args| OperatorSignature {
+                        op,
+                        args: args.to_vec(),
+                        func: Some("pg_numeric_add".to_string()),
+                        result: Some("numeric"),
+                    })
+                })
+                .collect();
+            signatures.push(OperatorSignature {
+                op: "-",
+                args: vec![OperatorArg::Value],
+                func: Some("pg_numeric_neg".to_string()),
+                result: Some("numeric"),
+            });
+            signatures
+        }
+    }
+
+    /// The built-in types numeric and smallint, and the user type `cents`.
     fn test_schema() -> Schema {
-        let mut schema = crate::schema::builtin::schema_builder(&crate::EngineDialect, true)
+        let mut schema = SchemaBuilder::new()
             .unwrap()
+            .custom_types(true)
+            .type_def("numeric", Arc::new(TypeDef::builtin(&TestNumeric).unwrap()))
+            .type_def("smallint", Arc::new(builtin_type("smallint")))
             .build();
+        let sql = "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100";
+        let cents = ast::CreateTypeBody::CustomType {
+            params: vec![],
+            base: "integer".to_string(),
+            encode: Some(Box::new(binary(id("value"), Operator::Multiply, int(100)))),
+            coerce: None,
+            decode: Some(Box::new(binary(id("value"), Operator::Divide, int(100)))),
+            operators: vec![],
+            default: None,
+        };
+        let cents = TypeDef::from_create_type(
+            &crate::type_ordering::EnumRanks::default(),
+            crate::type_ordering::RankSource::Loaded,
+            "cents",
+            &cents,
+            sql.to_string(),
+        )
+        .unwrap();
+        schema.add_type(cents, &SymbolTable::new()).unwrap();
         schema
-            .add_type_from_sql(
-                &crate::EngineDialect,
-                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
-                &SymbolTable::new(),
-            )
-            .unwrap();
-        schema
+    }
+
+    /// The built-in type `name`, as the database creates it when custom
+    /// types are on.
+    fn builtin_type(name: &str) -> TypeDef {
+        let ty = crate::types::builtin_types()
+            .into_iter()
+            .find(|ty| ty.name() == name)
+            .expect("no such built-in type");
+        TypeDef::builtin(ty.as_ref()).unwrap()
     }
 }

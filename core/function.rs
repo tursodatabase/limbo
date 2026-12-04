@@ -127,6 +127,18 @@ pub enum ExtFunc {
         /// Whether a call also gets the type name of each argument, such as
         /// `boolean[]`, as one more text argument per argument, after them.
         receives_argument_types: bool,
+        /// FIXME(pg-catalog): HACK. Set only by
+        /// `ExternalFunc::checking_argument_types`, for
+        /// pg_timestamp_plus_interval and date_trunc. Called at compile time
+        /// with the type name of each argument, with a domain replaced by its
+        /// base type, as `receives_argument_types` passes it; an error refuses
+        /// the statement.
+        check_argument_types: Option<ArgumentTypeCheck>,
+        /// FIXME(pg-catalog): HACK. Set only by
+        /// `ExternalFunc::returning_argument_type`, for
+        /// pg_timestamp_plus_interval and date_trunc. The index of the argument
+        /// whose type the result has, instead of `return_type`.
+        returns_argument_type: Option<usize>,
         function: Arc<dyn crate::native_ext::ScalarFactory>,
     },
     NativeAggregate {
@@ -134,6 +146,15 @@ pub enum ExtFunc {
         function: Arc<dyn crate::native_ext::AggregateFactory>,
     },
 }
+
+/// FIXME(pg-catalog): HACK. The type of the check that
+/// `ExternalFunc::checking_argument_types` sets, for
+/// pg_timestamp_plus_interval and date_trunc. A function called at
+/// compile time with the type name of each argument, with a domain replaced
+/// by its base type;
+/// an error refuses the statement. A pg_proc and pg_operator lookup replaces
+/// it.
+pub type ArgumentTypeCheck = fn(&[String]) -> crate::Result<()>;
 
 #[derive(Debug)]
 pub struct ExternalContext {
@@ -193,6 +214,30 @@ impl ExtFunc {
                 ..
             }
         )
+    }
+
+    pub fn check_argument_types(&self) -> Option<ArgumentTypeCheck> {
+        match self {
+            Self::NativeScalar {
+                check_argument_types,
+                ..
+            } => *check_argument_types,
+            _ => None,
+        }
+    }
+
+    /// How the type of the function's result follows from its arguments.
+    pub fn result_type(&self) -> ResultType {
+        match self {
+            Self::NativeScalar {
+                returns_argument_type: Some(index),
+                ..
+            } => ResultType::Argument(*index),
+            _ => match self.return_type() {
+                Some(return_type) => ResultType::Declared(return_type),
+                None => ResultType::Unknown,
+            },
+        }
     }
 
     pub fn return_type(&self) -> Option<crate::native_ext::ReturnType> {
@@ -440,11 +485,23 @@ impl JsonFunc {
         match self {
             Self::Json | Self::Jsonb | Self::JsonQuote | Self::JsonErrorPosition => &[1],
             Self::JsonPatch | Self::JsonbPatch => &[2],
-            Self::JsonArrayLength | Self::JsonType | Self::JsonValid => &[1, 2],
+            Self::JsonArrayLength | Self::JsonType | Self::JsonValid | Self::JsonPretty => &[1, 2],
             // Operators — filtered out, arity doesn't matter
             Self::JsonArrowExtract | Self::JsonArrowShiftExtract => &[2],
-            // Variable-arg
-            _ => &[-1],
+            Self::JsonArray
+            | Self::JsonbArray
+            | Self::JsonExtract
+            | Self::JsonbExtract
+            | Self::JsonObject
+            | Self::JsonbObject
+            | Self::JsonRemove
+            | Self::JsonbRemove
+            | Self::JsonReplace
+            | Self::JsonbReplace
+            | Self::JsonInsert
+            | Self::JsonbInsert
+            | Self::JsonSet
+            | Self::JsonbSet => &[-1],
         }
     }
 }
@@ -526,9 +583,9 @@ impl VectorFunc {
             Self::VectorDistanceCos
             | Self::VectorDistanceL2
             | Self::VectorDistanceJaccard
-            | Self::VectorDistanceDot => &[2],
+            | Self::VectorDistanceDot
+            | Self::VectorConcat => &[2],
             Self::VectorSlice => &[3],
-            Self::VectorConcat => &[-1],
         }
     }
 }
@@ -694,8 +751,8 @@ impl WindowFunc {
     ///
     /// This is taken from SQLite's `sqlite3WindowUpdate` table at `window.c:699-708`.
     pub fn coerced_frame(&self) -> Option<crate::translate::plan::Frame> {
+        use crate::ast::{Expr, FrameBound, FrameMode, Literal};
         use crate::translate::plan::Frame;
-        use turso_parser::ast::{Expr, FrameBound, FrameMode, Literal};
         match self {
             // Lag shares row_number's streaming frame even though its lookup
             // can point forward (negative offset): SQLite emits a row as soon
@@ -1047,28 +1104,18 @@ pub enum ScalarFunc {
     // Built-in type support functions
     BooleanToInt,
     IntToBoolean,
-    ValidateIpAddr,
-    TemporalEncode,
+    EnumInvalidLabel,
     // Numeric type functions
-    NumericEncode,
     NumericFit,
-    NumericDecode,
-    NumericAdd,
-    NumericSub,
-    NumericMul,
-    NumericDiv,
-    NumericMod,
-    NumericNeg,
-    // Date type functions
-    DatePlus,
-    DateMinus,
-    DateDiff,
     // Array construction / element access (desugared from ARRAY[…] and expr[n] syntax)
     Array,
     ArrayElement,
     ArraySetElement,
     // Array utility functions
     ArrayLength,
+    Cardinality,
+    ArrayLower,
+    ArrayUpper,
     ArrayAppend,
     ArrayPrepend,
     ArrayCat,
@@ -1177,24 +1224,15 @@ impl Deterministic for ScalarFunc {
             ScalarFunc::TestNondetCounter => false,
             ScalarFunc::BooleanToInt
             | ScalarFunc::IntToBoolean
-            | ScalarFunc::ValidateIpAddr
-            | ScalarFunc::TemporalEncode
-            | ScalarFunc::NumericEncode
-            | ScalarFunc::NumericFit
-            | ScalarFunc::NumericDecode
-            | ScalarFunc::NumericAdd
-            | ScalarFunc::NumericSub
-            | ScalarFunc::NumericMul
-            | ScalarFunc::NumericDiv
-            | ScalarFunc::NumericMod
-            | ScalarFunc::NumericNeg
-            | ScalarFunc::DatePlus
-            | ScalarFunc::DateMinus
-            | ScalarFunc::DateDiff => true,
+            | ScalarFunc::EnumInvalidLabel
+            | ScalarFunc::NumericFit => true,
             ScalarFunc::Array
             | ScalarFunc::ArrayElement
             | ScalarFunc::ArraySetElement
             | ScalarFunc::ArrayLength
+            | ScalarFunc::Cardinality
+            | ScalarFunc::ArrayLower
+            | ScalarFunc::ArrayUpper
             | ScalarFunc::ArrayAppend
             | ScalarFunc::ArrayPrepend
             | ScalarFunc::ArrayCat
@@ -1251,8 +1289,6 @@ impl ScalarFunc {
             Self::Changes
             | Self::TotalChanges
             | Self::LastInsertRowid
-            | Self::Glob
-            | Self::Like
             | Self::Instr
             | Self::Random
             | Self::Length
@@ -1267,15 +1303,19 @@ impl ScalarFunc {
             | Self::Gcd
             | Self::Lcm
             | Self::BooleanToInt
-            | Self::DateDiff
             | Self::ArrayLength
-            | Self::ArrayContains
+            | Self::Cardinality
+            | Self::ArrayLower
+            | Self::ArrayUpper
             | Self::ArrayPosition
-            | Self::ArrayOverlap
-            | Self::ArrayContainsAll
             | Self::NextVal
             | Self::CurrVal
             | Self::SetVal => ResultType::Declared(ReturnType::Integer),
+            Self::Glob
+            | Self::Like
+            | Self::ArrayContains
+            | Self::ArrayOverlap
+            | Self::ArrayContainsAll => ResultType::Declared(ReturnType::Boolean),
             #[cfg(feature = "test_helper")]
             Self::TestNondetCounter => ResultType::Declared(ReturnType::Integer),
             Self::JulianDay => ResultType::Declared(ReturnType::Real),
@@ -1309,18 +1349,8 @@ impl ScalarFunc {
             | Self::Repeat
             | Self::Lpad
             | Self::Rpad
-            | Self::TemporalEncode
+            | Self::EnumInvalidLabel
             | Self::IntToBoolean
-            | Self::ValidateIpAddr
-            | Self::NumericDecode
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
-            | Self::NumericNeg
-            | Self::DatePlus
-            | Self::DateMinus
             | Self::ArrayToString
             | Self::TestUintEncode
             | Self::StatGet
@@ -1329,7 +1359,6 @@ impl ScalarFunc {
             | Self::ZeroBlob
             | Self::Unhex
             | Self::SetByte
-            | Self::NumericEncode
             | Self::NumericFit
             | Self::StatInit
             | Self::StatPush => ResultType::Declared(ReturnType::Blob),
@@ -1341,6 +1370,127 @@ impl ScalarFunc {
             | Self::ArrayRemove
             | Self::ArraySlice
             | Self::StringToArray => ResultType::Declared(ReturnType::Array),
+        }
+    }
+
+    /// Whether the function compares the elements of its array arguments
+    /// with each other or with its other arguments, as `array_position(a, x)`
+    /// does, or makes its arguments and their elements the elements of one
+    /// array, as `ARRAY[x, y]` and `array_append(a, x)` do. Then those values
+    /// must compare. A function that turns its arguments into text, such as
+    /// `concat`, compares nothing.
+    pub fn compares_or_combines_array_elements(&self) -> bool {
+        match self {
+            Self::Array
+            | Self::ArraySetElement
+            | Self::ArrayAppend
+            | Self::ArrayPrepend
+            | Self::ArrayCat
+            | Self::ArrayRemove
+            | Self::ArrayContains
+            | Self::ArrayPosition
+            | Self::ArrayOverlap
+            | Self::ArrayContainsAll => true,
+            Self::Cast
+            | Self::Changes
+            | Self::Char
+            | Self::Coalesce
+            | Self::Concat
+            | Self::ConcatWs
+            | Self::Glob
+            | Self::IfNull
+            | Self::Iif
+            | Self::Instr
+            | Self::Like
+            | Self::Abs
+            | Self::Upper
+            | Self::Lower
+            | Self::Random
+            | Self::RandomBlob
+            | Self::Trim
+            | Self::LTrim
+            | Self::RTrim
+            | Self::Round
+            | Self::Length
+            | Self::OctetLength
+            | Self::Min
+            | Self::Max
+            | Self::Nullif
+            | Self::Sign
+            | Self::Substr
+            | Self::Substring
+            | Self::Soundex
+            | Self::Date
+            | Self::Time
+            | Self::TotalChanges
+            | Self::DateTime
+            | Self::Subtype
+            | Self::Typeof
+            | Self::Unicode
+            | Self::Unistr
+            | Self::UnistrQuote
+            | Self::Quote
+            | Self::SqliteVersion
+            | Self::TursoVersion
+            | Self::SqliteSourceId
+            | Self::UnixEpoch
+            | Self::JulianDay
+            | Self::Hex
+            | Self::Unhex
+            | Self::GetByte
+            | Self::SetByte
+            | Self::ZeroBlob
+            | Self::LastInsertRowid
+            | Self::Replace
+            | Self::StrfTime
+            | Self::Printf
+            | Self::Likely
+            | Self::TimeDiff
+            | Self::Likelihood
+            | Self::TableColumnsJsonArray
+            | Self::BinRecordJsonObject
+            | Self::Attach
+            | Self::Detach
+            | Self::Unlikely
+            | Self::StatInit
+            | Self::StatPush
+            | Self::StatGet
+            | Self::ConnTxnId
+            | Self::IsAutocommit
+            | Self::SequenceWatermark
+            | Self::TestUintEncode
+            | Self::TestUintDecode
+            | Self::StringReverse
+            | Self::Gcd
+            | Self::Lcm
+            | Self::Repeat
+            | Self::Lpad
+            | Self::Rpad
+            | Self::BooleanToInt
+            | Self::IntToBoolean
+            | Self::EnumInvalidLabel
+            | Self::NumericFit
+            | Self::ArrayElement
+            | Self::ArrayLength
+            | Self::Cardinality
+            | Self::ArrayLower
+            | Self::ArrayUpper
+            | Self::ArraySlice
+            | Self::StringToArray
+            | Self::ArrayToString
+            | Self::StructPack
+            | Self::StructExtractFunc
+            | Self::UnionValueFunc
+            | Self::UnionTagFunc
+            | Self::UnionExtractFunc
+            | Self::NextVal
+            | Self::CurrVal
+            | Self::SetVal => false,
+            #[cfg(feature = "fs")]
+            #[cfg(not(target_family = "wasm"))]
+            Self::LoadExtension => false,
+            #[cfg(feature = "test_helper")]
+            Self::TestNondetCounter => false,
         }
     }
 
@@ -1443,24 +1593,15 @@ impl Display for ScalarFunc {
             Self::Rpad => "rpad",
             Self::BooleanToInt => "boolean_to_int",
             Self::IntToBoolean => "int_to_boolean",
-            Self::ValidateIpAddr => "validate_ipaddr",
-            Self::TemporalEncode => "temporal_encode",
-            Self::NumericEncode => "numeric_encode",
+            Self::EnumInvalidLabel => "enum_invalid_label",
             Self::NumericFit => "numeric_fit",
-            Self::NumericDecode => "numeric_decode",
-            Self::NumericAdd => "numeric_add",
-            Self::NumericSub => "numeric_sub",
-            Self::NumericMul => "numeric_mul",
-            Self::NumericDiv => "numeric_div",
-            Self::NumericMod => "numeric_mod",
-            Self::NumericNeg => "numeric_neg",
-            Self::DatePlus => "date_plus",
-            Self::DateMinus => "date_minus",
-            Self::DateDiff => "date_diff",
             Self::Array => "array",
             Self::ArrayElement => "array_element",
             Self::ArraySetElement => "array_set_element",
             Self::ArrayLength => "array_length",
+            Self::Cardinality => "cardinality",
+            Self::ArrayLower => "array_lower",
+            Self::ArrayUpper => "array_upper",
             Self::ArrayAppend => "array_append",
             Self::ArrayPrepend => "array_prepend",
             Self::ArrayCat => "array_cat",
@@ -1590,21 +1731,8 @@ impl ScalarFunc {
             // Test functions for custom types
             Self::TestUintEncode | Self::TestUintDecode | Self::StringReverse => &[1],
             // Built-in type functions
-            Self::BooleanToInt
-            | Self::IntToBoolean
-            | Self::ValidateIpAddr
-            | Self::NumericEncode
-            | Self::NumericDecode
-            | Self::NumericNeg => &[1],
-            Self::TemporalEncode
-            | Self::NumericAdd
-            | Self::NumericSub
-            | Self::NumericMul
-            | Self::NumericDiv
-            | Self::NumericMod
-            | Self::DatePlus
-            | Self::DateMinus
-            | Self::DateDiff => &[2],
+            Self::BooleanToInt | Self::IntToBoolean => &[1],
+            Self::EnumInvalidLabel => &[2],
             Self::NumericFit => &[3],
             // Array construction / element access
             Self::Array => &[-1], // variable arity
@@ -1612,6 +1740,8 @@ impl ScalarFunc {
             Self::ArraySetElement => &[3],
             // Array functions
             Self::ArrayLength => &[1, 2],
+            Self::Cardinality => &[1],
+            Self::ArrayLower | Self::ArrayUpper => &[2],
             Self::ArrayAppend
             | Self::ArrayPrepend
             | Self::ArrayCat
@@ -1886,6 +2016,9 @@ impl Deterministic for Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReturnType {
     Integer,
+    /// 1 or 0: the function answers a condition, as `like` and
+    /// `array_contains` do. See `BuiltinType::Boolean`.
+    Boolean,
     Real,
     Text,
     Blob,
@@ -1910,12 +2043,22 @@ pub enum ResultType {
     Declared(ReturnType),
     /// The first argument, unchanged: `nullif(x, y)` and `likely(x)` return x.
     FirstArgument,
+    /// FIXME(pg-catalog): HACK. Only `ExternalFunc::returning_argument_type`
+    /// gives it, for pg_timestamp_plus_interval (index 0), date_trunc
+    /// (index 1), and jsonb_field, jsonb_extract_path and
+    /// jsonb_extract_path_op (index 0); a pg_proc and pg_operator lookup
+    /// replaces it. The argument at this index, unchanged.
+    Argument(usize),
     /// One of the arguments, unchanged: `coalesce`, `ifnull`, `min`, `max`.
     OneOfTheArguments,
     /// One of the values of `iif(c1, v1, c2, v2, ..., else)`: every second
     /// argument from the second on, and the last one when there is an odd
     /// number of arguments. The conditions are never returned.
     OneOfTheIifValues,
+    /// One of the first and the third argument, unchanged: `lag(x, n, default)`
+    /// and `lead(x, n, default)` return the value of x in another row, or the
+    /// default. The second argument is an offset and is never returned.
+    OneOfTheFirstAndThirdArguments,
     /// A number that keeps the type of a numeric first argument: `ceil(5)` is
     /// an integer, `ceil(5.5)` a real. A text argument is first converted to a
     /// number, so `ceil('3')` is an integer.
@@ -1953,8 +2096,11 @@ impl Func {
             #[cfg(feature = "json")]
             Self::Json(func) => declared(func.return_type()),
             Self::Vector(func) => declared(func.return_type()),
-            Self::External(func) => declared(func.func.return_type()),
+            Self::External(func) => func.func.result_type(),
             Self::Agg(AggFunc::Min | AggFunc::Max) => ResultType::OneOfTheArguments,
+            Self::Window(WindowFunc::Lag | WindowFunc::Lead) => {
+                ResultType::OneOfTheFirstAndThirdArguments
+            }
             #[cfg(all(feature = "fts", not(target_family = "wasm")))]
             Self::Fts(_) => ResultType::Unknown,
             Self::Agg(_) | Self::Window(_) | Self::AlterTable(_) | Self::Dialect(_) => {
@@ -1980,6 +2126,34 @@ impl Func {
             self,
             Self::Scalar(ScalarFunc::Min | ScalarFunc::Max | ScalarFunc::Nullif)
         )
+    }
+
+    /// [ScalarFunc::compares_or_combines_array_elements] for any function.
+    /// The other kinds of function take no array to compare or combine.
+    pub fn compares_or_combines_array_elements(&self) -> bool {
+        match self {
+            Self::Scalar(func) => func.compares_or_combines_array_elements(),
+            Self::Agg(_)
+            | Self::Window(_)
+            | Self::Math(_)
+            | Self::Vector(_)
+            | Self::AlterTable(_)
+            | Self::External(_)
+            | Self::Dialect(_) => false,
+            #[cfg(all(feature = "fts", not(target_family = "wasm")))]
+            Self::Fts(_) => false,
+            #[cfg(feature = "json")]
+            Self::Json(_) => false,
+        }
+    }
+
+    /// Whether the function is an aggregate, built in or from an extension.
+    pub fn is_aggregate(&self) -> bool {
+        match self {
+            Self::Agg(_) => true,
+            Self::External(f) => f.func.is_aggregate(),
+            _ => false,
+        }
     }
 
     pub fn supports_star_syntax(&self) -> bool {

@@ -21,12 +21,12 @@ addr  opcode         p1  p2  p3  p4  p5  comment
    3  Integer         1   2   0       0  r[2]=1
    4  SoftNull        3   0   0       0
    5  Integer         2   4   0       0  r[4]=2
-   6  Affinity        3   2   0       0  r[3..5] = D, D
-   7  NotNull         2   9   0       0  r[2]!=NULL -> goto 9
-   8  Goto            0  11   0       0
-   9  MustBeInt       2   0   0       0
-  10  Goto            0  12   0       0
-  11  NewRowid        1   2   0       0  r[2]=rowid
+   6  NotNull         2   8   0       0  r[2]!=NULL -> goto 8
+   7  Goto            0  10   0       0
+   8  MustBeInt       2   0   0       0
+   9  Goto            0  11   0       0
+  10  NewRowid        1   2   0       0  r[2]=rowid
+  11  Affinity        3   2   0       0  r[3..5] = D, D
   12  Copy            2   8   0       0  r[8]=r[2]
   13  Copy            4   9   0       0  r[9]=r[4]
   14  Add             8   9   5       0  r[5]=r[8]+r[9]
@@ -36,7 +36,7 @@ addr  opcode         p1  p2  p3  p4  p5  comment
   18  Copy            2   1   0       0  r[1]=r[2]
   19  Goto            0  32   0       0
   20  MakeRecord      3   2   7       0  r[7]=mkrec(r[3..4])
-  21  Insert          1   7   2  t    0  intkey=r[2] data=r[7]
+  21  Insert          1   7   2  t    8  intkey=r[2] data=r[7]
   22  Copy            2  12   0       0  r[12]=r[2]
   23  Copy            4  13   0       0  r[13]=r[4]
   24  Copy            5  14   0       0  r[14]=r[5]
@@ -54,38 +54,36 @@ addr  opcode         p1  p2  p3  p4  p5  comment
   36  Copy           21  25   0       0  r[25]=r[21]
   37  Add            24  25  22       0  r[22]=r[24]+r[25]
   38  Copy           22  26   0       0  r[26]=r[22]
-  39  Multiply       26  27  23       0  r[23]=r[26]*r[27]
-  40  Copy           20  28   3       0  r[28]=r[20]
-  41  Copy            4  32   0       0  r[32]=r[4]
-  42  Integer         1  33   0       0  r[33]=1
-  43  Add            32  33  29       0  r[29]=r[32]+r[33]
-  44  Affinity       28   2   0       0  r[28..30] = D, D
-  45  Copy            1  34   0       0  r[34]=r[1]
-  46  Copy           29  35   0       0  r[35]=r[29]
-  47  Add            34  35  30       0  r[30]=r[34]+r[35]
-  48  Copy           30  36   0       0  r[36]=r[30]
-  49  Multiply       36  37  31       0  r[31]=r[36]*r[37]
-  50  MakeRecord     28   2  38       0  r[38]=mkrec(r[28..29])
-  51  Insert          1  38   1  t    8  intkey=r[1] data=r[38]
-  52  Copy            1  39   0       0  r[39]=r[1]
-  53  Copy           29  40   0       0  r[40]=r[29]
-  54  Copy           30  41   0       0  r[41]=r[30]
-  55  Copy           31  42   0       0  r[42]=r[31]
-  56  Copy           41  43   0       0  r[43]=r[41]
-  57  Copy           42  44   0       0  r[44]=r[42]
-  58  MakeRecord     43   2  45       0  r[45]=mkrec(r[43..44])
-  59  NewRowid        0  46   0       0  r[46]=rowid
-  60  Insert          0  45  46       4  intkey=r[46] data=r[45]
+  39  Multiply       26  11  23       0  r[23]=r[26]*r[11]
+  40  Copy           20  27   3       0  r[27]=r[20]
+  41  Integer         1  31   0       0  r[31]=1
+  42  Add             4  31  28       0  r[28]=r[4]+r[31]
+  43  Affinity       27   2   0       0  r[27..29] = D, D
+  44  Copy            1  32   0       0  r[32]=r[1]
+  45  Copy           28  33   0       0  r[33]=r[28]
+  46  Add            32  33  29       0  r[29]=r[32]+r[33]
+  47  Copy           29  34   0       0  r[34]=r[29]
+  48  Multiply       34  11  30       0  r[30]=r[34]*r[11]
+  49  Null            0  27   0       0  r[27]=NULL
+  50  MakeRecord     27   2  35       0  r[35]=mkrec(r[27..28])
+  51  Insert          1  35   1  t    0  intkey=r[1] data=r[35]
+  52  Copy            1  36   0       0  r[36]=r[1]
+  53  Copy           28  37   0       0  r[37]=r[28]
+  54  Copy           29  38   0       0  r[38]=r[29]
+  55  Copy           30  39   0       0  r[39]=r[30]
+  56  Copy           38  40   0       0  r[40]=r[38]
+  57  Copy           39  41   0       0  r[41]=r[39]
+  58  MakeRecord     40   2  42       0  r[42]=mkrec(r[40..41])
+  59  NewRowid        0  43   0       0  r[43]=rowid
+  60  Insert          0  42  43       4  intkey=r[43] data=r[42]
   61  Goto            0  62   0       0
   62  Goto            0  63   0       0
   63  FkCheck         0   0   0       0
   64  Rewind          0  68   0       0  Rewind  ephemeral(t)
-  65    ColumnRange   0   0  47  2    0  r[47..48]=ephemeral(t).id..b
-  66    ResultRow    47   2   0       0  output=r[47..48]
+  65    ColumnRange   0   0  44  2    0  r[44..45]=ephemeral(t).c..d
+  66    ResultRow    44   2   0       0  output=r[44..45]
   67  Next            0  65   0       0
   68  Halt            0   0   0       0
   69  Transaction     0   2   1       0  iDb=0 tx_mode=Write
   70  Integer         2  11   0       0  r[11]=2
-  71  Integer         2  27   0       0  r[27]=2
-  72  Integer         2  37   0       0  r[37]=2
-  73  Goto            0   1   0       0
+  71  Goto            0   1   0       0

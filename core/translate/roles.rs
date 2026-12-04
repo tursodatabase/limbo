@@ -10,20 +10,19 @@
 //! granted privileges on, which row-level security limits, and switches
 //! roles. It may not use a sequence or change the schema it does not own.
 
+use crate::ast;
 use crate::namespace::NamespaceRef;
 use crate::sync::Arc;
 use crate::Connection;
-use turso_parser::ast;
 
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::security::roles::RoleId;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{NonFromClauseSubquery, SubqueryState};
-use crate::translate::row_security::translate_change;
-use crate::translate::schema::emit_schema_cookie;
+use crate::translate::row_security::translate_access_statement;
 use crate::vdbe::builder::ProgramBuilder;
-use crate::{bail_parse_error, CatalogChange, LimboError, Result, MAIN_DB_ID};
+use crate::{bail_parse_error, AccessStatement, LimboError, RelationName, Result, MAIN_DB_ID};
 
 const MAIN_SCHEMA_NAME: &str = "main";
 
@@ -205,6 +204,9 @@ pub fn check_statement_privileges(
             Action::Drop,
             Object::Trigger(trigger_name.name.as_str().to_string()),
         ),
+        ast::Stmt::AlterType { type_name, .. } => {
+            PermissionDenied::owner(Action::Alter, Object::Type(type_name.to_string()))
+        }
         ast::Stmt::DropType { type_name, .. } => {
             PermissionDenied::owner(Action::Drop, Object::Type(type_name.to_string()))
         }
@@ -229,6 +231,15 @@ pub fn check_statement_privileges(
         }
         ast::Stmt::CreateRole { role_name, .. } => {
             PermissionDenied::privilege(Action::Create, Object::Role(role_name.clone()))
+        }
+        // As in PostgreSQL, a role that may not drop roles is told so before
+        // the roles are looked up.
+        ast::Stmt::DropRole { roles, .. } => {
+            let name = match roles.first() {
+                Some(ast::Grantee::Role(role)) => role_spec_name(role),
+                Some(ast::Grantee::Public) | None => "public".to_string(),
+            };
+            PermissionDenied::privilege(Action::Drop, Object::Role(name))
         }
         ast::Stmt::Pragma {
             name,
@@ -486,9 +497,12 @@ pub(crate) fn reads_columns_of<'a>(
                 ast::Expr::Column { table: read, .. } | ast::Expr::RowId { table: read, .. } => {
                     *read == table
                 }
-                ast::Expr::SubqueryResult { subquery_id, .. } => {
-                    subquery_reads_columns_of(table, *subquery_id, subqueries)?
-                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => subquery_reads_columns_of(table, *subquery_id, subqueries)?,
                 ast::Expr::Subquery(_) | ast::Expr::InSelect { .. } | ast::Expr::Exists(_) => {
                     return Err(LimboError::InternalError(
                         "subquery is not planned before its privileges are checked".to_string(),
@@ -587,15 +601,15 @@ pub fn translate_grant(
             relations,
         } => (privileges, on_sequences, relations),
         ast::GrantObjects::Roles(roles) => {
-            let change = CatalogChange::GrantRole {
+            let statement = AccessStatement::GrantRole {
                 revoke: grant.revoke,
-                roles: roles.clone(),
-                grantees: grant.grantees.clone(),
+                roles,
+                grantees: &grant.grantees,
             };
-            return translate_change(change, resolver, program, connection);
+            return translate_access_statement(&statement, resolver, program, connection);
         }
     };
-    let mut changes = Vec::with_capacity(relations.len());
+    let mut main_database_relations = Vec::with_capacity(relations.len());
     for qualified_name in relations {
         let normalized_name = crate::util::normalize_ident(qualified_name.name.as_str());
         // A schema that does not exist is reported as such, not as a
@@ -622,24 +636,18 @@ pub fn translate_grant(
         if namespace.database_id != MAIN_DB_ID {
             continue;
         }
-        changes.push(crate::CatalogChange::Grant {
-            revoke: grant.revoke,
+        main_database_relations.push(RelationName {
             namespace: namespace.id,
             name: normalized_name,
-            privileges: privileges.clone(),
-            grantees: grant.grantees.clone(),
         });
     }
-    let schema_cookie = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
-    program.begin_write_on_database(MAIN_DB_ID, schema_cookie)?;
-    resolver.catalog.dialect.translate_catalog_changes(
-        program,
-        resolver.schema(),
-        connection,
-        &changes,
-    )?;
-    emit_schema_cookie(resolver, program);
-    Ok(())
+    let statement = AccessStatement::Grant {
+        revoke: grant.revoke,
+        relations: &main_database_relations,
+        privileges,
+        grantees: &grant.grantees,
+    };
+    translate_access_statement(&statement, resolver, program, connection)
 }
 
 /// `CREATE ROLE`: the dialect stores the role, through the same hook as its
@@ -651,9 +659,25 @@ pub fn translate_create_role(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let change = CatalogChange::CreateRole {
-        name: role_name,
-        options,
+    let statement = AccessStatement::CreateRole {
+        name: &role_name,
+        options: &options,
     };
-    translate_change(change, resolver, program, connection)
+    translate_access_statement(&statement, resolver, program, connection)
+}
+
+/// `DROP ROLE`: the dialect deletes the roles, through the same hook as its
+/// other catalog changes.
+pub fn translate_drop_role(
+    if_exists: bool,
+    roles: Vec<ast::Grantee>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let statement = AccessStatement::DropRole {
+        if_exists,
+        roles: &roles,
+    };
+    translate_access_statement(&statement, resolver, program, connection)
 }

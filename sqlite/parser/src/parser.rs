@@ -1,23 +1,24 @@
-use crate::ast::{
-    check::ColumnCount, AlterTable, AlterTableBody, As, Cmd, ColumnConstraint, ColumnDefinition,
-    CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody, CreateTypeBody,
-    CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EqpFormat, Expr,
-    ForeignKeyClause, FrameBound, FrameClause, FrameExclude, FrameMode, FromClause, FunctionTail,
-    GeneratedColumnType, GroupBy, Indexed, IndexedColumn, InitDeferredPred, InsertBody,
-    JoinConstraint, JoinOperator, JoinType, JoinedSelectTable, LikeOperator, Limit, Literal,
-    Materialized, Name, NamedColumnConstraint, NamedTableConstraint, NullsOrder, OneSelect,
-    Operator, Over, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg, ResolveType,
-    ResultColumn, Select, SelectBody, SelectTable, Set, SortOrder, SortedColumn, Stmt,
-    TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent, TriggerTime, Type,
-    TypeField, TypeOperator, TypeParam, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
-    UpsertIndex, Variable, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
-};
-use crate::error::Error;
 use crate::lexer::{Lexer, Token};
 use crate::token::TokenType::{self, *};
 use crate::Result;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use turso_ast::error::Error;
+use turso_ast::{
+    check::ColumnCount, AlterTable, AlterTableBody, AlterTypeBody, As, Cmd, ColumnConstraint,
+    ColumnDefinition, CommonTableExpr, CompoundOperator, CompoundSelect, CreateTableBody,
+    CreateTypeBody, CreateVirtualTable, DeferSubclause, Distinctness, DomainConstraint, EnumLabel,
+    EnumPosition, EqpFormat, Expr, ForeignKeyClause, FrameBound, FrameClause, FrameExclude,
+    FrameMode, FromClause, FunctionTail, GeneratedColumnType, GroupBy, Indexed, IndexedColumn,
+    InitDeferredPred, InsertBody, JoinConstraint, JoinOperator, JoinType, JoinedSelectTable,
+    LikeOperator, Limit, Literal, Materialized, Name, NamedColumnConstraint, NamedTableConstraint,
+    NullsOrder, OneSelect, Operator, Over, PragmaBody, PragmaValue, QualifiedName, RefAct, RefArg,
+    ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable, Set, SortOrder,
+    SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd, TriggerEvent,
+    TriggerTime, Type, TypeField, TypeOperator, TypeParam, TypeSize, UnaryOperator, Update, Upsert,
+    UpsertDo, UpsertIndex, Variable, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
+};
+use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
 
 macro_rules! peek_expect {
@@ -92,8 +93,6 @@ fn unexpected_token_error(
 ) -> Error {
     Error::ParseUnexpectedToken {
         parsed_offset: (offset, token.value.len()).into(),
-        expected,
-        got: token.token_type,
         token_text: token.to_utf8(),
         offset,
         expected_display: TokenType::format_expected_tokens(expected),
@@ -106,6 +105,22 @@ fn expression_tree_too_large_error() -> Error {
     Error::ParseError(format!(
         "Expression tree is too large (maximum depth {MAX_EXPR_DEPTH})"
     ))
+}
+
+/// The message of the error for a compound SELECT with more terms than
+/// [`MAX_COMPOUND_SELECT`].
+pub const TOO_MANY_COMPOUND_TERMS_MESSAGE: &str = "too many terms in compound SELECT";
+
+#[cold]
+#[inline(never)]
+fn too_many_compound_terms_error() -> Error {
+    Error::ParseError(TOO_MANY_COMPOUND_TERMS_MESSAGE.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn query_nested_too_deeply_error() -> Error {
+    Error::ParseError(query_nested_too_deeply_message())
 }
 
 #[inline(always)]
@@ -195,6 +210,9 @@ pub struct Parser<'a> {
     type_nesting_depth: u32,
     /// Current expression recursion depth of the parser, bounded by [`MAX_EXPR_DEPTH`]
     expr_nesting_depth: u32,
+    /// Number of queries and parenthesized FROM terms that enclose the current
+    /// position, without the query of the statement, bounded by [`MAX_QUERY_DEPTH`]
+    query_nesting_depth: u32,
     /// Height of the most recently parsed expression (`1 + max(child heights)`,
     /// like SQLite's `Expr.nHeight`), bounded by [`MAX_EXPR_DEPTH`]
     last_expr_height: usize,
@@ -209,6 +227,11 @@ pub struct Parser<'a> {
 /// translator/optimizer uses larger stack frames per nesting level, so a
 /// 1000-deep tree still overflows a default 8 MiB thread stack in debug builds.
 pub const MAX_EXPR_DEPTH: usize = 100;
+
+/// Maximum number of terms in a compound SELECT, the same as SQLite's
+/// `SQLITE_MAX_COMPOUND_SELECT` (default 500). The code generator recurses one
+/// time for each term, so this limit bounds its stack use.
+pub const MAX_COMPOUND_SELECT: usize = 500;
 
 impl<'a> Iterator for Parser<'a> {
     type Item = Result<Cmd>;
@@ -234,6 +257,7 @@ impl<'a> Parser<'a> {
             named_variables: HashMap::new(),
             type_nesting_depth: 0,
             expr_nesting_depth: 0,
+            query_nesting_depth: 0,
             last_expr_height: 0,
             domain_default_ends_at_not_null: false,
         }
@@ -343,18 +367,13 @@ impl<'a> Parser<'a> {
                 }
                 Some(token) => {
                     if !found_semi {
-                        let tt = token.token_type;
                         let token_text = token.to_utf8();
                         let offset = self.offset();
                         return Err(Error::ParseUnexpectedToken {
                             parsed_offset: (offset, 1).into(),
-                            expected: &[TK_SEMI],
-                            got: tt,
                             token_text,
                             offset,
-                            expected_display: crate::token::TokenType::format_expected_tokens(&[
-                                TK_SEMI,
-                            ]),
+                            expected_display: TokenType::format_expected_tokens(&[TK_SEMI]),
                         });
                     }
 
@@ -408,268 +427,9 @@ impl<'a> Parser<'a> {
         debug_assert!(!self.peekable);
         let mut next = self.consume_lexer_without_whitespaces_or_comments();
 
-        fn get_token(tt: TokenType) -> TokenType {
-            match tt {
-                TK_ID | TK_STRING | TK_JOIN_KW | TK_UNION | TK_EXCEPT | TK_INTERSECT
-                | TK_GENERATED | TK_WITHOUT | TK_COLUMNKW | TK_WINDOW | TK_FILTER | TK_OVER
-                | TK_WITHIN | TK_LATERAL => TK_ID,
-                _ => tt.fallback_id_if_ok(),
-            }
-        }
-
         if let Some(Ok(ref mut tok)) = next {
-            /*
-             ** The following three functions are called immediately after the tokenizer
-             ** reads the keywords WINDOW, OVER and FILTER, respectively, to determine
-             ** whether the token should be treated as a keyword or an SQL identifier.
-             ** This cannot be handled by the usual lemon %fallback method, due to
-             ** the ambiguity in some constructions. e.g.
-             **
-             **   SELECT sum(x) OVER ...
-             **
-             ** In the above, "OVER" might be a keyword, or it might be an alias for the
-             ** sum(x) expression. If a "%fallback ID OVER" directive were added to
-             ** grammar, then SQLite would always treat "OVER" as an alias, making it
-             ** impossible to call a window-function without a FILTER clause.
-             **
-             ** WINDOW is treated as a keyword if:
-             **
-             **   * the following token is an identifier, or a keyword that can fallback
-             **     to being an identifier, and
-             **   * the token after than one is TK_AS.
-             **
-             ** OVER is a keyword if:
-             **
-             **   * the previous token was TK_RP, and
-             **   * the next token is either TK_LP or an identifier.
-             **
-             ** FILTER is a keyword if:
-             **
-             **   * the previous token was TK_RP, and
-             **   * the next token is TK_LP.
-             **
-             ** UNION is a keyword if:
-             **
-             **   * the next token is TK_ALL|TK_SELECT|TK_VALUES.
-             **
-             ** EXCEPT is a keyword if:
-             **
-             **   * the next token is TK_SELECT|TK_VALUES.
-             **
-             ** INTERSECT is a keyword if:
-             **
-             **   * the next token is TK_SELECT|TK_VALUES.
-             **
-             ** COLUMNKW is a keyword if:
-             **
-             **   * the previous token is TK_ADD|TK_RENAME|TK_DROP.
-             **
-             ** GENERATED is a keyword if:
-             **
-             **   * the next token is TK_ALWAYS.
-             **   * the token after than one is TK_AS.
-             **
-             ** WITHOUT is a keyword if:
-             **
-             **   * the previous token is TK_RP|TK_COMMA.
-             **   * the next token is TK_ID.
-             */
-            match tok.token_type {
-                TK_WINDOW => {
-                    let can_be_window = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => return Ok(false),
-                            Some(tok) => match get_token(tok?.token_type) {
-                                TK_ID => {}
-                                _ => return Ok(false),
-                            },
-                        }
-
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_AS => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_window {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_OVER => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_over = {
-                        if prev_tt == TK_RP {
-                            self.try_parse(|p| {
-                                match p.consume_lexer_without_whitespaces_or_comments() {
-                                    None => Ok(false),
-                                    Some(tok) => match get_token(tok?.token_type) {
-                                        TK_LP | TK_ID => Ok(true),
-                                        _ => Ok(false),
-                                    },
-                                }
-                            })?
-                        } else {
-                            false
-                        }
-                    };
-
-                    if !can_be_over {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_FILTER => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_filter = {
-                        if prev_tt == TK_RP {
-                            self.try_parse(|p| {
-                                match p.consume_lexer_without_whitespaces_or_comments() {
-                                    None => Ok(false),
-                                    Some(tok) => match tok?.token_type {
-                                        TK_LP => Ok(true),
-                                        _ => Ok(false),
-                                    },
-                                }
-                            })?
-                        } else {
-                            false
-                        }
-                    };
-
-                    if !can_be_filter {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_WITHIN => {
-                    // WITHIN is a keyword only in `<aggregate>(...) WITHIN GROUP (...)`:
-                    // the previous token must be `)` and the next token must be GROUP.
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_within = if prev_tt == TK_RP {
-                        self.try_parse(|p| {
-                            match p.consume_lexer_without_whitespaces_or_comments() {
-                                None => Ok(false),
-                                Some(tok) => match tok?.token_type {
-                                    TK_GROUP => Ok(true),
-                                    _ => Ok(false),
-                                },
-                            }
-                        })?
-                    } else {
-                        false
-                    };
-
-                    if !can_be_within {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_LATERAL => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let starts_from_item = matches!(prev_tt, TK_FROM | TK_COMMA | TK_JOIN);
-                    let precedes_subquery = starts_from_item
-                        && self.try_parse(|p| {
-                            let mut open_parentheses = 0;
-                            loop {
-                                match p.consume_lexer_without_whitespaces_or_comments() {
-                                    None => return Ok(false),
-                                    Some(tok) => match tok?.token_type {
-                                        TK_LP => open_parentheses += 1,
-                                        TK_SELECT | TK_VALUES | TK_WITH => {
-                                            return Ok(open_parentheses > 0)
-                                        }
-                                        _ => return Ok(false),
-                                    },
-                                }
-                            }
-                        })?;
-
-                    if !precedes_subquery {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_UNION => {
-                    let can_be_union = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_ALL | TK_SELECT | TK_VALUES => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_union {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_EXCEPT | TK_INTERSECT => {
-                    let can_be_except = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_SELECT | TK_VALUES => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_except {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_COLUMNKW => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_columnkw =
-                        matches!(prev_tt, TK_ADD | TK_RENAME | TK_DROP | TK_ALTER);
-
-                    if !can_be_columnkw {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_GENERATED => {
-                    let can_be_generated = self.try_parse(|p| {
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => return Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_ALWAYS => {}
-                                _ => return Ok(false),
-                            },
-                        }
-
-                        match p.consume_lexer_without_whitespaces_or_comments() {
-                            None => Ok(false),
-                            Some(tok) => match tok?.token_type {
-                                TK_AS => Ok(true),
-                                _ => Ok(false),
-                            },
-                        }
-                    })?;
-
-                    if !can_be_generated {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                TK_WITHOUT => {
-                    let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
-                    let can_be_without = match prev_tt {
-                        TK_RP | TK_COMMA => self.try_parse(|p| {
-                            match p.consume_lexer_without_whitespaces_or_comments() {
-                                None => Ok(false),
-                                Some(tok) => match get_token(tok?.token_type) {
-                                    TK_ID => Ok(true),
-                                    _ => Ok(false),
-                                },
-                            }
-                        })?,
-                        _ => false,
-                    };
-
-                    if !can_be_without {
-                        tok.token_type = TK_ID;
-                    }
-                }
-                _ => {}
+            if Self::is_contextual_keyword(tok.token_type) {
+                self.resolve_contextual_keyword(tok)?;
             }
         }
 
@@ -682,6 +442,302 @@ impl<'a> Parser<'a> {
             }
             Some(Err(err)) => Err(err),
         }
+    }
+
+    /// Whether `tt` is a keyword that the parser reads as an identifier in some
+    /// contexts. [`Self::resolve_contextual_keyword`] decides which one applies.
+    #[inline(always)]
+    fn is_contextual_keyword(tt: TokenType) -> bool {
+        matches!(
+            tt,
+            TK_WINDOW
+                | TK_OVER
+                | TK_FILTER
+                | TK_WITHIN
+                | TK_LATERAL
+                | TK_UNION
+                | TK_EXCEPT
+                | TK_INTERSECT
+                | TK_COLUMNKW
+                | TK_GENERATED
+                | TK_WITHOUT
+        )
+    }
+
+    /// Changes `tok`, a keyword that [`Self::is_contextual_keyword`] accepts,
+    /// to `TK_ID` when the tokens around it make it an identifier.
+    ///
+    /// This function is not inlined: [`Self::next_token`] runs for each
+    /// token, and these checks are rare. Inlined, they gave `next_token` a
+    /// stack frame of 712 bytes, and each token went through one more copy.
+    #[inline(never)]
+    fn resolve_contextual_keyword(&mut self, tok: &mut Token<'a>) -> Result<()> {
+        fn get_token(tt: TokenType) -> TokenType {
+            match tt {
+                TK_ID | TK_STRING | TK_JOIN_KW | TK_UNION | TK_EXCEPT | TK_INTERSECT
+                | TK_GENERATED | TK_WITHOUT | TK_COLUMNKW | TK_WINDOW | TK_FILTER | TK_OVER
+                | TK_WITHIN | TK_LATERAL => TK_ID,
+                _ => tt.fallback_id_if_ok(),
+            }
+        }
+
+        /*
+         ** The following three functions are called immediately after the tokenizer
+         ** reads the keywords WINDOW, OVER and FILTER, respectively, to determine
+         ** whether the token should be treated as a keyword or an SQL identifier.
+         ** This cannot be handled by the usual lemon %fallback method, due to
+         ** the ambiguity in some constructions. e.g.
+         **
+         **   SELECT sum(x) OVER ...
+         **
+         ** In the above, "OVER" might be a keyword, or it might be an alias for the
+         ** sum(x) expression. If a "%fallback ID OVER" directive were added to
+         ** grammar, then SQLite would always treat "OVER" as an alias, making it
+         ** impossible to call a window-function without a FILTER clause.
+         **
+         ** WINDOW is treated as a keyword if:
+         **
+         **   * the following token is an identifier, or a keyword that can fallback
+         **     to being an identifier, and
+         **   * the token after than one is TK_AS.
+         **
+         ** OVER is a keyword if:
+         **
+         **   * the previous token was TK_RP, and
+         **   * the next token is either TK_LP or an identifier.
+         **
+         ** FILTER is a keyword if:
+         **
+         **   * the previous token was TK_RP, and
+         **   * the next token is TK_LP.
+         **
+         ** UNION is a keyword if:
+         **
+         **   * the next token is TK_ALL|TK_SELECT|TK_VALUES.
+         **
+         ** EXCEPT is a keyword if:
+         **
+         **   * the next token is TK_SELECT|TK_VALUES.
+         **
+         ** INTERSECT is a keyword if:
+         **
+         **   * the next token is TK_SELECT|TK_VALUES.
+         **
+         ** COLUMNKW is a keyword if:
+         **
+         **   * the previous token is TK_ADD|TK_RENAME|TK_DROP.
+         **
+         ** GENERATED is a keyword if:
+         **
+         **   * the next token is TK_ALWAYS.
+         **   * the token after than one is TK_AS.
+         **
+         ** WITHOUT is a keyword if:
+         **
+         **   * the previous token is TK_RP|TK_COMMA.
+         **   * the next token is TK_ID.
+         */
+        match tok.token_type {
+            TK_WINDOW => {
+                let can_be_window = self.try_parse(|p| {
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => return Ok(false),
+                        Some(tok) => match get_token(tok?.token_type) {
+                            TK_ID => {}
+                            _ => return Ok(false),
+                        },
+                    }
+
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => Ok(false),
+                        Some(tok) => match tok?.token_type {
+                            TK_AS => Ok(true),
+                            _ => Ok(false),
+                        },
+                    }
+                })?;
+
+                if !can_be_window {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_OVER => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_over = {
+                    if prev_tt == TK_RP {
+                        self.try_parse(|p| {
+                            match p.consume_lexer_without_whitespaces_or_comments() {
+                                None => Ok(false),
+                                Some(tok) => match get_token(tok?.token_type) {
+                                    TK_LP | TK_ID => Ok(true),
+                                    _ => Ok(false),
+                                },
+                            }
+                        })?
+                    } else {
+                        false
+                    }
+                };
+
+                if !can_be_over {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_FILTER => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_filter = {
+                    if prev_tt == TK_RP {
+                        self.try_parse(|p| {
+                            match p.consume_lexer_without_whitespaces_or_comments() {
+                                None => Ok(false),
+                                Some(tok) => match tok?.token_type {
+                                    TK_LP => Ok(true),
+                                    _ => Ok(false),
+                                },
+                            }
+                        })?
+                    } else {
+                        false
+                    }
+                };
+
+                if !can_be_filter {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_WITHIN => {
+                // WITHIN is a keyword only in `<aggregate>(...) WITHIN GROUP (...)`:
+                // the previous token must be `)` and the next token must be GROUP.
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_within = if prev_tt == TK_RP {
+                    self.try_parse(
+                        |p| match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match tok?.token_type {
+                                TK_GROUP => Ok(true),
+                                _ => Ok(false),
+                            },
+                        },
+                    )?
+                } else {
+                    false
+                };
+
+                if !can_be_within {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_LATERAL => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let starts_from_item = matches!(prev_tt, TK_FROM | TK_COMMA | TK_JOIN);
+                let precedes_subquery = starts_from_item
+                    && self.try_parse(|p| {
+                        let mut open_parentheses = 0;
+                        loop {
+                            match p.consume_lexer_without_whitespaces_or_comments() {
+                                None => return Ok(false),
+                                Some(tok) => match tok?.token_type {
+                                    TK_LP => open_parentheses += 1,
+                                    TK_SELECT | TK_VALUES | TK_WITH => {
+                                        return Ok(open_parentheses > 0)
+                                    }
+                                    _ => return Ok(false),
+                                },
+                            }
+                        }
+                    })?;
+
+                if !precedes_subquery {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_UNION => {
+                let can_be_union =
+                    self.try_parse(
+                        |p| match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match tok?.token_type {
+                                TK_ALL | TK_SELECT | TK_VALUES => Ok(true),
+                                _ => Ok(false),
+                            },
+                        },
+                    )?;
+
+                if !can_be_union {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_EXCEPT | TK_INTERSECT => {
+                let can_be_except =
+                    self.try_parse(
+                        |p| match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match tok?.token_type {
+                                TK_SELECT | TK_VALUES => Ok(true),
+                                _ => Ok(false),
+                            },
+                        },
+                    )?;
+
+                if !can_be_except {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_COLUMNKW => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_columnkw = matches!(prev_tt, TK_ADD | TK_RENAME | TK_DROP | TK_ALTER);
+
+                if !can_be_columnkw {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_GENERATED => {
+                let can_be_generated = self.try_parse(|p| {
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => return Ok(false),
+                        Some(tok) => match tok?.token_type {
+                            TK_ALWAYS => {}
+                            _ => return Ok(false),
+                        },
+                    }
+
+                    match p.consume_lexer_without_whitespaces_or_comments() {
+                        None => Ok(false),
+                        Some(tok) => match tok?.token_type {
+                            TK_AS => Ok(true),
+                            _ => Ok(false),
+                        },
+                    }
+                })?;
+
+                if !can_be_generated {
+                    tok.token_type = TK_ID;
+                }
+            }
+            TK_WITHOUT => {
+                let prev_tt = self.current_token.token_type.unwrap_or(TK_EOF);
+                let can_be_without = match prev_tt {
+                    TK_RP | TK_COMMA => self.try_parse(|p| {
+                        match p.consume_lexer_without_whitespaces_or_comments() {
+                            None => Ok(false),
+                            Some(tok) => match get_token(tok?.token_type) {
+                                TK_ID => Ok(true),
+                                _ => Ok(false),
+                            },
+                        }
+                    })?,
+                    _ => false,
+                };
+
+                if !can_be_without {
+                    tok.token_type = TK_ID;
+                }
+            }
+            // `next_token` calls this function only for the keywords that
+            // `is_contextual_keyword` accepts, and each of them has an arm.
+            other => unreachable!("{other:?} is not a contextual keyword"),
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1237,11 +1293,9 @@ impl<'a> Parser<'a> {
             let token_text = token.to_utf8();
             return Err(Error::ParseUnexpectedToken {
                 parsed_offset: (offset, token_len).into(),
-                expected: &[TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW, TK_LBRACKET],
-                got: token.token_type,
                 token_text,
                 offset,
-                expected_display: crate::token::TokenType::format_expected_tokens(&[
+                expected_display: TokenType::format_expected_tokens(&[
                     TK_ID,
                     TK_STRING,
                     TK_INDEXED,
@@ -1381,6 +1435,57 @@ impl<'a> Parser<'a> {
         let result = self.parse_type_field_list_inner();
         self.type_nesting_depth -= 1;
         result
+    }
+
+    /// Parses `('label' [= id], ...) [IDENTITY n]`.
+    fn parse_enum_body(&mut self) -> Result<CreateTypeBody> {
+        let labels = self.parse_enum_label_list()?;
+        let identity =
+            match self.peek()? {
+                Some(tok)
+                    if tok.token_type.fallback_id_if_ok() == TK_ID
+                        && from_bytes_as_str(tok.as_bytes()).eq_ignore_ascii_case("IDENTITY") =>
+                {
+                    eat_assert!(self, TK_ID);
+                    let tok = eat_expect!(self, TK_INTEGER);
+                    let digits = from_bytes_as_str(tok.as_bytes());
+                    Some(digits.parse::<u64>().map_err(|_| {
+                        Error::ParseError(format!("invalid enum identity {digits}"))
+                    })?)
+                }
+                _ => None,
+            };
+        Ok(CreateTypeBody::Enum { labels, identity })
+    }
+
+    /// Parses `('label' [= id], ...)`.
+    fn parse_enum_label_list(&mut self) -> Result<Vec<EnumLabel>> {
+        eat_expect!(self, TK_LP);
+        let mut labels = Vec::new();
+        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_RP) {
+            eat_assert!(self, TK_RP);
+            return Ok(labels);
+        }
+        loop {
+            let tok = eat_expect!(self, TK_STRING);
+            let label = Name::from_bytes(tok.as_bytes()).as_str().to_owned();
+            let id = match self.peek()? {
+                Some(tok) if tok.token_type == TK_EQ => {
+                    eat_assert!(self, TK_EQ);
+                    Some(self.parse_signed_i64()?)
+                }
+                _ => None,
+            };
+            labels.push(EnumLabel { label, id });
+            match self.peek()? {
+                Some(tok) if tok.token_type == TK_COMMA => {
+                    eat_assert!(self, TK_COMMA);
+                }
+                _ => break,
+            }
+        }
+        eat_expect!(self, TK_RP);
+        Ok(labels)
     }
 
     fn parse_type_field_list_inner(&mut self) -> Result<Vec<TypeField>> {
@@ -1861,7 +1966,7 @@ impl<'a> Parser<'a> {
     /// a whole SELECT at every level.
     #[inline(never)]
     fn parse_subquery_expr(&mut self) -> Result<Box<Expr>> {
-        let select = self.parse_select()?;
+        let select = self.parse_nested(Self::parse_select)?;
         eat_expect!(self, TK_RP);
         // Subquery is compiled separately: a leaf for height.
         self.last_expr_height = 1;
@@ -1887,7 +1992,7 @@ impl<'a> Parser<'a> {
     fn parse_exists_expr(&mut self) -> Result<Box<Expr>> {
         eat_assert!(self, TK_EXISTS);
         eat_expect!(self, TK_LP);
-        let select = self.parse_select()?;
+        let select = self.parse_nested(Self::parse_select)?;
         eat_expect!(self, TK_RP);
         // Subquery is compiled separately: a leaf for height.
         self.last_expr_height = 1;
@@ -2051,11 +2156,9 @@ impl<'a> Parser<'a> {
                     let offset = self.offset();
                     return Err(Error::ParseUnexpectedToken {
                         parsed_offset: (self.offset() - name.len(), name.len()).into(),
-                        got: TK_STRING,
-                        expected: &[TK_ID, TK_INDEXED, TK_JOIN_KW],
                         token_text,
                         offset,
-                        expected_display: crate::token::TokenType::format_expected_tokens(&[
+                        expected_display: TokenType::format_expected_tokens(&[
                             TK_ID, TK_INDEXED, TK_JOIN_KW,
                         ]),
                     });
@@ -2435,7 +2538,7 @@ impl<'a> Parser<'a> {
                 let tok = self.peek_no_eof()?;
                 match tok.token_type {
                     TK_SELECT | TK_WITH | TK_VALUES => {
-                        let select = self.parse_select()?;
+                        let select = self.parse_nested(Self::parse_select)?;
                         eat_expect!(self, TK_RP);
                         // The subquery is compiled separately, so it
                         // counts as a leaf for this expression's height.
@@ -2652,7 +2755,7 @@ impl<'a> Parser<'a> {
             return Ok(vec![]);
         }
 
-        let mut columns = vec![self.parse_eid()?];
+        let mut columns = list_with_first(self.parse_eid()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -2697,7 +2800,7 @@ impl<'a> Parser<'a> {
             _ => Materialized::Any,
         };
         eat_expect!(self, TK_LP);
-        let select = self.parse_select()?;
+        let select = self.parse_nested(Self::parse_select)?;
         eat_expect!(self, TK_RP);
         Ok(CommonTableExpr {
             tbl_name: nm,
@@ -2869,7 +2972,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_nm_list(&mut self) -> Result<Vec<Name>> {
-        let mut names = vec![self.parse_nm()?];
+        let mut names = list_with_first(self.parse_nm()?);
 
         loop {
             match self.peek()? {
@@ -2918,157 +3021,122 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses the joins that follow the first table of a FROM clause. This
+    /// function is not inlined, so that its values are not in the frame of
+    /// [Self::parse_from_clause] while the first table is parsed.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in joins. The join operator and the work after the joined table are in
+    /// functions that are not inlined, so that their values are not in this
+    /// frame while a nested query is parsed.
+    #[inline(never)]
     fn parse_joined_tables(&mut self) -> Result<Vec<JoinedSelectTable>> {
         let mut result = vec![];
-        while let Some(tok) = self.peek()? {
-            let op = match tok.token_type {
-                TK_COMMA => {
-                    eat_assert!(self, TK_COMMA);
-                    JoinOperator::Comma
-                }
-                TK_JOIN => {
-                    eat_assert!(self, TK_JOIN);
-                    JoinOperator::TypedJoin(None)
-                }
-                TK_JOIN_KW => {
-                    let jkw = eat_assert!(self, TK_JOIN_KW);
-                    let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
-
-                    match tok.token_type {
-                        TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                            jkw.as_bytes(),
-                            None,
-                            None,
-                        )?)),
-                        _ => {
-                            let name_1 = tok.value;
-                            let tok = eat_expect!(
-                                self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW,
-                            );
-
-                            match tok.token_type {
-                                TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
-                                    jkw.as_bytes(),
-                                    Some(name_1),
-                                    None,
-                                )?)),
-                                _ => {
-                                    let name_2 = tok.value;
-                                    eat_expect!(self, TK_JOIN);
-                                    JoinOperator::TypedJoin(Some(new_join_type(
-                                        jkw.as_bytes(),
-                                        Some(name_1),
-                                        Some(name_2),
-                                    )?))
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => break,
-            };
-
-            let tok = peek_expect!(
-                self,
-                TK_ID,
-                TK_STRING,
-                TK_INDEXED,
-                TK_JOIN_KW,
-                TK_LP,
-                TK_LBRACKET,
-                TK_LATERAL
-            );
-
-            match tok.token_type.fallback_id_if_ok() {
-                TK_LATERAL => {
-                    let select = self.parse_lateral_subquery()?;
-                    let alias = self.parse_as()?;
-                    let on_using = self.parse_on_using()?;
-                    result.push(JoinedSelectTable {
-                        operator: op,
-                        table: Box::new(SelectTable::Select {
-                            select,
-                            alias,
-                            lateral: true,
-                        }),
-                        constraint: on_using,
-                    });
-                }
-                TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                    let name = self.parse_fullname(false)?;
-                    match self.peek()? {
-                        None => {
-                            result.push(JoinedSelectTable {
-                                operator: op,
-                                table: Box::new(SelectTable::Table(name, None, None)),
-                                constraint: None,
-                            });
-                        }
-                        Some(tok) => match tok.token_type {
-                            TK_LP => {
-                                eat_assert!(self, TK_LP);
-                                let exprs = self.parse_expr_list()?;
-                                eat_expect!(self, TK_RP);
-                                let alias = self.parse_as()?;
-                                let on_using = self.parse_on_using()?;
-                                result.push(JoinedSelectTable {
-                                    operator: op,
-                                    table: Box::new(SelectTable::TableCall(name, exprs, alias)),
-                                    constraint: on_using,
-                                });
-                            }
-                            _ => {
-                                let alias = self.parse_as()?;
-                                let indexed = self.parse_indexed()?;
-                                let on_using = self.parse_on_using()?;
-                                result.push(JoinedSelectTable {
-                                    operator: op,
-                                    table: Box::new(SelectTable::Table(name, alias, indexed)),
-                                    constraint: on_using,
-                                });
-                            }
-                        },
-                    }
-                }
-                TK_LP => {
-                    eat_assert!(self, TK_LP);
-                    match self.peek_no_eof()?.token_type {
-                        TK_SELECT | TK_WITH | TK_VALUES => {
-                            let select = self.parse_select()?;
-                            eat_expect!(self, TK_RP);
-                            let alias = self.parse_as()?;
-                            let on_using = self.parse_on_using()?;
-                            result.push(JoinedSelectTable {
-                                operator: op,
-                                table: Box::new(SelectTable::Select {
-                                    select,
-                                    alias,
-                                    lateral: false,
-                                }),
-                                constraint: on_using,
-                            });
-                        }
-                        _ => {
-                            let fr = self.parse_from_clause()?;
-                            eat_expect!(self, TK_RP);
-                            let alias = self.parse_as()?;
-                            let on_using = self.parse_on_using()?;
-                            result.push(JoinedSelectTable {
-                                operator: op,
-                                table: Box::new(SelectTable::Sub(fr, alias)),
-                                constraint: on_using,
-                            });
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
+        while let Some(operator) = self.parse_join_operator()? {
+            let table = self.parse_select_table();
+            self.push_joined_table(&mut result, operator, table)?;
         }
 
         Ok(result)
     }
 
+    /// Parses the operator of the next join of a FROM clause. Returns None if
+    /// the next token does not start a join.
+    #[inline(never)]
+    fn parse_join_operator(&mut self) -> Result<Option<JoinOperator>> {
+        let Some(tok) = self.peek()? else {
+            return Ok(None);
+        };
+        let op = match tok.token_type {
+            TK_COMMA => {
+                eat_assert!(self, TK_COMMA);
+                JoinOperator::Comma
+            }
+            TK_JOIN => {
+                eat_assert!(self, TK_JOIN);
+                JoinOperator::TypedJoin(None)
+            }
+            TK_JOIN_KW => {
+                let jkw = eat_assert!(self, TK_JOIN_KW);
+                let tok = eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                match tok.token_type {
+                    TK_JOIN => {
+                        JoinOperator::TypedJoin(Some(new_join_type(jkw.as_bytes(), None, None)?))
+                    }
+                    _ => {
+                        let name_1 = tok.value;
+                        let tok =
+                            eat_expect!(self, TK_JOIN, TK_ID, TK_STRING, TK_INDEXED, TK_JOIN_KW);
+
+                        match tok.token_type {
+                            TK_JOIN => JoinOperator::TypedJoin(Some(new_join_type(
+                                jkw.as_bytes(),
+                                Some(name_1),
+                                None,
+                            )?)),
+                            _ => {
+                                let name_2 = tok.value;
+                                eat_expect!(self, TK_JOIN);
+                                JoinOperator::TypedJoin(Some(new_join_type(
+                                    jkw.as_bytes(),
+                                    Some(name_1),
+                                    Some(name_2),
+                                )?))
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(op))
+    }
+
+    /// Parses the constraint of a joined table, and adds the join to `joins`.
+    #[inline(never)]
+    fn push_joined_table(
+        &mut self,
+        joins: &mut Vec<JoinedSelectTable>,
+        operator: JoinOperator,
+        table: Result<Box<SelectTable>>,
+    ) -> Result<()> {
+        let table = table?;
+        let constraint = self.parse_on_using()?;
+        joins.push(JoinedSelectTable {
+            operator,
+            table,
+            constraint,
+        });
+        Ok(())
+    }
+
+    /// Parses a FROM clause: the first table or subquery, and the joins that
+    /// follow it.
     fn parse_from_clause(&mut self) -> Result<FromClause> {
+        let select = self.parse_select_table();
+        self.finish_from_clause(select)
+    }
+
+    /// Makes a FROM clause from the result of the parsing of its first table.
+    /// Then parses the joins that follow it. This function is not inlined, so
+    /// that its values are not in the frame of [Self::parse_from_clause] while
+    /// a nested query is parsed.
+    #[inline(never)]
+    fn finish_from_clause(&mut self, select: Result<Box<SelectTable>>) -> Result<FromClause> {
+        let select = select?;
+        let joins = self.parse_joined_tables()?;
+        Ok(FromClause { select, joins })
+    }
+
+    /// Parses one table or subquery of a FROM clause, without the join
+    /// constraint that follows it.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The tables are made in functions that are not inlined,
+    /// so that the large [SelectTable] values are not in this frame while a
+    /// nested query is parsed.
+    fn parse_select_table(&mut self) -> Result<Box<SelectTable>> {
         let tok = peek_expect!(
             self,
             TK_ID,
@@ -3080,72 +3148,21 @@ impl<'a> Parser<'a> {
             TK_LATERAL
         );
 
+        // The results of the nested parsers go to the functions that make the
+        // tables before they are unwrapped, so that this frame holds one copy.
         match tok.token_type.fallback_id_if_ok() {
-            TK_LATERAL => {
-                let select = self.parse_lateral_subquery()?;
-                let alias = self.parse_as()?;
-                Ok(FromClause {
-                    select: Box::new(SelectTable::Select {
-                        select,
-                        alias,
-                        lateral: true,
-                    }),
-                    joins: self.parse_joined_tables()?,
-                })
-            }
-            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => {
-                let name = self.parse_fullname(false)?;
-                match self.peek()? {
-                    None => Ok(FromClause {
-                        select: Box::new(SelectTable::Table(name, None, None)),
-                        joins: vec![],
-                    }),
-                    Some(tok) => match tok.token_type {
-                        TK_LP => {
-                            eat_assert!(self, TK_LP);
-                            let exprs = self.parse_expr_list()?;
-                            eat_expect!(self, TK_RP);
-                            let alias = self.parse_as()?;
-                            Ok(FromClause {
-                                select: Box::new(SelectTable::TableCall(name, exprs, alias)),
-                                joins: self.parse_joined_tables()?,
-                            })
-                        }
-                        _ => {
-                            let alias = self.parse_as()?;
-                            let indexed = self.parse_indexed()?;
-                            Ok(FromClause {
-                                select: Box::new(SelectTable::Table(name, alias, indexed)),
-                                joins: self.parse_joined_tables()?,
-                            })
-                        }
-                    },
-                }
-            }
+            TK_LATERAL => self.parse_lateral_subquery_table(),
+            TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW | TK_LBRACKET => self.parse_named_table(),
             TK_LP => {
                 eat_assert!(self, TK_LP);
                 match self.peek_no_eof()?.token_type {
                     TK_SELECT | TK_WITH | TK_VALUES => {
-                        let select = self.parse_select()?;
-                        eat_expect!(self, TK_RP);
-                        let alias = self.parse_as()?;
-                        Ok(FromClause {
-                            select: Box::new(SelectTable::Select {
-                                select,
-                                alias,
-                                lateral: false,
-                            }),
-                            joins: self.parse_joined_tables()?,
-                        })
+                        let select = self.parse_nested(Self::parse_boxed_select);
+                        self.finish_subquery_table(select, 1, false)
                     }
                     _ => {
-                        let fr = self.parse_from_clause()?;
-                        eat_expect!(self, TK_RP);
-                        let alias = self.parse_as()?;
-                        Ok(FromClause {
-                            select: Box::new(SelectTable::Sub(fr, alias)),
-                            joins: self.parse_joined_tables()?,
-                        })
+                        let from_clause = self.parse_nested(Self::parse_from_clause);
+                        self.finish_join_group_table(from_clause)
                     }
                 }
             }
@@ -3153,7 +3170,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_lateral_subquery(&mut self) -> Result<Select> {
+    /// Parses a LATERAL subquery of a FROM clause, with its alias.
+    #[inline(never)]
+    fn parse_lateral_subquery_table(&mut self) -> Result<Box<SelectTable>> {
         eat_assert!(self, TK_LATERAL);
         eat_assert!(self, TK_LP);
         let mut open_parentheses = 1;
@@ -3161,23 +3180,118 @@ impl<'a> Parser<'a> {
             eat_assert!(self, TK_LP);
             open_parentheses += 1;
         }
-        let select = self.parse_select()?;
-        for _ in 0..open_parentheses {
-            eat_expect!(self, TK_RP);
-        }
-        Ok(select)
+        let select = self.parse_nested(Self::parse_boxed_select);
+        self.finish_subquery_table(select, open_parentheses, true)
     }
 
-    fn parse_from_clause_opt(&mut self) -> Result<Option<FromClause>> {
+    /// Parses a table or a table-valued function of a FROM clause, by name.
+    #[inline(never)]
+    fn parse_named_table(&mut self) -> Result<Box<SelectTable>> {
+        let name = self.parse_fullname(false)?;
         match self.peek()? {
-            None => return Ok(None),
+            None => Ok(Box::new(SelectTable::Table(name, None, None))),
+            Some(tok) => match tok.token_type {
+                TK_LP => {
+                    eat_assert!(self, TK_LP);
+                    let exprs = self.parse_expr_list()?;
+                    eat_expect!(self, TK_RP);
+                    let alias = self.parse_as()?;
+                    Ok(Box::new(SelectTable::TableCall(name, exprs, alias)))
+                }
+                _ => {
+                    let alias = self.parse_as()?;
+                    let indexed = self.parse_indexed()?;
+                    Ok(Box::new(SelectTable::Table(name, alias, indexed)))
+                }
+            },
+        }
+    }
+
+    /// Makes the table of a subquery in a FROM clause from the result of the
+    /// parsing of its query. Then parses the `closing_parentheses` closing
+    /// parentheses and the alias that follow the query. This function is not
+    /// inlined, so that its values are not in the frame of
+    /// [Self::parse_select_table] while a nested query is parsed.
+    #[inline(never)]
+    fn finish_subquery_table(
+        &mut self,
+        select: Result<Box<Select>>,
+        closing_parentheses: usize,
+        lateral: bool,
+    ) -> Result<Box<SelectTable>> {
+        let select = *select?;
+        for _ in 0..closing_parentheses {
+            eat_expect!(self, TK_RP);
+        }
+        let alias = self.parse_as()?;
+        Ok(Box::new(SelectTable::Select {
+            select,
+            alias,
+            lateral,
+        }))
+    }
+
+    /// Makes the table of a parenthesized join group in a FROM clause from the
+    /// result of the parsing of the group. Then parses the closing parenthesis
+    /// and the alias that follow the group. This function is not inlined, so
+    /// that its values are not in the frame of [Self::parse_select_table]
+    /// while a nested query is parsed.
+    #[inline(never)]
+    fn finish_join_group_table(
+        &mut self,
+        from_clause: Result<FromClause>,
+    ) -> Result<Box<SelectTable>> {
+        let from_clause = from_clause?;
+        eat_expect!(self, TK_RP);
+        let alias = self.parse_as()?;
+        Ok(Box::new(SelectTable::Sub(from_clause, alias)))
+    }
+
+    /// Parses a query or a parenthesized FROM term that is nested in another
+    /// one, bounding the nesting depth by [`MAX_QUERY_DEPTH`].
+    fn parse_nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.query_nesting_depth as usize >= MAX_QUERY_DEPTH {
+            return Err(query_nested_too_deeply_error());
+        }
+        self.query_nesting_depth += 1;
+        let result = parse(self);
+        self.query_nesting_depth -= 1;
+        result
+    }
+
+    /// Parses a FROM clause if the next token is FROM.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The keyword check and the work after the first table
+    /// are in functions that are not inlined, so that their values are not in
+    /// this frame while a nested query is parsed.
+    fn parse_from_clause_opt(&mut self) -> Result<Option<FromClause>> {
+        if !self.eat_from_keyword()? {
+            return Ok(None);
+        }
+        let select = self.parse_select_table();
+        self.finish_from_clause_opt(select)
+    }
+
+    /// Eats the FROM keyword if it is the next token. Returns whether it did.
+    #[inline(never)]
+    fn eat_from_keyword(&mut self) -> Result<bool> {
+        match self.peek()? {
             Some(tok) if tok.token_type == TK_FROM => {
                 eat_assert!(self, TK_FROM);
+                Ok(true)
             }
-            _ => return Ok(None),
+            _ => Ok(false),
         }
+    }
 
-        Ok(Some(self.parse_from_clause()?))
+    /// Like [Self::finish_from_clause], for a FROM clause that is optional.
+    #[inline(never)]
+    fn finish_from_clause_opt(
+        &mut self,
+        select: Result<Box<SelectTable>>,
+    ) -> Result<Option<FromClause>> {
+        self.finish_from_clause(select).map(Some)
     }
 
     fn parse_select_column(&mut self) -> Result<ResultColumn> {
@@ -3228,7 +3342,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_columns(&mut self) -> Result<Vec<ResultColumn>> {
-        let mut result = vec![self.parse_select_column()?];
+        let mut result = list_with_first(self.parse_select_column()?);
 
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
@@ -3248,7 +3362,7 @@ impl<'a> Parser<'a> {
         let first = self.parse_expr(0)?;
         // Tallest element, reported via `last_expr_height` for the caller.
         let mut max_h = self.last_expr_height;
-        let mut result = vec![first];
+        let mut result = list_with_first(first);
         while let Some(tok) = self.peek()? {
             if tok.token_type == TK_COMMA {
                 eat_assert!(self, TK_COMMA);
@@ -3264,56 +3378,108 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
 
+    /// Parses one SELECT or VALUES term of a query.
+    ///
+    /// This function is on the stack one time for each level of nested queries
+    /// in FROM clauses. The work after the FROM clause, and the parsing of
+    /// VALUES, are in functions that are not inlined, so that their values are
+    /// not in this frame while a nested query is parsed.
     fn parse_one_select(&mut self) -> Result<OneSelect> {
         let tok = eat_expect!(self, TK_SELECT, TK_VALUES);
         match tok.token_type {
             TK_SELECT => {
-                let distinct = self.parse_distinct()?;
-                let collist = self.parse_select_columns()?;
-                let from = self.parse_from_clause_opt()?;
-                let where_clause = self.parse_where()?;
-                let group_by = self.parse_group_by()?;
-                let window_clause = self.parse_window_clause()?;
-                Ok(OneSelect::Select {
-                    distinctness: distinct,
-                    columns: collist,
-                    from,
-                    where_clause,
-                    group_by,
-                    window_clause,
-                })
+                let (distinct, collist) = self.parse_select_head()?;
+                let from = self.parse_from_clause_opt();
+                self.finish_one_select(distinct, collist, from)
             }
-            TK_VALUES => {
-                eat_expect!(self, TK_LP);
-                let mut values = vec![self.parse_nexpr_list()?];
-                eat_expect!(self, TK_RP);
-
-                while let Some(tok) = self.peek()? {
-                    if tok.token_type == TK_COMMA {
-                        eat_assert!(self, TK_COMMA);
-                    } else {
-                        break;
-                    }
-
-                    eat_expect!(self, TK_LP);
-                    values.push(self.parse_nexpr_list()?);
-                    if values.last().unwrap().len() != values[0].len() {
-                        return Err(Error::Custom(
-                            "all VALUES must have the same number of terms".to_owned(),
-                        ));
-                    }
-
-                    eat_expect!(self, TK_RP);
-                }
-
-                Ok(OneSelect::Values(values))
-            }
+            TK_VALUES => self.parse_values(),
             _ => unreachable!(),
         }
     }
 
-    fn parse_select_body(&mut self) -> Result<SelectBody> {
-        let select = self.parse_one_select()?;
+    /// Parses the DISTINCT clause and the result columns of a SELECT term.
+    /// This function is not inlined, so that its values are not in the frame
+    /// of [Self::parse_one_select] while a nested query is parsed.
+    #[inline(never)]
+    fn parse_select_head(&mut self) -> Result<(Option<SelectDistinctness>, Vec<ResultColumn>)> {
+        let distinct = self.parse_select_distinct()?;
+        let collist = self.parse_select_columns()?;
+        Ok((distinct, collist))
+    }
+
+    /// Parses the clauses of a SELECT term that follow its FROM clause, and
+    /// makes the term.
+    #[inline(never)]
+    fn finish_one_select(
+        &mut self,
+        distinctness: Option<SelectDistinctness>,
+        columns: Vec<ResultColumn>,
+        from: Result<Option<FromClause>>,
+    ) -> Result<OneSelect> {
+        let from = from?;
+        let where_clause = self.parse_where()?;
+        let group_by = self.parse_group_by()?;
+        let window_clause = self.parse_window_clause()?;
+        Ok(OneSelect::Select {
+            distinctness,
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+        })
+    }
+
+    /// Parses the rows of a VALUES term, after the VALUES keyword.
+    #[inline(never)]
+    fn parse_values(&mut self) -> Result<OneSelect> {
+        eat_expect!(self, TK_LP);
+        let mut values = list_with_first(self.parse_nexpr_list()?);
+        eat_expect!(self, TK_RP);
+
+        while let Some(tok) = self.peek()? {
+            if tok.token_type == TK_COMMA {
+                eat_assert!(self, TK_COMMA);
+            } else {
+                break;
+            }
+
+            eat_expect!(self, TK_LP);
+            values.push(self.parse_nexpr_list()?);
+            if values.last().unwrap().len() != values[0].len() {
+                return Err(Error::Custom(
+                    "all VALUES must have the same number of terms".to_owned(),
+                ));
+            }
+
+            eat_expect!(self, TK_RP);
+        }
+
+        Ok(OneSelect::Values(values))
+    }
+
+    fn parse_select_distinct(&mut self) -> Result<Option<SelectDistinctness>> {
+        match self.parse_distinct()? {
+            None => Ok(None),
+            Some(Distinctness::All) => Ok(Some(SelectDistinctness::All)),
+            Some(Distinctness::Distinct) => {
+                if !matches!(self.peek()?, Some(tok) if tok.token_type == TK_ON) {
+                    return Ok(Some(SelectDistinctness::Distinct));
+                }
+                eat_assert!(self, TK_ON);
+                eat_expect!(self, TK_LP);
+                let exprs = self.parse_nexpr_list()?;
+                eat_expect!(self, TK_RP);
+                Ok(Some(SelectDistinctness::DistinctOn(exprs)))
+            }
+        }
+    }
+
+    /// Parses the compound terms that follow the first term of a query. This
+    /// function is not inlined, so that its values are not in the frame of
+    /// [Self::parse_select_without_cte] while the first term is parsed.
+    #[inline(never)]
+    fn parse_compound_selects(&mut self) -> Result<Vec<CompoundSelect>> {
         let mut compounds = vec![];
         while let Some(tok) = self.peek()? {
             let op = match tok.token_type {
@@ -3337,13 +3503,19 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
 
+            // The first term and the terms in `compounds`, plus the one to parse.
+            // SQLite does not count a compound whose last term is VALUES. Turso
+            // counts it, because the code generator recurses for its terms too.
+            if compounds.len() + 2 > MAX_COMPOUND_SELECT {
+                return Err(too_many_compound_terms_error());
+            }
             compounds.push(CompoundSelect {
                 operator: op,
                 select: self.parse_one_select()?,
             });
         }
 
-        Ok(SelectBody { select, compounds })
+        Ok(compounds)
     }
 
     fn parse_sorted_column(&mut self) -> Result<SortedColumn> {
@@ -3371,7 +3543,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sort_list(&mut self) -> Result<Vec<SortedColumn>> {
-        let mut columns = vec![self.parse_sorted_column()?];
+        let mut columns = list_with_first(self.parse_sorted_column()?);
         // Tallest sort expression, reported via `last_expr_height` so callers that
         // fold these clauses into their own height (function calls) see them.
         let mut max_h = self.last_expr_height;
@@ -3445,8 +3617,38 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    /// Parses a query after its WITH clause.
+    ///
+    /// This function is on the stack one time for each level of nested
+    /// queries. The work after the first term is in
+    /// [Self::finish_select], which is not inlined, so that its values are not
+    /// in this frame while a nested query is parsed.
     fn parse_select_without_cte(&mut self, with: Option<With>) -> Result<Select> {
-        let body = self.parse_select_body()?;
+        self.parse_query_terms(with, Self::finish_select)
+    }
+
+    /// Parses the first term of a query, then calls `finish` to parse the rest
+    /// and make the query. [Self::parse_select_without_cte] and
+    /// [Self::parse_boxed_select] differ only in `finish`.
+    fn parse_query_terms<T>(
+        &mut self,
+        with: Option<With>,
+        finish: fn(&mut Self, Option<With>, Result<OneSelect>) -> Result<T>,
+    ) -> Result<T> {
+        // The first term goes to finish before it is unwrapped, so that this
+        // frame holds one copy of it.
+        let first = self.parse_one_select();
+        finish(self, with, first)
+    }
+
+    /// Makes a query from the result of the parsing of its first term. Then
+    /// parses the compound terms, and the ORDER BY and LIMIT clauses that
+    /// follow the first term.
+    #[inline(never)]
+    fn finish_select(&mut self, with: Option<With>, first: Result<OneSelect>) -> Result<Select> {
+        let select = first?;
+        let compounds = self.parse_compound_selects()?;
+        let body = SelectBody { select, compounds };
         let order_by = self.parse_order_by()?;
         let limit = self.parse_limit()?;
         if !order_by.is_empty() || limit.is_some() {
@@ -3486,6 +3688,24 @@ impl<'a> Parser<'a> {
     fn parse_select(&mut self) -> Result<Select> {
         let with = self.parse_with()?;
         self.parse_select_without_cte(with)
+    }
+
+    /// Parses the query of a FROM subquery into a Box. This function is on the
+    /// stack one time for each level of nested queries. The Box is made in
+    /// [Self::finish_boxed_select], which is not inlined, so that the
+    /// [Select] is not in this frame while a nested query is parsed.
+    fn parse_boxed_select(&mut self) -> Result<Box<Select>> {
+        let with = self.parse_with()?;
+        self.parse_query_terms(with, Self::finish_boxed_select)
+    }
+
+    #[inline(never)]
+    fn finish_boxed_select(
+        &mut self,
+        with: Option<With>,
+        first: Result<OneSelect>,
+    ) -> Result<Box<Select>> {
+        self.finish_select(with, first).map(Box::new)
     }
 
     fn parse_primary_table_constraint(&mut self) -> Result<TableConstraint> {
@@ -3675,7 +3895,7 @@ impl<'a> Parser<'a> {
         match tok.token_type {
             TK_AS => Ok(CreateTableBody::AsSelect(self.parse_select()?)),
             TK_LP => {
-                let mut columns = vec![self.parse_column_definition(false)?];
+                let mut columns = list_with_first(self.parse_column_definition(false)?);
                 let mut generated_count = 0;
                 let mut has_primary_key = false;
                 for cs in &columns[0].constraints {
@@ -4409,8 +4629,59 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses `ALTER TYPE name ADD VALUE ...` or `ALTER TYPE name RENAME VALUE
+    /// ...`, after ALTER.
+    fn parse_alter_type(&mut self) -> Result<Stmt> {
+        eat_assert!(self, TK_TYPE);
+        let name_tok = eat_expect!(self, TK_ID);
+        let type_name = from_bytes(name_tok.as_bytes());
+        let tok = eat_expect!(self, TK_ADD, TK_RENAME);
+        let value = eat_expect!(self, TK_ID);
+        if !from_bytes_as_str(value.as_bytes()).eq_ignore_ascii_case("VALUE") {
+            return Err(Error::ParseError("expected VALUE".to_owned()));
+        }
+        let label = |parser: &mut Self| -> Result<String> {
+            let tok = eat_expect!(parser, TK_STRING);
+            Ok(Name::from_bytes(tok.as_bytes()).as_str().to_owned())
+        };
+        let body = match tok.token_type {
+            TK_ADD => {
+                let if_not_exists = self.parse_if_not_exists()?;
+                let new_label = label(self)?;
+                let position = match self.peek()? {
+                    Some(tok) if tok.token_type == TK_BEFORE => {
+                        eat_assert!(self, TK_BEFORE);
+                        Some(EnumPosition::Before(label(self)?))
+                    }
+                    Some(tok) if tok.token_type == TK_AFTER => {
+                        eat_assert!(self, TK_AFTER);
+                        Some(EnumPosition::After(label(self)?))
+                    }
+                    _ => None,
+                };
+                AlterTypeBody::AddValue {
+                    label: new_label,
+                    if_not_exists,
+                    position,
+                }
+            }
+            _ => {
+                let from = label(self)?;
+                eat_expect!(self, TK_TO);
+                AlterTypeBody::RenameValue {
+                    from,
+                    to: label(self)?,
+                }
+            }
+        };
+        Ok(Stmt::AlterType { type_name, body })
+    }
+
     fn parse_alter(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_ALTER);
+        if matches!(self.peek()?, Some(tok) if tok.token_type == TK_TYPE) {
+            return self.parse_alter_type();
+        }
         eat_expect!(self, TK_TABLE);
         let tbl_name = self.parse_fullname(false)?;
         let tok = eat_expect!(self, TK_ADD, TK_DROP, TK_RENAME, TK_ALTER);
@@ -4626,7 +4897,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_list(&mut self) -> Result<Vec<Set>> {
-        let mut results = vec![self.parse_set()?];
+        let mut results = list_with_first(self.parse_set()?);
         loop {
             match self.peek()? {
                 Some(tok) if tok.token_type == TK_COMMA => {
@@ -4945,12 +5216,20 @@ impl<'a> Parser<'a> {
                         let kw = from_bytes_as_str(t.as_bytes());
                         let is_struct = kw.eq_ignore_ascii_case("STRUCT");
                         let is_union = kw.eq_ignore_ascii_case("UNION");
-                        if !is_struct && !is_union {
+                        let is_enum = kw.eq_ignore_ascii_case("ENUM");
+                        if !is_struct && !is_union && !is_enum {
                             return Err(Error::ParseError(format!(
-                                "expected STRUCT or UNION after AS, got {kw}"
+                                "expected STRUCT, UNION or ENUM after AS, got {kw}"
                             )));
                         }
                         eat_assert!(self, TK_ID);
+                        if is_enum {
+                            return Ok(Stmt::CreateType {
+                                if_not_exists,
+                                type_name,
+                                body: self.parse_enum_body()?,
+                            });
+                        }
                         let fields = self.parse_type_field_list()?;
                         let body = if is_struct {
                             CreateTypeBody::Struct(fields)
@@ -4965,7 +5244,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => {
                         return Err(Error::ParseError(
-                            "expected STRUCT or UNION after AS".to_owned(),
+                            "expected STRUCT, UNION or ENUM after AS".to_owned(),
                         ))
                     }
                 }
@@ -5302,7 +5581,7 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_WITH) {
                                 eat_assert!(self, TK_WITH);
                             }
-                            start = Some(self.parse_sequence_i64()?);
+                            start = Some(self.parse_signed_i64()?);
                         }
                         "INCREMENT" => {
                             eat_assert!(self, TK_ID);
@@ -5310,15 +5589,15 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek()?, Some(t) if t.token_type == TK_BY) {
                                 eat_assert!(self, TK_BY);
                             }
-                            increment = Some(self.parse_sequence_i64()?);
+                            increment = Some(self.parse_signed_i64()?);
                         }
                         "MINVALUE" => {
                             eat_assert!(self, TK_ID);
-                            min_value = Some(self.parse_sequence_i64()?);
+                            min_value = Some(self.parse_signed_i64()?);
                         }
                         "MAXVALUE" => {
                             eat_assert!(self, TK_ID);
-                            max_value = Some(self.parse_sequence_i64()?);
+                            max_value = Some(self.parse_signed_i64()?);
                         }
                         "CYCLE" => {
                             eat_assert!(self, TK_ID);
@@ -5356,23 +5635,29 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_sequence_i64(&mut self) -> Result<i64> {
+    fn parse_signed_i64(&mut self) -> Result<i64> {
         let tok = self.peek_no_eof()?;
-        let sign: i64 = if tok.token_type == TK_MINUS {
-            eat_assert!(self, TK_MINUS);
-            -1
-        } else if tok.token_type == TK_PLUS {
-            eat_assert!(self, TK_PLUS);
-            1
-        } else {
-            1
+        let negative = match tok.token_type {
+            TK_MINUS => {
+                eat_assert!(self, TK_MINUS);
+                true
+            }
+            TK_PLUS => {
+                eat_assert!(self, TK_PLUS);
+                false
+            }
+            _ => false,
         };
         let num_tok = eat_expect!(self, TK_INTEGER);
-        let s = from_bytes(num_tok.as_bytes());
-        let val: i64 = s.parse().map_err(|e| {
-            Error::ParseError(format!("invalid integer in sequence definition: {e}"))
-        })?;
-        Ok(sign * val)
+        let digits = from_bytes(num_tok.as_bytes());
+        let signed = if negative {
+            format!("-{digits}")
+        } else {
+            digits
+        };
+        signed
+            .parse()
+            .map_err(|e| Error::ParseError(format!("invalid integer {signed}: {e}")))
     }
 
     fn parse_drop_stmt(&mut self) -> Result<Stmt> {
@@ -5573,6 +5858,15 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Starts a comma-separated list with its first item, with room for four
+/// items. A list from `vec![first]` has room for one item, and the push of
+/// the second item moves it to a new allocation for four items.
+fn list_with_first<T>(first: T) -> Vec<T> {
+    let mut list = Vec::with_capacity(4);
+    list.push(first);
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5671,6 +5965,52 @@ mod tests {
         ] {
             let cmd = Parser::new(sql.as_bytes()).next_cmd().unwrap().unwrap();
             assert_eq!(cmd.to_string(), format!("{sql};"));
+        }
+    }
+
+    #[test]
+    fn test_distinct_on() {
+        for sql in [
+            "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC",
+            "SELECT DISTINCT ON (a, b + 1) * FROM t",
+            "SELECT DISTINCT ON (1) a FROM t UNION ALL SELECT DISTINCT ON (c COLLATE NOCASE) c FROM u",
+            "CREATE VIEW v AS SELECT DISTINCT ON (t.a) t.a, t.b FROM t ORDER BY t.a",
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next_cmd().unwrap().unwrap();
+            assert_eq!(cmd.to_string(), format!("{sql};"));
+        }
+    }
+
+    #[test]
+    fn test_distinct_on_keeps_its_expressions() {
+        let cmd = Parser::new(b"SELECT DISTINCT ON (a, b) c FROM t")
+            .next_cmd()
+            .unwrap()
+            .unwrap();
+        let Cmd::Stmt(Stmt::Select(select)) = cmd else {
+            panic!("expected a SELECT");
+        };
+        let OneSelect::Select { distinctness, .. } = select.body.select else {
+            panic!("expected a SELECT core");
+        };
+        let Some(SelectDistinctness::DistinctOn(exprs)) = distinctness else {
+            panic!("expected DISTINCT ON, got {distinctness:?}");
+        };
+        assert_eq!(exprs.len(), 2);
+    }
+
+    #[test]
+    fn test_distinct_on_needs_a_parenthesized_expression_list() {
+        for sql in [
+            "SELECT DISTINCT ON a a FROM t",
+            "SELECT DISTINCT ON () a FROM t",
+            "SELECT ALL ON (a) a FROM t",
+            "SELECT count(DISTINCT ON (a) a) FROM t",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next_cmd().is_err(),
+                "parsed: {sql}"
+            );
         }
     }
 
@@ -13510,6 +13850,205 @@ mod tests {
     }
 
     #[test]
+    fn test_create_type_as_enum() {
+        let sql = b"CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType {
+            type_name, body, ..
+        }) = cmd
+        else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(type_name, "mood");
+        assert_eq!(
+            body,
+            CreateTypeBody::Enum {
+                labels: vec![
+                    EnumLabel {
+                        label: "sad".to_string(),
+                        id: Some(3)
+                    },
+                    EnumLabel {
+                        label: "ok".to_string(),
+                        id: None
+                    },
+                    EnumLabel {
+                        label: "it's".to_string(),
+                        id: Some(-7)
+                    },
+                ],
+                identity: None
+            }
+        );
+    }
+
+    #[test]
+    fn test_create_type_as_enum_with_identity() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 1) IDENTITY 18446744073709551615";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        let CreateTypeBody::Enum { identity, .. } = body else {
+            panic!("expected Enum body");
+        };
+        assert_eq!(*identity, Some(u64::MAX));
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+        assert!(Parser::new(b"CREATE TYPE mood AS ENUM ('sad') IDENTITY -1")
+            .next()
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn test_alter_type_add_value_and_rename_value() {
+        for (sql, expected) in [
+            (
+                "ALTER TYPE mood ADD VALUE 'meh'",
+                AlterTypeBody::AddValue {
+                    label: "meh".to_string(),
+                    if_not_exists: false,
+                    position: None,
+                },
+            ),
+            (
+                "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'it''s' BEFORE 'ok'",
+                AlterTypeBody::AddValue {
+                    label: "it's".to_string(),
+                    if_not_exists: true,
+                    position: Some(EnumPosition::Before("ok".to_string())),
+                },
+            ),
+            (
+                "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'",
+                AlterTypeBody::AddValue {
+                    label: "meh".to_string(),
+                    if_not_exists: false,
+                    position: Some(EnumPosition::After("sad".to_string())),
+                },
+            ),
+            (
+                "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'",
+                AlterTypeBody::RenameValue {
+                    from: "sad".to_string(),
+                    to: "blue".to_string(),
+                },
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::AlterType { type_name, body }) = &cmd else {
+                panic!("expected AlterType for {sql}");
+            };
+            assert_eq!(type_name, "mood");
+            assert_eq!(*body, expected, "{sql}");
+            let again = Parser::new(cmd.to_string().as_bytes())
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd, again, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_alter_type_rejects_other_forms() {
+        for sql in [
+            "ALTER TYPE mood ADD 'meh'",
+            "ALTER TYPE mood ADD VALUE meh",
+            "ALTER TYPE mood ADD VALUE 'a' BEFORE",
+            "ALTER TYPE mood RENAME VALUE 'a'",
+            "ALTER TYPE mood RENAME TO other",
+            "ALTER TYPE mood DROP VALUE 'a'",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_type_as_enum_takes_the_smallest_and_the_largest_id() {
+        for (sql, id) in [
+            (
+                "CREATE TYPE e AS ENUM ('a' = -9223372036854775808)",
+                i64::MIN,
+            ),
+            (
+                "CREATE TYPE e AS ENUM ('a' = 9223372036854775807)",
+                i64::MAX,
+            ),
+        ] {
+            let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+            let Cmd::Stmt(Stmt::CreateType {
+                body: CreateTypeBody::Enum { labels, .. },
+                ..
+            }) = cmd
+            else {
+                panic!("expected an enum");
+            };
+            assert_eq!(labels[0].id, Some(id));
+        }
+        for sql in [
+            "CREATE TYPE e AS ENUM ('a' = 9223372036854775808)",
+            "CREATE TYPE e AS ENUM ('a' = -9223372036854775809)",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_type_as_enum_without_labels() {
+        let sql = "CREATE TYPE empty_mood AS ENUM ()";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateType { body, .. }) = &cmd else {
+            panic!("expected CreateType");
+        };
+        assert_eq!(
+            *body,
+            CreateTypeBody::Enum {
+                labels: Vec::new(),
+                identity: None
+            }
+        );
+        let again = Parser::new(cmd.to_string().as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_round_trips_through_sql() {
+        let sql = "CREATE TYPE mood AS ENUM ('sad' = 3, 'ok', 'it''s' = -7)";
+        let cmd = Parser::new(sql.as_bytes()).next().unwrap().unwrap();
+        let written = cmd.to_string();
+        let again = Parser::new(written.as_bytes()).next().unwrap().unwrap();
+        assert_eq!(cmd, again);
+    }
+
+    #[test]
+    fn test_create_type_as_enum_rejects_a_label_that_is_not_a_string() {
+        for sql in [
+            "CREATE TYPE mood AS ENUM (sad)",
+            "CREATE TYPE mood AS ENUM ('sad' = ok)",
+            "CREATE TYPE mood AS ENUM ('sad',)",
+            "CREATE TYPE mood AS ENUM ('sad'",
+        ] {
+            assert!(
+                Parser::new(sql.as_bytes()).next().unwrap().is_err(),
+                "{sql} was accepted"
+            );
+        }
+    }
+
+    #[test]
     fn test_create_domain_not_null_after_default_is_not_part_of_default() {
         for (sql, expected_default, expected_not_null) in [
             ("CREATE DOMAIN n AS int DEFAULT 3 NOT NULL", "3", true),
@@ -13726,6 +14265,16 @@ mod tests {
             }
             _ => panic!("expected CreateSequence"),
         }
+    }
+
+    #[test]
+    fn test_parse_create_sequence_takes_the_smallest_minvalue() {
+        let sql = b"CREATE SEQUENCE foo MINVALUE -9223372036854775808";
+        let cmd = Parser::new(sql).next().unwrap().unwrap();
+        let Cmd::Stmt(Stmt::CreateSequence { min_value, .. }) = cmd else {
+            panic!("expected CreateSequence");
+        };
+        assert_eq!(min_value, Some(i64::MIN));
     }
 
     #[test]

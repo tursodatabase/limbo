@@ -1,10 +1,11 @@
+use crate::ast::{self, Expr, Literal, UnaryOperator};
 use crate::dialect::Dialect;
 use crate::namespace::NamespaceId;
 use crate::numeric::StrToF64;
 use crate::schema::CheckConstraint;
-use crate::schema::FromDefinitionFlags;
 use crate::security::policy::RowPolicy;
-use crate::translate::emitter::{Resolver, TransactionMode};
+use crate::translate::collate::can_have_collation;
+use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::plan::{BitSet, JoinedTable};
 use crate::translate::planner::parse_row_id;
@@ -14,14 +15,12 @@ use crate::IO;
 use crate::{
     schema::{Column, Index, Schema, Table, Trigger, Type},
     types::{Value, ValueType},
-    LimboError, OpenFlags, Result, Statement, SymbolTable,
+    EncryptionOpts, LimboError, OpenFlags, Result,
 };
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
 use std::future::Future;
-use tracing::{instrument, Level};
 use turso_macros::match_ignore_ascii_case;
-use turso_parser::ast::{self, CreateTableBody, Expr, Literal, UnaryOperator};
 
 #[macro_export]
 macro_rules! io_yield_one {
@@ -136,7 +135,7 @@ pub fn escape_sql_string_literal(literal: &str) -> String {
 /// Format an identifier for error messages the way SQLite's `%T` does: the
 /// token exactly as the user wrote it, keeping the original quote characters.
 /// `CREATE TABLE "t"` reports an existing table as `table "t" already exists`.
-pub fn identifier_token_for_error(name: &turso_parser::ast::Name) -> String {
+pub fn identifier_token_for_error(name: &crate::ast::Name) -> String {
     if name.quoted() {
         name.as_ident()
     } else {
@@ -208,7 +207,7 @@ pub fn dequote(source: &str) -> String {
 /// Format a table reference for error messages the way SQLite does: the name
 /// as the user wrote it with quotes stripped, keeping any database prefix.
 /// `SELECT * FROM main."T1"` reports the missing table as `main.T1`.
-pub fn table_name_for_error(name: &turso_parser::ast::QualifiedName) -> String {
+pub fn table_name_for_error(name: &crate::ast::QualifiedName) -> String {
     match &name.namespace {
         Some(db) => format!("{}.{}", db.as_str(), name.name.as_str()),
         None => name.name.as_str().to_owned(),
@@ -218,16 +217,7 @@ pub fn table_name_for_error(name: &turso_parser::ast::QualifiedName) -> String {
 /// Quote a SQL identifier with double quotes when necessary.
 /// Always safe to call — returns the bare name when no quoting is needed.
 pub fn quote_identifier(name: &str) -> String {
-    let needs_quoting = name.is_empty()
-        || name.as_bytes()[0].is_ascii_digit()
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || turso_parser::lexer::is_quotable_keyword(name.as_bytes());
-    if needs_quoting {
-        let escaped = name.replace('"', "\"\"");
-        format!("\"{escaped}\"")
-    } else {
-        name.to_string()
-    }
+    ast::Name::exact(name.to_string()).as_ident()
 }
 
 pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
@@ -235,15 +225,19 @@ pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 /// The name of automatic index `index_name` of table `old_table` once the
 /// table is named `new_table`, the tables by the names their schema rows
 /// have; None when the index is not an automatic index of `old_table`.
+/// The case of ASCII letters in `old_table` does not count, because the
+/// index name has the table name as CREATE TABLE wrote it.
 pub fn renamed_automatic_index_name(
     index_name: &str,
     old_table: &str,
     new_table: &str,
 ) -> Option<String> {
-    let ordinal = index_name
-        .strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?
-        .strip_prefix(old_table)?
-        .strip_prefix('_')?;
+    let rest = index_name.strip_prefix(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)?;
+    let table = rest.get(..old_table.len())?;
+    if !table.eq_ignore_ascii_case(old_table) {
+        return None;
+    }
+    let ordinal = rest[old_table.len()..].strip_prefix('_')?;
     Some(format!(
         "{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{new_table}_{ordinal}"
     ))
@@ -256,126 +250,6 @@ pub struct UnparsedFromSqlIndex {
     pub table_name: String,
     pub root_page: i64,
     pub sql: String,
-}
-
-/// Carries the in-progress state of [`parse_schema_rows`] across IO yields:
-/// the schema-scan statement plus the accumulators that `handle_schema_row`
-/// fills row-by-row. Without this, a yield mid-scan would lose the partially
-/// accumulated indexes/materialized-view info and re-run the statement from
-/// scratch.
-#[derive(Default)]
-pub struct ParseSchemaRowsState {
-    inner: Option<ParseSchemaRowsInner>,
-}
-
-struct ParseSchemaRowsInner {
-    rows: Statement,
-    from_sql_indexes: crate::alloc::Vec<UnparsedFromSqlIndex>,
-    automatic_indices: HashMap<String, crate::alloc::Vec<(String, i64)>>,
-    dbsp_state_roots: HashMap<String, i64>,
-    dbsp_state_index_roots: HashMap<String, i64>,
-    materialized_view_info: HashMap<String, crate::schema::StoredMaterializedView>,
-}
-
-impl ParseSchemaRowsState {
-    /// Initialize the scan state from a prepared `SELECT * FROM sqlite_schema`
-    /// statement (or equivalent) and the MVCC transaction it should read under.
-    pub fn new(mut rows: Statement, mv_tx: Option<(u64, TransactionMode)>) -> Self {
-        rows.set_mv_tx(mv_tx);
-        Self {
-            inner: Some(ParseSchemaRowsInner {
-                rows,
-                from_sql_indexes: <crate::alloc::Vec<_> as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(10).expect(crate::alloc::ALLOC_ERR_MSG),
-                automatic_indices: HashMap::with_capacity_and_hasher(10, Default::default()),
-                dbsp_state_roots: HashMap::default(),
-                dbsp_state_index_roots: HashMap::default(),
-                materialized_view_info: HashMap::default(),
-            }),
-        }
-    }
-}
-
-/// Non-blocking schema-row parser: steps the schema-scan statement held in
-/// `state`, feeding each row to `handle_schema_row`, and yields IO instead of
-/// pumping it. Re-invoke after each yielded completion; accumulators persist in
-/// `state`. Indexes and materialized views are built afterwards by
-/// [`populate_types_views_then_indices`], once the types are loaded.
-#[instrument(skip_all, level = Level::DEBUG)]
-pub fn parse_schema_rows(
-    state: &mut ParseSchemaRowsState,
-    schema: &mut Schema,
-    syms: &SymbolTable,
-    resolve_attached_db: &dyn Fn(&str) -> Option<usize>,
-    dialect: &dyn crate::dialect::Dialect,
-) -> IOResultOr<()> {
-    {
-        let inner = state
-            .inner
-            .as_mut()
-            .expect("ParseSchemaRowsState not initialized");
-        // Destructure so the statement (receiver) and the accumulators (captured
-        // by the closure) are borrowed as disjoint fields.
-        let ParseSchemaRowsInner {
-            rows,
-            from_sql_indexes,
-            automatic_indices,
-            dbsp_state_roots,
-            dbsp_state_index_roots,
-            materialized_view_info,
-        } = inner;
-        crate::return_if_io!(rows.run_with_row_callback_nonblock(|row| {
-            let ty = row.get::<&str>(0)?;
-            let name = row.get::<&str>(1)?;
-            let table_name = row.get::<&str>(2)?;
-            let root_page = row.get::<i64>(3)?;
-            let sql = row.get::<&str>(4).ok();
-            schema.handle_schema_row(
-                ty,
-                name,
-                table_name,
-                root_page,
-                sql,
-                syms,
-                from_sql_indexes,
-                automatic_indices,
-                dbsp_state_roots,
-                dbsp_state_index_roots,
-                materialized_view_info,
-                resolve_attached_db,
-                dialect,
-            )
-        }));
-    }
-
-    Ok(IOResult::Done(()))
-}
-
-/// After [`parse_schema_rows`] has scanned every row: load the CREATE TYPE
-/// statements `type_sqls`, then build the materialized views and indexes
-/// collected during the scan.
-pub fn populate_types_views_then_indices(
-    dialect: &dyn crate::dialect::Dialect,
-    state: &mut ParseSchemaRowsState,
-    schema: &mut Schema,
-    syms: &SymbolTable,
-    type_sqls: &[String],
-) -> Result<()> {
-    let inner = state
-        .inner
-        .take()
-        .expect("ParseSchemaRowsState not initialized");
-    let has_mv_store = inner.rows.mv_store().is_some();
-    schema.populate_types_views_then_indices(
-        dialect,
-        syms,
-        type_sqls,
-        inner.materialized_view_info,
-        inner.dbsp_state_roots,
-        inner.dbsp_state_index_roots,
-        inner.from_sql_indexes,
-        inner.automatic_indices,
-        has_mv_store,
-    )
 }
 
 fn cmp_numeric_strings(num_str: &str, other: &str) -> bool {
@@ -743,6 +617,15 @@ pub fn try_capture_parameters_column_agnostic(
 /// equivalent in the context of queries, even if their representations
 /// differ. e.g.: `SUM(x)` and `sum(x)`, `x + y` and `y + x`
 pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
+    exprs_match(expr1, expr2, true)
+}
+
+/// Like [exprs_are_equivalent], but `x + y` and `y + x` are different expressions.
+pub fn exprs_are_equivalent_as_written(expr1: &Expr, expr2: &Expr) -> bool {
+    exprs_match(expr1, expr2, false)
+}
+
+fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
     match (expr1, expr2) {
         (
             Expr::Between {
@@ -759,16 +642,24 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
             },
         ) => {
             not1 == not2
-                && exprs_are_equivalent(lhs1, lhs2)
-                && exprs_are_equivalent(start1, start2)
-                && exprs_are_equivalent(end1, end2)
+                && exprs_match(lhs1, lhs2, operands_can_swap)
+                && exprs_match(start1, start2, operands_can_swap)
+                && exprs_match(end1, end2, operands_can_swap)
         }
         (Expr::Binary(lhs1, op1, rhs1), Expr::Binary(lhs2, op2, rhs2)) => {
             op1 == op2
-                && ((exprs_are_equivalent(lhs1, lhs2) && exprs_are_equivalent(rhs1, rhs2))
-                    || (op1.is_commutative()
-                        && exprs_are_equivalent(lhs1, rhs2)
-                        && exprs_are_equivalent(rhs1, lhs2)))
+                && ((exprs_match(lhs1, lhs2, operands_can_swap)
+                    && exprs_match(rhs1, rhs2, operands_can_swap))
+                    || (operands_can_swap
+                        && op1.is_commutative()
+                        // `=` and `<>` compare with the collation of the left
+                        // operand first, so a swap can change the result when
+                        // both operands can have a collation.
+                        && !(matches!(op1, ast::Operator::Equals | ast::Operator::NotEquals)
+                            && can_have_collation(lhs1)
+                            && can_have_collation(rhs1))
+                        && exprs_match(lhs1, rhs2, operands_can_swap)
+                        && exprs_match(rhs1, lhs2, operands_can_swap)))
         }
         (
             Expr::Case {
@@ -785,7 +676,7 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
             base1 == base2
                 && pairs1.len() == pairs2.len()
                 && pairs1.iter().zip(pairs2).all(|((w1, t1), (w2, t2))| {
-                    exprs_are_equivalent(w1, w2) && exprs_are_equivalent(t1, t2)
+                    exprs_match(w1, w2, operands_can_swap) && exprs_match(t1, t2, operands_can_swap)
                 })
                 && else1 == else2
         }
@@ -799,7 +690,7 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 type_name: type2,
             },
         ) => {
-            exprs_are_equivalent(expr1, expr2)
+            exprs_match(expr1, expr2, operands_can_swap)
                 && match (type1, type2) {
                     (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
                     _ => false,
@@ -807,7 +698,7 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
         }
         (Expr::Collate(expr1, collation1), Expr::Collate(expr2, collation2)) => {
             // TODO: check correctness of comparing colation as strings
-            exprs_are_equivalent(expr1, expr2)
+            exprs_match(expr1, expr2, operands_can_swap)
                 && collation1
                     .as_str()
                     .eq_ignore_ascii_case(collation2.as_str())
@@ -830,12 +721,30 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 filter_over: filter2,
             },
         ) => {
+            let sorted_columns_match =
+                |columns1: &[ast::SortedColumn], columns2: &[ast::SortedColumn]| {
+                    columns1.len() == columns2.len()
+                        && columns1.iter().zip(columns2).all(|(c1, c2)| {
+                            c1.order == c2.order
+                                && c1.nulls == c2.nulls
+                                && exprs_match(&c1.expr, &c2.expr, operands_can_swap)
+                        })
+                };
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
                 && distinct1 == distinct2
-                && args1 == args2
-                && order1 == order2
-                && within1 == within2
-                && filter1 == filter2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap))
+                && sorted_columns_match(order1, order2)
+                && sorted_columns_match(within1, within2)
+                && match (&filter1.filter_clause, &filter2.filter_clause) {
+                    (Some(expr1), Some(expr2)) => exprs_match(expr1, expr2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && filter1.over_clause == filter2.over_clause
         }
         (
             Expr::FunctionCallStar {
@@ -849,18 +758,20 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
         ) => {
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
                 && match (&filter1.filter_clause, &filter2.filter_clause) {
-                    (Some(expr1), Some(expr2)) => exprs_are_equivalent(expr1, expr2),
+                    (Some(expr1), Some(expr2)) => exprs_match(expr1, expr2, operands_can_swap),
                     (None, None) => true,
                     _ => false,
                 }
                 && filter1.over_clause == filter2.over_clause
         }
-        (Expr::NotNull(expr1), Expr::NotNull(expr2)) => exprs_are_equivalent(expr1, expr2),
-        (Expr::IsNull(expr1), Expr::IsNull(expr2)) => exprs_are_equivalent(expr1, expr2),
+        (Expr::NotNull(expr1), Expr::NotNull(expr2)) => {
+            exprs_match(expr1, expr2, operands_can_swap)
+        }
+        (Expr::IsNull(expr1), Expr::IsNull(expr2)) => exprs_match(expr1, expr2, operands_can_swap),
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
-            op1 == op2 && exprs_are_equivalent(expr1, expr2)
+            op1 == op2 && exprs_match(expr1, expr2, operands_can_swap)
         }
         (Expr::Variable(val), Expr::Variable(val2)) => val == val2,
         (Expr::Parenthesized(exprs1), Expr::Parenthesized(exprs2)) => {
@@ -868,10 +779,10 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 && exprs1
                     .iter()
                     .zip(exprs2)
-                    .all(|(e1, e2)| exprs_are_equivalent(e1, e2))
+                    .all(|(e1, e2)| exprs_match(e1, e2, operands_can_swap))
         }
         (Expr::Parenthesized(exprs1), exprs2) | (exprs2, Expr::Parenthesized(exprs1)) => {
-            exprs1.len() == 1 && exprs_are_equivalent(&exprs1[0], exprs2)
+            exprs1.len() == 1 && exprs_match(&exprs1[0], exprs2, operands_can_swap)
         }
         (Expr::Qualified(tn1, cn1), Expr::Qualified(tn2, cn2)) => {
             check_ident_equivalency(tn1.as_str(), tn2.as_str())
@@ -895,12 +806,12 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
             },
         ) => {
             *not1 == *not2
-                && exprs_are_equivalent(lhs1, lhs2)
+                && exprs_match(lhs1, lhs2, operands_can_swap)
                 && rhs1.len() == rhs2.len()
                 && rhs1
                     .iter()
                     .zip(rhs2.iter())
-                    .all(|(a, b)| exprs_are_equivalent(a, b))
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap))
         }
         (
             Expr::Column {
@@ -916,6 +827,31 @@ pub fn exprs_are_equivalent(expr1: &Expr, expr2: &Expr) -> bool {
                 column: col_2,
             },
         ) => tbl_1 == tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
+        // Planning gives the registers of a subquery to the copies of its
+        // expression that it walks. A copy that it does not walk, such as the
+        // call in an AggregateOfEnclosingQuery, is still the same subquery.
+        (
+            Expr::SubqueryResult {
+                subquery_id: id1,
+                lhs: lhs1,
+                not_in: not_in1,
+                ..
+            },
+            Expr::SubqueryResult {
+                subquery_id: id2,
+                lhs: lhs2,
+                not_in: not_in2,
+                ..
+            },
+        ) => {
+            id1 == id2
+                && not_in1 == not_in2
+                && match (lhs1, lhs2) {
+                    (Some(lhs1), Some(lhs2)) => exprs_match(lhs1, lhs2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         // fall back to naive equality check
         _ => expr1 == expr2,
     }
@@ -979,21 +915,6 @@ pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
     !written_type.is_array()
         && (written_type.name.eq_ignore_ascii_case("INTEGER")
             || written_type.name.eq_ignore_ascii_case("[INTEGER]"))
-}
-
-pub fn columns_from_create_table_body(
-    body: &turso_parser::ast::CreateTableBody,
-) -> crate::Result<Vec<Column>> {
-    let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
-        return Err(crate::LimboError::ParseError(
-            "CREATE TABLE body must contain columns and constraints".to_string(),
-        ));
-    };
-
-    columns
-        .iter()
-        .map(|column| Column::from_definition(column, FromDefinitionFlags::empty()))
-        .collect::<crate::Result<Vec<Column>>>()
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1087,6 +1008,14 @@ fn normalize_windows_path(path: &str) -> String {
     normalized
 }
 
+/// Returns the path of the database file that the URI `uri` names.
+/// `Connection::from_uri` reads `uri` in the same way, but this function does
+/// not open the file. Thus a caller can examine the file before `from_uri`
+/// creates it or changes it.
+pub fn database_path_from_uri(uri: &str) -> Result<String> {
+    Ok(OpenOptions::parse(uri)?.path)
+}
+
 impl<'a> OpenOptions<'a> {
     /// Parses a SQLite URI, handling Windows and Unix paths separately.
     pub fn parse(uri: &'a str) -> Result<OpenOptions<'a>> {
@@ -1141,6 +1070,22 @@ impl<'a> OpenOptions<'a> {
         }
 
         Ok(opts)
+    }
+
+    pub fn encryption_opts(&self) -> Result<Option<EncryptionOpts>> {
+        match (&self.cipher, &self.hexkey) {
+            (Some(cipher), Some(hexkey)) => Ok(Some(EncryptionOpts {
+                cipher: cipher.clone(),
+                hexkey: hexkey.clone(),
+            })),
+            (Some(_), None) => Err(LimboError::InvalidArgument(
+                "hexkey is required when cipher is provided".to_string(),
+            )),
+            (None, Some(_)) => Err(LimboError::InvalidArgument(
+                "cipher is required when hexkey is provided".to_string(),
+            )),
+            (None, None) => Ok(None),
+        }
     }
 
     pub fn get_flags(&self) -> Result<OpenFlags> {
@@ -1284,6 +1229,14 @@ pub fn checked_cast_text_to_numeric(text: &str, lossless: bool) -> std::result::
         return Err(());
     }
 
+    // `str_to_f64` rounds the same way as sqlite3AtoF. `str::parse::<f64>` rounds
+    // correctly, which gives a different double for some inputs.
+    let parse_real = || {
+        f64::from(
+            crate::numeric::str_to_f64(text)
+                .expect("parse_numeric_str returns text with at least one digit"),
+        )
+    };
     match kind {
         ValueType::Integer => match text.parse::<i64>() {
             Ok(i) => Ok(Value::from_i64(i)),
@@ -1293,19 +1246,13 @@ pub fn checked_cast_text_to_numeric(text: &str, lossless: bool) -> std::result::
                     std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
                 ) {
                     // if overflow, we return the representation as a real.
-                    // we have to match sqlite exactly here, so we match sqlite3AtoF
-                    let value = text.parse::<f64>().unwrap_or_default();
-                    let factor = 10f64.powi(15 - value.abs().log10().ceil() as i32);
-                    Ok(Value::from_f64((value * factor).round() / factor))
+                    Ok(Value::from_f64(parse_real()))
                 } else {
                     Err(())
                 }
             }
         },
-        ValueType::Float => {
-            let value = text.parse::<f64>().unwrap_or(0.0);
-            Ok(real_to_numeric_value(value))
-        }
+        ValueType::Float => Ok(real_to_numeric_value(parse_real())),
         _ => unreachable!(),
     }
 }
@@ -1374,13 +1321,15 @@ fn parse_numeric_str(text: &str) -> Result<(ValueType, &str), ()> {
     if !has_mantissa_digit {
         return Err(());
     }
-    // edge case: if it ends with exponent, strip and cast valid digits as float
+    // like sqlite3AtoF, an exponent with no digits ("12e", "12e+") is not part of
+    // the number, so it does not make the text a real either
     let last = bytes[end - 1];
     if last.eq_ignore_ascii_case(&b'e') {
-        return Ok((ValueType::Float, &text[0..end - 1]));
-    // edge case: ends with extponent / sign
+        end -= 1;
+        has_exponent = false;
     } else if has_exponent && (last == b'-' || last == b'+') {
-        return Ok((ValueType::Float, &text[0..end - 2]));
+        end -= 2;
+        has_exponent = false;
     }
     Ok((
         if !has_decimal && !has_exponent {
@@ -1533,14 +1482,14 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
     ))
 }
 
-/// Extract column name from an expression (e.g., for SELECT clauses)
-pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    match expr.as_ref() {
-        ast::Expr::Id(name) => Some(name.as_str().to_string()),
-        ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
-            Some(normalize_ident(name.as_str()))
-        }
-        _ => None,
+/// Extract column name from an expression (e.g., for SELECT clauses).
+/// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
+/// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
+pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+    let name = crate::translate::expr::column_reference_name(expr)?;
+    match crate::translate::expr::skip_parens_and_collate(expr) {
+        ast::Expr::Id(_) => Some(name.as_str().to_string()),
+        _ => Some(normalize_ident(name.as_str())),
     }
 }
 
@@ -1561,6 +1510,12 @@ pub trait AstVisitor {
         Ok(())
     }
 
+    /// Before the CTEs and the body of a SELECT that has a WITH clause.
+    fn enter_with(&mut self, _with: &ast::With) {}
+
+    /// After the SELECT whose WITH clause `enter_with` reported.
+    fn leave_with(&mut self) {}
+
     /// Visit in SQLite's name resolution order: each query level's FROM
     /// clause before its SELECT list, and the left operand of `IN (SELECT ...)`
     /// before the subquery. Off by default: the walk visits in source order so
@@ -1578,6 +1533,16 @@ pub trait AstVisitor {
     /// INSERT, UPDATE and DELETE commands through `table()`. Off by default.
     fn report_target_tables(&self) -> bool {
         false
+    }
+
+    /// A trigger's own table, when `report_target_tables` is on. By default it
+    /// goes to `table()` by its bare name. `trigger.target_database_id` holds
+    /// the database an `ON db.t` qualifier resolved to, for a visitor that
+    /// needs to look the table up there.
+    fn trigger_table(&mut self, trigger: &Trigger) -> Result<()> {
+        self.table(&ast::QualifiedName::single(ast::Name::exact(
+            trigger.table_name.clone(),
+        )))
     }
 }
 
@@ -1623,21 +1588,21 @@ impl std::fmt::Display for SchemaExprOwner<'_> {
                 f,
                 "the default of column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::GeneratedColumn { table, column } => write!(
                 f,
                 "generated column {} in table {}",
                 column_name(column),
-                table.get_name()
+                table.legacy_name()
             ),
             Self::CheckConstraint { table, .. } => {
-                write!(f, "a CHECK constraint in table {}", table.get_name())
+                write!(f, "a CHECK constraint in table {}", table.legacy_name())
             }
             Self::Policy { table, policy } => {
-                write!(f, "policy {} on table {}", policy.name, table.get_name())
+                write!(f, "policy {} on table {}", policy.name, table.legacy_name())
             }
-            Self::Index(index) => write!(f, "index {}", index.name),
+            Self::Index(index) => write!(f, "index {}", index.name.as_str()),
             Self::View(name) => write!(f, "view {name}"),
             Self::MaterializedView(name) => write!(f, "materialized view {name}"),
             Self::Trigger(trigger) => write!(f, "trigger {}", trigger.name),
@@ -1692,7 +1657,7 @@ where
                     })?;
                 }
             }
-            for policy in dialect.row_security_policies(schema, namespace, table.get_name()) {
+            for policy in dialect.row_security_policies(schema, namespace, &table.legacy_name()) {
                 for policy_expr in [&policy.using_expr, &policy.check_expr]
                     .into_iter()
                     .flatten()
@@ -1702,13 +1667,10 @@ where
                     })?;
                 }
             }
-            if let Some(view) = schema.get_materialized_view(namespace, table.get_name()) {
+            if let Some(view) = schema.get_materialized_view(namespace, table.name()) {
+                let name = table.legacy_name();
                 walk_select_expressions(&view.lock().select_stmt, &mut |expr| {
-                    func(
-                        namespace,
-                        SchemaExprOwner::MaterializedView(table.get_name()),
-                        expr,
-                    )
+                    func(namespace, SchemaExprOwner::MaterializedView(&name), expr)
                 })?;
             }
         }
@@ -1812,6 +1774,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
             ..
         } => visit_select(select, visitor)?,
         ast::Stmt::AlterTable(_)
+        | ast::Stmt::AlterType { .. }
         | ast::Stmt::Analyze { .. }
         | ast::Stmt::Begin { .. }
         | ast::Stmt::Commit { .. }
@@ -1839,6 +1802,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
         | ast::Stmt::AlterSequenceOwnedBy { .. }
         | ast::Stmt::CreateSchema { .. }
         | ast::Stmt::CreateRole { .. }
+        | ast::Stmt::DropRole { .. }
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::DropPolicy { .. }
@@ -1851,9 +1815,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
 /// when the visitor asks for target tables.
 pub fn visit_trigger<V: AstVisitor>(trigger: &Trigger, visitor: &mut V) -> Result<()> {
     if visitor.report_target_tables() {
-        visitor.table(&ast::QualifiedName::single(ast::Name::exact(
-            trigger.table_name.clone(),
-        )))?;
+        visitor.trigger_table(trigger)?;
     }
     if let Some(when_clause) = &trigger.when_clause {
         visit_expr_with_subqueries(when_clause, visitor)?;
@@ -1977,6 +1939,9 @@ where
 /// Walk a SELECT: the tables it reads and all of its expressions, including
 /// subqueries.
 pub fn visit_select<V: AstVisitor>(select: &ast::Select, visitor: &mut V) -> Result<()> {
+    if let Some(with) = &select.with {
+        visitor.enter_with(with);
+    }
     visit_with(select.with.as_ref(), visitor)?;
 
     visit_one_select(&select.body.select, visitor)?;
@@ -1995,6 +1960,10 @@ pub fn visit_select<V: AstVisitor>(select: &ast::Select, visitor: &mut V) -> Res
         }
     }
 
+    if select.with.is_some() {
+        visitor.leave_with();
+    }
+
     Ok(())
 }
 
@@ -2006,7 +1975,7 @@ fn visit_one_select<V: AstVisitor>(one_select: &ast::OneSelect, visitor: &mut V)
             where_clause,
             group_by,
             window_clause,
-            ..
+            distinctness,
         } => {
             // Source order is SELECT list then FROM; name resolution is the
             // reverse, which a visitor can ask for.
@@ -2037,6 +2006,13 @@ fn visit_one_select<V: AstVisitor>(one_select: &ast::OneSelect, visitor: &mut V)
 
             for window_def in window_clause {
                 visit_window(&window_def.window, visitor)?;
+            }
+
+            for expr in distinctness
+                .iter()
+                .flat_map(|distinctness| distinctness.exprs())
+            {
+                visit_expr_with_subqueries(expr, visitor)?;
             }
         }
         ast::OneSelect::Values(values) => {
@@ -2168,14 +2144,26 @@ pub fn validate_select_for_views(
         match expr {
             ast::Expr::FunctionCall {
                 name,
+                args,
                 order_by,
                 filter_over,
                 ..
             } if !order_by.is_empty() && filter_over.over_clause.is_some() => {
-                crate::bail_parse_error!(
-                    "ORDER BY may not be used with non-aggregate {}()",
-                    name.as_str()
-                );
+                // SQLite gives this message for each function. The error
+                // has its own kind when the function is not an aggregate.
+                return match crate::translate::expr::validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    true,
+                    &resolver.catalog,
+                ) {
+                    Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
+                    _ => Err(LimboError::ParseError(format!(
+                        "ORDER BY may not be used with non-aggregate {}()",
+                        name.as_str()
+                    ))),
+                };
             }
             ast::Expr::Subquery(subquery) | ast::Expr::Exists(subquery) => {
                 visit_select(
@@ -2290,8 +2278,8 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
 pub mod tests {
     use super::*;
 
+    use crate::ast::{self, Expr, FunctionTail, Literal, Name, Operator::*, Type, Variable};
     use crate::schema::Type as SchemaValueType;
-    use turso_parser::ast::{self, Expr, FunctionTail, Literal, Name, Operator::*, Type, Variable};
 
     #[test]
     fn test_normalize_ident() {
@@ -2626,6 +2614,41 @@ pub mod tests {
     }
 
     #[test]
+    fn test_uri_encryption_opts_none() {
+        for uri in ["test.db", "file:test.db?mode=ro"] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            assert!(opts.encryption_opts().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_pair() {
+        let opts = OpenOptions::parse("file:test.db?cipher=aegis%32%35%36&hexkey=0011%32%32%33%33")
+            .unwrap();
+        let encryption_opts = opts.encryption_opts().unwrap().unwrap();
+        assert_eq!(encryption_opts.cipher, "aegis256");
+        assert_eq!(encryption_opts.hexkey, "00112233");
+    }
+
+    #[test]
+    fn test_uri_encryption_opts_incomplete() {
+        for (uri, expected) in [
+            (
+                "file:test.db?cipher=aegis256",
+                "hexkey is required when cipher is provided",
+            ),
+            (
+                "file:test.db?hexkey=00112233",
+                "cipher is required when hexkey is provided",
+            ),
+        ] {
+            let opts = OpenOptions::parse(uri).unwrap();
+            let err = opts.encryption_opts().unwrap_err();
+            assert!(matches!(err, LimboError::InvalidArgument(ref message) if message == expected));
+        }
+    }
+
+    #[test]
     fn test_uri_with_authority() {
         let uri = "file://localhost/home/user/db.sqlite";
         let opts = OpenOptions::parse(uri).unwrap();
@@ -2949,7 +2972,7 @@ pub mod tests {
         // Overflow becomes Float (different from cast_text_to_integer which returned 0)
         assert_eq!(
             checked_cast_text_to_numeric("9223372036854775808", false).unwrap(),
-            Value::from_f64(9.22337203685478e18)
+            Value::from_f64(9223372036854775808.0)
         );
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775808", false).unwrap(),
@@ -2958,7 +2981,7 @@ pub mod tests {
         // Overflow becomes Float (different from cast_text_to_integer which returned 0)
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775809", false).unwrap(),
-            Value::from_f64(-9.22337203685478e18)
+            Value::from_f64(-9223372036854775808.0)
         );
         assert!(checked_cast_text_to_numeric("-", false).is_err());
     }
@@ -3118,7 +3141,7 @@ pub mod tests {
         );
         assert_eq!(
             checked_cast_text_to_numeric("9223372036854775808", false).unwrap(),
-            Value::from_f64(9.22337203685478e18)
+            Value::from_f64(9223372036854775808.0)
         ); // Exceeds i64, becomes float
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775808", false).unwrap(),
@@ -3126,7 +3149,7 @@ pub mod tests {
         );
         assert_eq!(
             checked_cast_text_to_numeric("-9223372036854775809", false).unwrap(),
-            Value::from_f64(-9.22337203685478e18)
+            Value::from_f64(-9223372036854775808.0)
         ); // Exceeds i64, becomes float
 
         assert_eq!(
@@ -3277,11 +3300,12 @@ pub mod tests {
 
     #[test]
     fn test_parse_numeric_str_edge_cases() {
-        assert_eq!(parse_numeric_str("1e"), Ok((ValueType::Float, "1")));
-        assert_eq!(parse_numeric_str("1e-"), Ok((ValueType::Float, "1")));
-        assert_eq!(parse_numeric_str("1e+"), Ok((ValueType::Float, "1")));
-        assert_eq!(parse_numeric_str("-1e"), Ok((ValueType::Float, "-1")));
-        assert_eq!(parse_numeric_str("-1e-"), Ok((ValueType::Float, "-1")));
+        assert_eq!(parse_numeric_str("1e"), Ok((ValueType::Integer, "1")));
+        assert_eq!(parse_numeric_str("1e-"), Ok((ValueType::Integer, "1")));
+        assert_eq!(parse_numeric_str("1e+"), Ok((ValueType::Integer, "1")));
+        assert_eq!(parse_numeric_str("-1e"), Ok((ValueType::Integer, "-1")));
+        assert_eq!(parse_numeric_str("-1e-"), Ok((ValueType::Integer, "-1")));
+        assert_eq!(parse_numeric_str("1.e"), Ok((ValueType::Float, "1.")));
     }
 
     #[test]
@@ -3603,7 +3627,7 @@ pub mod tests {
 
     #[test]
     fn capture_parameters_treats_numbered_markers_as_placeholders() {
-        use turso_parser::ast::{Literal, Variable};
+        use crate::ast::{Literal, Variable};
         // Index-method patterns use ?N to share one captured argument
         // across several call sites (fts_score/fts_match); a numbered
         // marker carries its "?N" spelling as its name and must still

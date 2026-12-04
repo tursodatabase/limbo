@@ -32,7 +32,7 @@ pub(super) fn translate_between_expr(
     expr_vector_size(between_expr)?;
     let lhs_arity = expr_vector_size(lhs)?;
     if lhs_arity > 1
-        && !expr_contains_subquery(lhs)
+        && !expr_has_any_subquery(lhs)
         && !expr_contains_nondeterministic_scalar_function(lhs, resolver)?
     {
         let expr = ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr));
@@ -66,98 +66,41 @@ pub(super) fn translate_between_expr(
     let mut result_regs = [0; 2];
     for (index, expr) in [&lower_expr, &upper_expr].into_iter().enumerate() {
         let is_lower = index == 0;
-        let ast::Expr::Binary(lhs, op, bound) = expr else {
-            unreachable!("BETWEEN terms must be comparisons");
+        let mode = match emit_mode {
+            BinaryEmitMode::Condition(metadata) if is_lower => BinaryEmitMode::Condition(if *not {
+                ConditionMetadata {
+                    jump_if_condition_is_true: true,
+                    jump_target_when_false: next_comparison,
+                    jump_target_when_null: next_comparison,
+                    ..metadata
+                }
+            } else {
+                ConditionMetadata {
+                    jump_if_condition_is_true: false,
+                    jump_target_when_true: next_comparison,
+                    ..metadata
+                }
+            }),
+            mode => mode,
         };
-        let result_reg = program.alloc_register();
-        result_regs[index] = result_reg;
-        // A comparison applies column affinity to its operands in place, so each one gets its own copy.
-        let operand_reg = program.alloc_registers(lhs_arity);
-        program.emit_insn(Insn::Copy {
-            src_reg: lhs_reg,
-            dst_reg: operand_reg,
-            extra_amount: lhs_arity - 1,
-        });
-        let bound_reg = program.alloc_registers(lhs_arity);
-        let next_span_idx = program.constant_spans_next_idx();
-        translate_row_value(
+        // A constant in the upper bound can fail. It must stay behind the branch.
+        let span = (!is_lower && matches!(mode, BinaryEmitMode::Condition(_)))
+            .then(|| program.constants_in_place_start());
+        result_regs[index] = program.alloc_register();
+        let result = emit_between_comparison(
             program,
             referenced_tables,
-            bound,
+            expr,
+            lhs_reg,
             lhs_arity,
-            bound_reg,
+            result_regs[index],
             resolver,
-        )?;
-        if lhs_arity > 1 {
-            emit_binary_expr_row_valued(
-                program,
-                op,
-                operand_reg,
-                bound_reg,
-                lhs_arity,
-                result_reg,
-                lhs,
-                bound,
-                referenced_tables,
-                resolver,
-            )?;
+            mode,
+        );
+        if let Some(span) = span {
+            program.constant_spans_invalidate_after(span);
         }
-        match emit_mode {
-            BinaryEmitMode::Value => {
-                if lhs_arity == 1 {
-                    emit_binary_insn(
-                        program,
-                        op,
-                        operand_reg,
-                        bound_reg,
-                        result_reg,
-                        lhs,
-                        bound,
-                        referenced_tables,
-                        resolver,
-                    )?;
-                }
-            }
-            BinaryEmitMode::Condition(metadata) => {
-                if !is_lower {
-                    program.constant_spans_invalidate_after(next_span_idx);
-                }
-                let metadata = if is_lower {
-                    if *not {
-                        ConditionMetadata {
-                            jump_if_condition_is_true: true,
-                            jump_target_when_false: next_comparison,
-                            jump_target_when_null: next_comparison,
-                            ..metadata
-                        }
-                    } else {
-                        ConditionMetadata {
-                            jump_if_condition_is_true: false,
-                            jump_target_when_true: next_comparison,
-                            ..metadata
-                        }
-                    }
-                } else {
-                    metadata
-                };
-                if lhs_arity > 1 {
-                    emit_cond_jump(program, metadata, result_reg);
-                } else {
-                    emit_binary_condition_insn(
-                        program,
-                        op,
-                        operand_reg,
-                        bound_reg,
-                        result_reg,
-                        lhs,
-                        bound,
-                        referenced_tables,
-                        metadata,
-                        resolver,
-                    )?;
-                }
-            }
-        }
+        result?;
         if is_lower {
             program.preassign_label_to_next_insn(next_comparison);
         }
@@ -183,7 +126,97 @@ pub(super) fn translate_between_expr(
     Ok(target_register)
 }
 
-pub(super) fn build_between_terms(
+/// Emits one comparison from the saved left operand. The two bounds can
+/// require different types or affinities for that operand.
+#[allow(clippy::too_many_arguments)]
+fn emit_between_comparison(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    lhs_reg: usize,
+    arity: usize,
+    result_reg: usize,
+    resolver: &Resolver,
+    mode: BinaryEmitMode,
+) -> Result<()> {
+    let ast::Expr::Binary(lhs, op, bound) = expr else {
+        unreachable!("BETWEEN terms must be comparisons");
+    };
+    let bound_reg = program.alloc_registers(arity);
+    if let Some(call) = custom_operator_call(expr, &TypeEnv::new(referenced_tables, resolver))? {
+        translate_expr(program, referenced_tables, bound, bound_reg, resolver)?;
+        emit_operator_call_on_registers(
+            program,
+            &call,
+            &[lhs_reg, bound_reg],
+            result_reg,
+            resolver,
+        )?;
+    } else {
+        let lhs_reg = translate_in_lhs_for_element(
+            program,
+            referenced_tables,
+            lhs,
+            lhs_reg,
+            arity,
+            bound,
+            resolver,
+        )?;
+        // SQLite comparisons can change the affinity of the values in their registers.
+        let operand_reg = program.alloc_registers(arity);
+        program.emit_insn(Insn::Copy {
+            src_reg: lhs_reg,
+            dst_reg: operand_reg,
+            extra_amount: arity - 1,
+        });
+        translate_compared_operand(program, referenced_tables, bound, lhs, bound_reg, resolver)?;
+        if arity == 1 {
+            return match mode {
+                BinaryEmitMode::Value => emit_binary_insn(
+                    program,
+                    op,
+                    operand_reg,
+                    bound_reg,
+                    result_reg,
+                    lhs,
+                    bound,
+                    referenced_tables,
+                    resolver,
+                ),
+                BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
+                    program,
+                    op,
+                    operand_reg,
+                    bound_reg,
+                    result_reg,
+                    lhs,
+                    bound,
+                    referenced_tables,
+                    metadata,
+                    resolver,
+                ),
+            };
+        }
+        emit_binary_expr_row_valued(
+            program,
+            op,
+            operand_reg,
+            bound_reg,
+            arity,
+            result_reg,
+            lhs,
+            bound,
+            referenced_tables,
+            resolver,
+        )?;
+    }
+    if let BinaryEmitMode::Condition(metadata) = mode {
+        emit_cond_jump(program, metadata, result_reg);
+    }
+    Ok(())
+}
+
+pub(in crate::translate) fn build_between_terms(
     lhs: ast::Expr,
     not: bool,
     start: ast::Expr,
@@ -364,6 +397,11 @@ pub(super) fn try_emit_expression_index_value(
     else {
         return Ok(false);
     };
+    // A table cursor override identifies a row from a separate table read, which
+    // the index cursor is not positioned on, so compute the expression from that row.
+    if program.has_table_cursor_override(table.internal_id) {
+        return Ok(false);
+    }
     let normalized = normalize_expr_for_index_matching(expr, table, referenced_tables);
     if !table
         .expression_index_usages

@@ -19,13 +19,13 @@
 
 use std::sync::Arc;
 
-use turso_parser::ast;
+use crate::ast;
 
+use crate::ast::TableInternalId;
 use crate::schema::BTreeTable;
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::Aggregate;
 use crate::{error::LimboError, Result};
-use turso_parser::ast::TableInternalId;
 
 /// Index into [`MaintenanceDag::nodes`]. A node's inputs always have smaller
 /// indices, so iterating `0..nodes.len()` visits the DAG in topological order.
@@ -65,7 +65,7 @@ impl StreamSchema {
 
 /// One key column of a stateful operator: which values share a class, and
 /// whether one class can hold more than one exact value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyColumn {
     /// Values equal under this collation share a class.
     pub collation: CollationSeq,

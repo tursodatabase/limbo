@@ -1,9 +1,10 @@
-use super::checkpoint::get_rows;
+use super::checkpoint::{get_rows, FixedYieldInjector};
 use super::database::MvccTestDb;
 use crate::mvcc::test_db::MvccTestDbNoConn;
 use std::sync::Arc;
 use turso_core::mvcc::clock::MvccClock;
 use turso_core::mvcc::database::*;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::types::IOResult;
 use turso_core::types::ImmutableRecord;
 use turso_core::Connection;
@@ -978,6 +979,35 @@ fn test_short_version_chain_has_no_unused_capacity() {
     }
 }
 
+/// `drop_unused_row_versions_unlink_empty_at` removes emptied SkipMap entries.
+#[test]
+fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
+    let db = MvccTestDb::new();
+
+    let tx1 = db.mvcc_store.begin_tx(db.conn.get_pager()).unwrap();
+    let row = generate_simple_string_row((-2).into(), 1, "will_rollback");
+    db.mvcc_store.insert(tx1, row).unwrap();
+    db.mvcc_store
+        .rollback_tx(tx1, db.conn.get_pager(), &db.conn, turso_core::MAIN_DB_ID);
+
+    let row_id = RowID::new((-2).into(), RowKey::Int(1));
+    let entry = db.mvcc_store.rows.get(&row_id).unwrap();
+    db.mvcc_store
+        .insert_version_raw(&mut entry.value().write(), make_rv(None, None))
+        .unwrap();
+
+    // The slot-removing GC variant collects the garbage AND drops the slot.
+    // No concurrent writers exist in this test, satisfying the caller contract.
+    let dropped = db
+        .mvcc_store
+        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
+    assert_eq!(dropped, 1);
+    assert!(
+        db.mvcc_store.rows.get(&row_id).is_none(),
+        "empty chain slot should be removed from the SkipMap"
+    );
+}
+
 /// The low-water mark (LWM) is the minimum begin_ts of all active readers. GC
 /// must not remove any version that an active reader might still need. This test
 /// opens a reader, writes a new version that supersedes the reader's snapshot,
@@ -1293,6 +1323,153 @@ fn test_gc_incremental_concurrent_is_safe() {
     );
 }
 
+/// Index chains are swept by their own bounded, resumable cursor
+/// (`gc_index_cursor`), just like table rows — a single huge index can't force
+/// an unbounded pass. Aborted index garbage (Rule 1) is reclaimable
+/// unconditionally, so it lets us exercise the index sweep without depending on
+/// checkpoint timing. This asserts the sweep is resumable mid-pass and that
+/// driving it in tiny chunks reclaims exactly what a full sweep would.
+#[test]
+fn test_gc_incremental_reclaims_index_chains_resumably() {
+    let db = MvccTestDb::new();
+    let conn = &db.conn;
+    // Drive GC manually: disable both the checkpoint and the inline-GC trigger.
+    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    conn.execute("PRAGMA mvcc_gc_threshold = -1").unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'keep')").unwrap();
+
+    // Insert many indexed rows in one transaction, then roll back. Rollback
+    // keeps the empty slots but removes their versions immediately.
+    conn.execute("BEGIN").unwrap();
+    for i in 100..200 {
+        conn.execute(format!("INSERT INTO t VALUES ({i}, 'g{i}')"))
+            .unwrap();
+    }
+    conn.execute("ROLLBACK").unwrap();
+
+    // Populate the empty slots with stale versions to exercise the GC cursor
+    // directly rather than relying on rollback to manufacture garbage.
+    for outer in db.mvcc_store.index_rows.iter() {
+        for inner in outer.value().iter() {
+            let mut versions = inner.value().write();
+            if versions.is_empty() {
+                db.mvcc_store
+                    .insert_version_raw(&mut versions, make_rv(None, None))
+                    .unwrap();
+            }
+        }
+    }
+
+    let count_index_versions = || -> usize {
+        db.mvcc_store
+            .index_rows
+            .iter()
+            .map(|outer| {
+                outer
+                    .value()
+                    .iter()
+                    .map(|inner| inner.value().read().len())
+                    .sum::<usize>()
+            })
+            .sum()
+    };
+    let before = count_index_versions();
+    assert!(
+        before > 8,
+        "expected accumulated index garbage chains, got {before}"
+    );
+    assert_eq!(db.mvcc_store.compute_lwm(), u64::MAX);
+
+    // A single tiny pass is bounded and leaves the index sweep mid-flight —
+    // the cursor is parked partway through (there are far more than 4 chains).
+    db.mvcc_store.gc_incremental(4);
+    assert!(
+        db.mvcc_store.debug_gc_snapshot().index_sweep_unfinished,
+        "index sweep should resume from a saved cursor, not restart each pass"
+    );
+
+    // Drive to convergence in 4-chain chunks: done when a pass reclaims nothing
+    // and both cursors have wrapped back to the start.
+    let mut passes = 0;
+    loop {
+        let dropped = db.mvcc_store.gc_incremental(4);
+        passes += 1;
+        if dropped == 0 {
+            let sweeps = db.mvcc_store.debug_gc_snapshot();
+            if !sweeps.table_sweep_unfinished && !sweeps.index_sweep_unfinished {
+                break;
+            }
+        }
+        assert!(passes < 100_000, "incremental GC failed to converge");
+    }
+
+    // Everything the full sweep would reclaim is already gone (table + index).
+    assert_eq!(db.mvcc_store.drop_unused_row_versions(), 0);
+    let after = count_index_versions();
+    assert!(
+        after < before,
+        "index versions should shrink: before={before} after={after}"
+    );
+
+    // The surviving committed row is still correct and index-readable.
+    let rows = get_rows(conn, "SELECT id FROM t WHERE v = 'keep'");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_int().unwrap(), 1);
+}
+
+/// Passive incremental GC empties a chain's version vec but leaves the (now empty)
+/// SkipMap slot; Finalize `unlink_empty` unlinks slots. Truncate incremental unlinks.
+#[test]
+fn test_gc_incremental_lazy_leaves_empty_slots() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn = db.connect();
+    let mvcc_store = db.get_mvcc_store();
+    let table_id: MVTableId = (-2).into();
+
+    // Rollback keeps an empty SkipMap slot. Add stale data to that slot so the
+    // incremental GC path is what empties the chain.
+    let tx = mvcc_store.begin_tx(conn.get_pager()).unwrap();
+    mvcc_store
+        .insert(tx, generate_simple_string_row(table_id, 1, "rollback"))
+        .unwrap();
+    mvcc_store.rollback_tx(tx, conn.get_pager(), &conn, turso_core::MAIN_DB_ID);
+
+    let row_id = RowID::new(table_id, RowKey::Int(1));
+    let entry = mvcc_store.rows.get(&row_id).unwrap();
+    mvcc_store
+        .insert_version_raw(&mut entry.value().write(), make_rv(None, None))
+        .unwrap();
+
+    // Drive incremental GC to completion.
+    for _ in 0..4 {
+        mvcc_store.gc_incremental(MvStore::<MvccClock>::MAX_CHAINS_PER_GC);
+    }
+
+    let entry = mvcc_store.rows.get(&row_id);
+    assert!(
+        entry.is_some(),
+        "Passive lazy path keeps the SkipMap slot in place"
+    );
+    assert!(
+        entry.unwrap().value().read().is_empty(),
+        "but the version vec is emptied"
+    );
+}
+
+fn make_rv(begin: Option<TxTimestampOrID>, end: Option<TxTimestampOrID>) -> RowVersion {
+    RowVersion::new(
+        0,
+        begin,
+        end,
+        generate_simple_string_row((-2).into(), 1, "gc_test").data,
+        false,
+    )
+}
+
 /// Overlapping transactions: a committed-and-superseded version is reclaimed by
 /// inline incremental GC (no checkpoint), but only after the snapshot that
 /// pinned the LWM ends. While the reader is open, GC must not touch its version.
@@ -1543,4 +1720,395 @@ fn test_committed_update_version_conflict() {
         "Expected WriteWriteConflict, got: {result:?}. \
          Td's committed update must be detected via Td's new version."
     );
+}
+
+/// A transaction adds a version chain to its write set only on its first write
+/// to the chain. Later writes to the same table row or index key find a version
+/// of the transaction in the chain and add nothing.
+#[test]
+fn test_write_set_has_one_entry_for_each_written_chain() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    let mvcc_store = db.get_mvcc_store();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)")
+        .unwrap();
+
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    conn.execute("UPDATE t SET v = 'b' WHERE id = 1").unwrap();
+    conn.execute("DELETE FROM t WHERE id = 1").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    let tx_id = conn.get_mv_tx().map(|(tx_id, _)| tx_id).unwrap();
+    // The table row 1 and the index keys 'a' and 'b'.
+    assert_eq!(mvcc_store.write_set_counts_for_testing(tx_id), (3, 3));
+    conn.execute("COMMIT").unwrap();
+
+    let rows = get_rows(&conn, "SELECT id, v FROM t");
+    assert_eq!(rows, vec![vec![Value::from_i64(1), Value::build_text("a")]]);
+}
+
+/// A rollback to a savepoint removes the chains that the savepoint added to the
+/// write set. A chain that the transaction wrote before the savepoint stays,
+/// also when the savepoint wrote to it again. A second rollback to the same
+/// savepoint removes the chains that were added after the first rollback.
+#[test]
+fn test_savepoint_rollback_removes_only_the_chains_that_the_savepoint_added() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    let mvcc_store = db.get_mvcc_store();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)")
+        .unwrap();
+
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    let tx_id = conn.get_mv_tx().map(|(tx_id, _)| tx_id).unwrap();
+    assert_eq!(mvcc_store.write_set_counts_for_testing(tx_id), (2, 2));
+
+    conn.execute("SAVEPOINT sp").unwrap();
+    conn.execute("UPDATE t SET v = 'b' WHERE id = 1").unwrap();
+    conn.execute("INSERT INTO t VALUES (2, 'c')").unwrap();
+    assert_eq!(mvcc_store.write_set_counts_for_testing(tx_id), (5, 5));
+    conn.execute("ROLLBACK TO sp").unwrap();
+    assert_eq!(mvcc_store.write_set_counts_for_testing(tx_id), (2, 2));
+
+    conn.execute("INSERT INTO t VALUES (3, 'd')").unwrap();
+    assert_eq!(mvcc_store.write_set_counts_for_testing(tx_id), (4, 4));
+    conn.execute("ROLLBACK TO sp").unwrap();
+    assert_eq!(mvcc_store.write_set_counts_for_testing(tx_id), (2, 2));
+
+    conn.execute("RELEASE sp").unwrap();
+    conn.execute("COMMIT").unwrap();
+    let rows = get_rows(&conn, "SELECT id, v FROM t");
+    assert_eq!(rows, vec![vec![Value::from_i64(1), Value::build_text("a")]]);
+}
+
+/// A statement that fails with CommitDependencyAborted rolls back its whole
+/// transaction, like WriteWriteConflict: the transaction depends on an aborted
+/// one and can never commit. A single-row UPDATE has no statement savepoint, and
+/// under MVCC its Insert step can raise this error after its Delete step wrote.
+#[test]
+fn test_commit_dependency_aborted_statement_rolls_back_txn() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE hot (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO hot VALUES (1, 0)").unwrap();
+        conn.close().unwrap();
+    }
+    let mvcc_store = db.get_mvcc_store();
+
+    let writer_conn = db.connect();
+    writer_conn.execute("BEGIN CONCURRENT").unwrap();
+    writer_conn
+        .execute("UPDATE hot SET n = 100 WHERE id = 1")
+        .unwrap();
+    let writer_tx_id = writer_conn.get_mv_tx().unwrap().0;
+    mvcc_store.start_commit_for_testing(writer_tx_id);
+
+    let updater_conn = db.connect();
+    updater_conn.execute("BEGIN CONCURRENT").unwrap();
+    updater_conn
+        .execute("INSERT INTO hot VALUES (2, 0)")
+        .unwrap();
+    let rows = get_rows(&updater_conn, "SELECT n FROM hot WHERE id = 1");
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(100)]],
+        "the updater should read the Preparing writer's version"
+    );
+
+    mvcc_store.rollback_tx(
+        writer_tx_id,
+        writer_conn.get_pager(),
+        &writer_conn,
+        turso_core::MAIN_DB_ID,
+    );
+
+    let result = updater_conn.execute("UPDATE hot SET n = n + 1 WHERE id = 1");
+    assert!(
+        matches!(result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got {result:?}"
+    );
+    assert!(
+        updater_conn.get_auto_commit(),
+        "the updater's transaction should be rolled back"
+    );
+
+    let rows = get_rows(&updater_conn, "SELECT id, n FROM hot ORDER BY id");
+    assert_eq!(rows, vec![vec![Value::from_i64(1), Value::from_i64(0)]]);
+}
+
+/// Writer A deletes key 1 and is Preparing in its COMMIT. Writer B begins after A's
+/// end_ts, so A's delete is in B's snapshot, and inserts key 1. B's COMMIT waits for A
+/// and then commits.
+#[test]
+fn insert_after_preparing_delete_commits_when_delete_commits() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(false, PreparingDeleteEnd::Commit);
+    assert!(b_result.is_ok(), "B's COMMIT failed: {b_result:?}");
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("new")]]
+    );
+}
+
+/// Same as above, but A aborts while B waits for it. B must abort too, or the table
+/// would hold two rows with id 1.
+#[test]
+fn insert_after_preparing_delete_aborts_when_delete_aborts() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(false, PreparingDeleteEnd::Abort);
+    assert!(
+        matches!(b_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got: {b_result:?}"
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("old")]]
+    );
+}
+
+/// The row is checkpointed before A deletes it, so A's delete is a B-tree tombstone
+/// (begin: None, end: TxID(A)).
+#[test]
+fn insert_after_preparing_btree_delete_commits_when_delete_commits() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(true, PreparingDeleteEnd::Commit);
+    assert!(b_result.is_ok(), "B's COMMIT failed: {b_result:?}");
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("new")]]
+    );
+}
+
+#[test]
+fn insert_after_preparing_btree_delete_aborts_when_delete_aborts() {
+    let (b_result, rows) = commit_insert_after_preparing_delete(true, PreparingDeleteEnd::Abort);
+    assert!(
+        matches!(b_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got: {b_result:?}"
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(1), Value::build_text("old")]]
+    );
+}
+
+/// A deletes the row with unique value 'u' and B inserts another row with 'u', so the
+/// conflict check runs on the unique index key.
+#[test]
+fn unique_insert_after_preparing_delete_commits_when_delete_commits() {
+    let (b_result, rows) = commit_unique_insert_after_preparing_delete(PreparingDeleteEnd::Commit);
+    assert!(b_result.is_ok(), "B's COMMIT failed: {b_result:?}");
+    assert_eq!(rows, vec![vec![Value::from_i64(2), Value::build_text("u")]]);
+}
+
+#[test]
+fn unique_insert_after_preparing_delete_aborts_when_delete_aborts() {
+    let (b_result, rows) = commit_unique_insert_after_preparing_delete(PreparingDeleteEnd::Abort);
+    assert!(
+        matches!(b_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got: {b_result:?}"
+    );
+    assert_eq!(rows, vec![vec![Value::from_i64(1), Value::build_text("u")]]);
+}
+
+/// A deletes more B-tree-resident rows than `MVCC_COMMIT_BATCH_SIZE` and pauses
+/// between chunks of RewriteLiveVersions. A is Committed, but the tombstone of the
+/// last row still ends with TxID(A). B begins after A committed and inserts that row.
+#[test]
+fn insert_after_committed_btree_delete_with_txid_end_commits() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    let last = MVCC_COMMIT_BATCH_SIZE as i64 + 1;
+    conn_a
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn_a
+        .execute(format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {last}) \
+             INSERT INTO t SELECT x, 'old' FROM c"
+        ))
+        .unwrap();
+    conn_a.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("DELETE FROM t").unwrap();
+    let tx_a = conn_a.get_mv_tx().unwrap().0;
+    let mvcc_store = db.get_mvcc_store();
+    let root_page = get_rows(
+        &conn_a,
+        "SELECT rootpage FROM sqlite_schema WHERE name = 't'",
+    )[0][0]
+        .as_int()
+        .unwrap();
+    let table_id = mvcc_store.get_table_id_from_root_page(root_page);
+    let last_row = RowID::new(table_id, RowKey::Int(last));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    loop {
+        let a_committed = matches!(
+            mvcc_store.tx_snapshot(tx_a).unwrap().state,
+            TransactionState::Committed(_)
+        );
+        if a_committed {
+            break;
+        }
+        match commit_a.step().unwrap() {
+            turso_core::StepResult::IO => commit_a._io().step().unwrap(),
+            turso_core::StepResult::Done => panic!("A finished its COMMIT without a pause"),
+            _ => {}
+        }
+    }
+    let last_row_versions = mvcc_store.rows.get(&last_row).unwrap();
+    assert_eq!(
+        last_row_versions
+            .value()
+            .read()
+            .iter()
+            .map(|v| (v.begin(), v.end()))
+            .collect::<Vec<_>>(),
+        vec![(None, Some(TxTimestampOrID::TxID(tx_a)))]
+    );
+
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_b
+        .execute(format!("INSERT INTO t VALUES ({last}, 'new')"))
+        .unwrap();
+    // B's COMMIT runs its conflict check first, then waits for A to release the
+    // commit lock.
+    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
+    let b_result = commit_b.step();
+    assert!(
+        matches!(b_result, Ok(turso_core::StepResult::IO)),
+        "B's COMMIT failed: {b_result:?}"
+    );
+    step_until_done(&mut commit_a).unwrap();
+    step_until_done(&mut commit_b).unwrap();
+
+    let rows = get_rows(&conn_a, "SELECT id, v FROM t");
+    assert_eq!(
+        rows,
+        vec![vec![Value::from_i64(last), Value::build_text("new")]]
+    );
+}
+
+#[derive(Clone, Copy)]
+enum PreparingDeleteEnd {
+    Commit,
+    Abort,
+}
+
+fn commit_insert_after_preparing_delete(
+    checkpoint_before_delete: bool,
+    a_end: PreparingDeleteEnd,
+) -> (Result<()>, Vec<Vec<Value>>) {
+    let setup: &[&str] = if checkpoint_before_delete {
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'old')",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+        ]
+    } else {
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'old')",
+        ]
+    };
+    commit_write_after_preparing_delete(
+        setup,
+        "DELETE FROM t WHERE id = 1",
+        "INSERT INTO t VALUES (1, 'new')",
+        a_end,
+    )
+}
+
+fn commit_unique_insert_after_preparing_delete(
+    a_end: PreparingDeleteEnd,
+) -> (Result<()>, Vec<Vec<Value>>) {
+    commit_write_after_preparing_delete(
+        &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)",
+            "INSERT INTO t VALUES (1, 'u')",
+        ],
+        "DELETE FROM t WHERE id = 1",
+        "INSERT INTO t VALUES (2, 'u')",
+        a_end,
+    )
+}
+
+/// Runs `setup`, then A runs `a_delete` in BEGIN CONCURRENT and pauses its COMMIT right
+/// after the conflict check, so A is Preparing. B begins, runs `b_write` and starts its
+/// COMMIT, which must wait for A. Then A commits or aborts and B's COMMIT finishes.
+/// Returns B's COMMIT result and the rows of `t`.
+fn commit_write_after_preparing_delete(
+    setup: &[&str],
+    a_delete: &str,
+    b_write: &str,
+    a_end: PreparingDeleteEnd,
+) -> (Result<()>, Vec<Vec<Value>>) {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    for sql in setup {
+        conn_a.execute(sql).unwrap();
+    }
+
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute(a_delete).unwrap();
+    let tx_a = conn_a.get_mv_tx().unwrap().0;
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::WaitForDependencies.point(),
+    ])));
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        commit_a.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+
+    let mvcc_store = db.get_mvcc_store();
+    let TransactionState::Preparing(a_end_ts) = mvcc_store.tx_snapshot(tx_a).unwrap().state else {
+        panic!("A should be Preparing");
+    };
+
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_b.execute(b_write).unwrap();
+    let tx_b = conn_b.get_mv_tx().unwrap().0;
+    assert!(mvcc_store.tx_snapshot(tx_b).unwrap().begin_ts > a_end_ts);
+    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
+    // B's conflict check passes and B waits for A.
+    assert!(matches!(
+        commit_b.step().unwrap(),
+        turso_core::StepResult::Yield
+    ));
+    assert_eq!(mvcc_store.tx_snapshot(tx_b).unwrap().commit_dep_count, 1);
+
+    match a_end {
+        PreparingDeleteEnd::Commit => step_until_done(&mut commit_a).unwrap(),
+        PreparingDeleteEnd::Abort => {
+            drop(commit_a);
+            conn_a.close().unwrap();
+            assert!(mvcc_store.tx_snapshot(tx_a).is_none_or(|tx| matches!(
+                tx.state,
+                TransactionState::Aborted | TransactionState::Terminated
+            )));
+        }
+    }
+    let b_result = step_until_done(&mut commit_b);
+    drop(commit_b);
+    if b_result.is_err() {
+        conn_b.close().unwrap();
+    }
+
+    let observer = db.connect();
+    let rows = get_rows(&observer, "SELECT id, v FROM t ORDER BY id");
+    (b_result, rows)
+}
+
+fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
+    loop {
+        match stmt.step()? {
+            turso_core::StepResult::Done => return Ok(()),
+            turso_core::StepResult::IO => stmt._io().step()?,
+            _ => {}
+        }
+    }
 }

@@ -1,18 +1,21 @@
 use crate::alloc::TursoIteratorExt;
+use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::ColDef;
+use crate::translate::expand::star_column_uses_merged_value;
+use crate::translate::expr::{skip_parens_and_collate, unwrap_parens, WalkControl};
 use crate::translate::plan::{
-    left_using_column_sources, star_column_uses_merged_value, unqualified_column_sources,
-    ColumnLookup, JoinInfo, JoinType,
+    left_using_column_sources, unqualified_column_sources, ColumnLookup, JoinInfo, JoinType,
 };
-use crate::util::{extract_column_name_from_expr, normalize_ident, type_from_name};
+use crate::util::{
+    extract_column_name_from_expr, normalize_ident, type_from_name, visit_select, AstVisitor,
+};
 use crate::vdbe::affinity::Affinity;
 use crate::{
     schema::{Column, Schema, Table},
     LimboError, Result,
 };
-use rustc_hash::FxHashMap as HashMap;
-use turso_parser::ast;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Information about a table referenced in a view
 #[derive(Debug, Clone)]
@@ -491,21 +494,6 @@ fn view_merged_column(first_column: &ViewColumn) -> ViewColumn {
     }
 }
 
-fn deduplicate_view_column_name(column: &mut ViewColumn, counts: &mut HashMap<String, usize>) {
-    let name = column
-        .column
-        .name
-        .clone()
-        .unwrap_or_else(|| "?".to_string());
-    let count = counts.entry(normalize_ident(&name)).or_insert(0);
-    if *count > 0 {
-        column.column.name = Some(format!("{name}:{count}"));
-    } else {
-        column.column.name = Some(name);
-    }
-    *count += 1;
-}
-
 fn extract_view_columns_inner(
     namespace: NamespaceId,
     select_stmt: &ast::Select,
@@ -516,7 +504,6 @@ fn extract_view_columns_inner(
 
     let mut tables = Vec::new();
     let mut columns = Vec::new();
-    let mut column_name_counts = HashMap::default();
 
     let ast::OneSelect::Select {
         from,
@@ -540,11 +527,10 @@ fn extract_view_columns_inner(
                     .as_ref()
                     .filter(|alias| !matches!(alias, ast::As::ImplicitColumnName(_)))
                     .map(|alias| alias.name().as_str().to_string())
-                    .or_else(|| extract_column_name_from_expr(expr))
+                    .or_else(|| view_column_reference_name(expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
                 let mut column = view_result_column(expr, &sources);
                 column.column.name = Some(name);
-                deduplicate_view_column_name(&mut column, &mut column_name_counts);
                 columns.push(column);
             }
             ast::ResultColumn::Star => {
@@ -559,10 +545,7 @@ fn extract_view_columns_inner(
                         ),
                     });
                 }
-                for mut column in expanded {
-                    deduplicate_view_column_name(&mut column, &mut column_name_counts);
-                    columns.push(column);
-                }
+                columns.extend(expanded);
             }
             ast::ResultColumn::TableStar(table_ref) => {
                 let qualifier = normalize_ident(table_ref.as_str());
@@ -577,14 +560,20 @@ fn extract_view_columns_inner(
                         .iter()
                         .filter(|column| !column.column.hidden())
                     {
-                        let mut column = view_star_column(&sources, source_index, source_column);
-                        deduplicate_view_column_name(&mut column, &mut column_name_counts);
-                        columns.push(column);
+                        columns.push(view_star_column(&sources, source_index, source_column));
                     }
                 }
             }
         }
     }
+
+    // A column without a name is named ?. The names are made unique as a
+    // FROM subquery makes them unique.
+    crate::translate::plan::make_column_names_unique(
+        columns
+            .iter_mut()
+            .map(|column| column.column.name.get_or_insert_with(|| "?".to_string())),
+    );
 
     Ok(ViewColumnSchema { tables, columns })
 }
@@ -620,6 +609,31 @@ pub(crate) fn select_table_column_names(
         .filter_map(view_column_name)
         .map(normalize_ident)
         .collect())
+}
+
+/// The name of `expr` if it is a column reference, which
+/// [extract_column_name_from_expr] gives. A bare name that no source has is
+/// not a column reference but a double-quoted string, as in SQLite, and the
+/// text as written names the column.
+///
+/// FIXME: A source that was not found, such as a table of main that a TEMP
+/// view reads, can have the column. Thus a bare double-quoted name can be a
+/// column or a string. Such a name does not skip COLLATE, so that it keeps
+/// the name that it had before COLLATE was skipped: `"x"` is named x, as a
+/// column, and `"x" COLLATE nocase` by its text, as a string. When the
+/// tables of main are found here, SQLite's name replaces both.
+fn view_column_reference_name(expr: &ast::Expr, sources: &[ViewSource]) -> Option<String> {
+    let reference = skip_parens_and_collate(expr);
+    if let ast::Expr::Id(name) = reference {
+        if view_referenced_column(reference, sources).is_none() {
+            let all_sources_found = sources.iter().all(|source| !source.columns.is_empty());
+            let under_collate = !matches!(unwrap_parens(expr), Ok(ast::Expr::Id(_)));
+            if all_sources_found || (name.quoted_with('"') && under_collate) {
+                return None;
+            }
+        }
+    }
+    extract_column_name_from_expr(expr)
 }
 
 fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
@@ -709,4 +723,52 @@ pub fn extract_view_columns(
     schema: &Schema,
 ) -> Result<ViewColumnSchema> {
     extract_view_columns_inner(namespace, select_stmt, schema, &HashMap::default())
+}
+
+/// The tables `select` reads, each with the namespace it is written
+/// with, if any. A name that is a CTE of the select is not a table.
+pub fn referenced_tables(select: &ast::Select) -> std::vec::Vec<(Option<String>, String)> {
+    #[derive(Default)]
+    struct TablesRead {
+        /// The names of the CTEs of each enclosing WITH clause.
+        ctes_in_scope: Vec<Vec<String>>,
+        tables: HashSet<(Option<String>, String)>,
+    }
+
+    impl AstVisitor for TablesRead {
+        fn expr(&mut self, _expr: &ast::Expr) -> Result<WalkControl> {
+            Ok(WalkControl::Continue)
+        }
+
+        fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+            let table = normalize_ident(name.name.as_str());
+            let qualifier = name
+                .namespace
+                .as_ref()
+                .map(|qualifier| normalize_ident(qualifier.as_str()));
+            let is_cte =
+                qualifier.is_none() && self.ctes_in_scope.iter().flatten().any(|cte| *cte == table);
+            if !is_cte {
+                self.tables.insert((qualifier, table));
+            }
+            Ok(())
+        }
+
+        fn enter_with(&mut self, with: &ast::With) {
+            self.ctes_in_scope.push(
+                with.ctes
+                    .iter()
+                    .map(|cte| normalize_ident(cte.tbl_name.as_str()))
+                    .collect(),
+            );
+        }
+
+        fn leave_with(&mut self) {
+            self.ctes_in_scope.pop();
+        }
+    }
+
+    let mut tables_read = TablesRead::default();
+    visit_select(select, &mut tables_read).expect("collecting the tables of a query cannot fail");
+    tables_read.tables.into_iter().collect()
 }

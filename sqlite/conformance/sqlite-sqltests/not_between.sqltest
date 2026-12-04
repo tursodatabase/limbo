@@ -470,6 +470,65 @@ expect {
 }
 
 @skip-if sqlite "uses the Turso test-only counter"
+test between-alias-of-correlated-subquery {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT (SELECT test_nondet_counter() % 2 + t.a * 0) AS v, a
+    FROM t WHERE a > 0 AND v BETWEEN a - a AND 0;
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    1|2
+    1|3
+    1|4
+    8
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
+test between-alias-of-enclosing-query {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT test_nondet_counter() % 2 AS v, a FROM t
+    WHERE EXISTS (SELECT 1 WHERE v BETWEEN t.a - t.a AND 0);
+    SELECT test_nondet_counter();
+}
+expect {
+    1|1
+    1|2
+    1|3
+    1|4
+    8
+}
+
+test between-alias-with-missing-column-keeps-where-error-order {
+    SELECT 1 AS v WHERE missing_first AND (v + missing_later) BETWEEN 0 AND 1;
+}
+expect error {
+    no such column: missing_first
+}
+
+test between-alias-keeps-where-error-order {
+    SELECT 1 AS v WHERE missing_first AND abs(v, 2) BETWEEN 0 AND 1;
+}
+expect error {
+    no such column: missing_first
+}
+
+# The binder reads `a IN u` as a subquery, so it cannot bind a copy of this left side.
+test between-alias-with-in-table-in-left-side {
+    CREATE TABLE u(k);
+    INSERT INTO u VALUES (1), (2);
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3), (4);
+    SELECT a, a * 1 AS v FROM t WHERE (v + (a IN u)) BETWEEN 3 AND 3 ORDER BY a;
+}
+expect {
+    2|2
+    3|3
+}
+
+@skip-if sqlite "uses the Turso test-only counter"
 test between-once-alias-not-where {
     CREATE TABLE t(a);
     INSERT INTO t VALUES (1), (2), (3), (4);

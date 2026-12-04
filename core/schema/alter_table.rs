@@ -1,4 +1,5 @@
 use crate::alloc::TursoIteratorExt;
+use crate::ast;
 use crate::namespace::NamespaceId;
 use crate::schema::view::{extract_view_columns, ViewColumnSchema};
 use crate::translate::expr::{walk_expr_mut, WalkControl};
@@ -8,7 +9,6 @@ use crate::{
     LimboError, Result,
 };
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use turso_parser::ast;
 
 pub fn rewrite_fk_parent_cols_if_self_ref(
     clause: &mut ast::ForeignKeyClause,
@@ -16,11 +16,9 @@ pub fn rewrite_fk_parent_cols_if_self_ref(
     from: &str,
     to: &str,
 ) {
-    if clause.tbl_name.as_str().eq_ignore_ascii_case(table) {
-        for c in &mut clause.columns {
-            if c.col_name.as_str().eq_ignore_ascii_case(from) {
-                c.col_name = ast::Name::exact(to.to_owned());
-            }
+    for c in &mut clause.columns {
+        if renames_fk_parent_col(&clause.tbl_name, &c.col_name, table, from) {
+            c.col_name = ast::Name::exact(to.to_owned());
         }
     }
 }
@@ -28,7 +26,8 @@ pub fn rewrite_fk_parent_cols_if_self_ref(
 /// Rewrite column name references; used in e.g. ALTER TABLE RENAME COLUMN
 /// to rewrite references to the old column name to the new column name.
 /// Replaces `Id(old)` and `Name(old)` with `Id(new)`, and updates the
-/// column name in `Qualified(tbl, old)` references.
+/// column name in `Qualified(tbl, old)` and `DoublyQualified(schema, tbl, old)`
+/// references.
 pub fn rename_identifiers(expr: &mut ast::Expr, from: &str, to: &str) {
     // The closure is infallible, so walk_expr_mut cannot fail.
     let _ = walk_expr_mut(
@@ -45,6 +44,14 @@ pub fn rename_identifiers(expr: &mut ast::Expr, from: &str, to: &str) {
                 {
                     let tbl = tbl.clone();
                     *e = ast::Expr::Qualified(tbl, ast::Name::exact(to.to_owned()));
+                }
+                // SQLite binds `schema.tbl.col` in a CHECK, a generated column
+                // or an index WHERE to the own table whatever the schema name
+                // is, so the schema name does not decide here.
+                ast::Expr::DoublyQualified(_, _, ref mut col_name)
+                    if col_name.as_str().eq_ignore_ascii_case(from) =>
+                {
+                    *col_name = ast::Name::exact(to.to_owned());
                 }
                 _ => {}
             }
@@ -415,7 +422,7 @@ mod rename_column_view {
                 where_clause,
                 group_by,
                 window_clause,
-                ..
+                distinctness,
             } => {
                 let sources = if let Some(ref mut from_clause) = from {
                     rewrite_from_clause_for_column_rename(
@@ -446,6 +453,20 @@ mod rename_column_view {
                 if let Some(ref mut where_expr) = where_clause {
                     rewrite_expr_in_scope(
                         where_expr,
+                        &sources,
+                        outer_scopes,
+                        ctx,
+                        changed,
+                        visiting_views,
+                    )?;
+                }
+
+                for expr in distinctness
+                    .iter_mut()
+                    .flat_map(|distinctness| distinctness.exprs_mut())
+                {
+                    rewrite_expr_in_scope(
+                        expr,
                         &sources,
                         outer_scopes,
                         ctx,
@@ -1194,18 +1215,41 @@ pub fn rewrite_column_references_if_needed(
 
 /// For a column definition like `parent_id REFERENCES parent(old_col)`, update
 /// the referenced parent column names when another table renames
-/// `old_col -> new_col`.
+/// `old_col -> new_col`. Returns whether a name changed. When each name that
+/// the rewrite replaces is equal to `to` already, the column does not change.
 pub fn rewrite_column_level_fk_parent_columns_if_needed(
     col: &mut ast::ColumnDefinition,
     table: &str,
     from: &str,
     to: &str,
-) {
-    for cc in &mut col.constraints {
-        if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
-            rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
+) -> bool {
+    // RENAME COLUMN calls this for each column of each other table. A first
+    // pass finds whether a name changes, so that the caller does not rewrite
+    // a copy of each column and compare it with the column. A name compares
+    // by its text, as `Name` does. The first pass and the rewrite find the
+    // names with the same rule.
+    let changes_a_name = col.constraints.iter().any(|cc| match &cc.constraint {
+        ast::ColumnConstraint::ForeignKey { clause, .. } => clause.columns.iter().any(|c| {
+            renames_fk_parent_col(&clause.tbl_name, &c.col_name, table, from)
+                && c.col_name.as_str() != to
+        }),
+        _ => false,
+    });
+    if changes_a_name {
+        for cc in &mut col.constraints {
+            if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
+                rewrite_fk_parent_cols_if_self_ref(clause, table, from, to);
+            }
         }
     }
+    changes_a_name
+}
+
+/// Whether RENAME COLUMN replaces the name `col` of a parent column in a
+/// foreign key clause that refers to table `parent`, when it renames column
+/// `from` of table `table`.
+fn renames_fk_parent_col(parent: &ast::Name, col: &ast::Name, table: &str, from: &str) -> bool {
+    parent.as_str().eq_ignore_ascii_case(table) && col.as_str().eq_ignore_ascii_case(from)
 }
 
 /// If a FK REFERENCES targets `old_tbl`, change it to `new_tbl`
@@ -1394,6 +1438,20 @@ pub fn rewrite_select_namespace_table_refs(
     );
 }
 
+/// Writes the qualifier `qualifier` in front of each reference to table
+/// `tbl` in `select` that has no qualifier. A reference to a CTE named `tbl`
+/// is left as written.
+pub fn qualify_select_table_refs(select: &mut ast::Select, tbl: &str, qualifier: &str) {
+    rewrite_select_in_scope(
+        select,
+        TableRenameScope {
+            table_qualifiers: Some(&[]),
+            new_qualifier: Some(qualifier),
+            ..TableRenameScope::new(tbl, tbl)
+        },
+    );
+}
+
 #[derive(Clone, Copy)]
 struct TableRenameScope<'a> {
     old_tbl: &'a str,
@@ -1404,6 +1462,9 @@ struct TableRenameScope<'a> {
     unqualified_names_table: bool,
     /// The qualifiers that name the table's namespace; None takes any.
     table_qualifiers: Option<&'a [String]>,
+    /// When set, a reference to the table keeps its name and gets this
+    /// qualifier, and column qualifiers and table functions are left alone.
+    new_qualifier: Option<&'a str>,
 }
 
 impl<'a> TableRenameScope<'a> {
@@ -1415,6 +1476,7 @@ impl<'a> TableRenameScope<'a> {
             qualifier_is_table: true,
             unqualified_names_table: true,
             table_qualifiers: None,
+            new_qualifier: None,
         }
     }
 
@@ -1490,7 +1552,30 @@ impl<'a> TableRenameScope<'a> {
     }
 
     fn renames_qualifier(&self, name: &ast::Name) -> bool {
-        self.qualifier_is_table && self.is_old_name(name)
+        self.new_qualifier.is_none() && self.qualifier_is_table && self.is_old_name(name)
+    }
+
+    /// Renames `tbl` in the column reference `[schema.]tbl.col` when it names
+    /// the renamed table, as SQLite does. A scope without a list of
+    /// qualifiers takes any schema name: SQLite binds a CHECK or an index
+    /// WHERE to its own table whatever the schema name is.
+    fn rename_column_table(&self, schema: Option<&ast::Name>, tbl: &mut ast::Name) {
+        if self.renames_qualifier(tbl)
+            && schema.is_none_or(|schema| self.qualifier_names_table_namespace(schema))
+        {
+            *tbl = self.new_name();
+        }
+    }
+
+    fn renames_table_function(&self, name: &ast::QualifiedName) -> bool {
+        self.new_qualifier.is_none() && self.renames_table(name)
+    }
+
+    fn rewrite_table(&self, name: &mut ast::QualifiedName) {
+        match self.new_qualifier {
+            Some(qualifier) => name.namespace = Some(ast::Name::exact(qualifier.to_owned())),
+            None => name.name = self.new_name(),
+        }
     }
 
     fn is_old_name(&self, name: &ast::Name) -> bool {
@@ -1541,7 +1626,7 @@ fn rewrite_one_select_table_refs(one: &mut ast::OneSelect, scope: TableRenameSco
             columns,
             group_by,
             window_clause,
-            ..
+            distinctness,
         } => {
             if let Some(ref mut from) = from {
                 rewrite_from_clause_table_refs(from, scope);
@@ -1569,6 +1654,12 @@ fn rewrite_one_select_table_refs(one: &mut ast::OneSelect, scope: TableRenameSco
                     }
                     ast::ResultColumn::Star => {}
                 }
+            }
+            for expr in distinctness
+                .iter_mut()
+                .flat_map(|distinctness| distinctness.exprs_mut())
+            {
+                rewrite_expr_table_refs(expr, inner_scope);
             }
             if let Some(ref mut gb) = group_by {
                 for expr in &mut gb.exprs {
@@ -1608,11 +1699,11 @@ fn rewrite_select_table_entry_table_refs(
     match st {
         ast::SelectTable::Table(ref mut name, _, _) => {
             if scope.renames_table(name) {
-                name.name = scope.new_name();
+                scope.rewrite_table(name);
             }
         }
         ast::SelectTable::TableCall(ref mut name, ref mut args, _) => {
-            if scope.renames_table(name) {
+            if scope.renames_table_function(name) {
                 name.name = scope.new_name();
             }
             for arg in args {
@@ -1637,11 +1728,9 @@ fn rewrite_expr_table_refs(expr: &mut ast::Expr, scope: TableRenameScope) {
         expr,
         &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
             match e {
-                ast::Expr::Qualified(tbl, col) => {
-                    if scope.renames_qualifier(tbl) {
-                        let col = col.clone();
-                        *e = ast::Expr::Qualified(scope.new_name(), col);
-                    }
+                ast::Expr::Qualified(tbl, _) => scope.rename_column_table(None, tbl),
+                ast::Expr::DoublyQualified(schema, tbl, _) => {
+                    scope.rename_column_table(Some(schema), tbl)
                 }
                 ast::Expr::Exists(select) | ast::Expr::Subquery(select) => {
                     rewrite_select_in_scope(select, scope);
@@ -1651,7 +1740,7 @@ fn rewrite_expr_table_refs(expr: &mut ast::Expr, scope: TableRenameScope) {
                 }
                 ast::Expr::InTable { rhs, .. } => {
                     if scope.renames_table(rhs) {
-                        rhs.name = scope.new_name();
+                        scope.rewrite_table(rhs);
                     }
                 }
                 _ => {}
@@ -1681,5 +1770,107 @@ fn rewrite_upsert_table_refs(upsert: &mut ast::Upsert, old_tbl: &str, new_tbl: &
     }
     if let Some(ref mut next) = upsert.next {
         rewrite_upsert_table_refs(next, old_tbl, new_tbl);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A column `p REFERENCES <parent>(<parent_column>)`.
+    fn column_referencing(parent: &str, parent_column: &str) -> ast::ColumnDefinition {
+        ast::ColumnDefinition {
+            col_name: ast::Name::exact("p".to_string()),
+            col_type: None,
+            constraints: vec![ast::NamedColumnConstraint {
+                name: None,
+                constraint: ast::ColumnConstraint::ForeignKey {
+                    clause: ast::ForeignKeyClause {
+                        tbl_name: ast::Name::exact(parent.to_string()),
+                        columns: vec![ast::IndexedColumn {
+                            col_name: ast::Name::from_string(parent_column),
+                            collation_name: None,
+                            order: None,
+                        }],
+                        args: vec![],
+                    },
+                    defer_clause: None,
+                },
+            }],
+        }
+    }
+
+    fn parent_column(col: &ast::ColumnDefinition) -> &ast::Name {
+        let ast::ColumnConstraint::ForeignKey { clause, .. } = &col.constraints[0].constraint
+        else {
+            unreachable!("the column has a FOREIGN KEY constraint");
+        };
+        &clause.columns[0].col_name
+    }
+
+    #[test]
+    fn column_level_fk_rewrite_reports_a_changed_name() {
+        // The table and the column match without regard to case.
+        let mut col = column_referencing("T", "A");
+        assert!(rewrite_column_level_fk_parent_columns_if_needed(
+            &mut col, "t", "a", "b"
+        ));
+        assert_eq!(parent_column(&col).as_str(), "b");
+
+        // A reference to another table or to another column does not change.
+        for (parent, column) in [("u", "a"), ("t", "c")] {
+            let mut col = column_referencing(parent, column);
+            assert!(!rewrite_column_level_fk_parent_columns_if_needed(
+                &mut col, "t", "a", "b"
+            ));
+            assert_eq!(parent_column(&col).as_str(), column);
+        }
+
+        // A name that is already the new name keeps its quotes.
+        let mut col = column_referencing("t", "\"b\"");
+        assert!(!rewrite_column_level_fk_parent_columns_if_needed(
+            &mut col, "t", "b", "b"
+        ));
+        assert!(parent_column(&col).quoted_with('"'));
+    }
+
+    /// The first pass of `rewrite_column_level_fk_parent_columns_if_needed`
+    /// and `rewrite_fk_parent_cols_if_self_ref` must find the same names. The
+    /// result must be the result of the code before the first pass: rewrite a
+    /// copy of the column, and keep the copy only when it is not equal to the
+    /// column.
+    #[test]
+    fn column_level_fk_rewrite_gives_the_result_of_a_rewritten_copy() {
+        let references = [
+            ("t", "a"),
+            ("T", "A"),
+            ("t", "\"A\""),
+            ("t", "\"b\""),
+            ("t", "c"),
+            ("u", "a"),
+        ];
+        for (parent, parent_col) in references {
+            for (from, to) in [("a", "b"), ("a", "A"), ("b", "b")] {
+                let col = column_referencing(parent, parent_col);
+                let mut copy = col.clone();
+                for cc in &mut copy.constraints {
+                    if let ast::ColumnConstraint::ForeignKey { clause, .. } = &mut cc.constraint {
+                        rewrite_fk_parent_cols_if_self_ref(clause, "t", from, to);
+                    }
+                }
+                let changed = copy != col;
+                let expected = if changed { copy } else { col.clone() };
+
+                let mut actual = col;
+                let case = format!("REFERENCES {parent}({parent_col}), {from} -> {to}");
+                assert_eq!(
+                    rewrite_column_level_fk_parent_columns_if_needed(&mut actual, "t", from, to),
+                    changed,
+                    "{case}"
+                );
+                // `==` ignores quotes, and the debug text shows them.
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{case}");
+            }
+        }
     }
 }

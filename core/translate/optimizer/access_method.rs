@@ -1,12 +1,13 @@
+use crate::schema::ident::Ident;
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::iter;
 
+use crate::ast::{self, SortOrder, TableInternalId};
 use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
-use turso_parser::ast::{self, SortOrder, TableInternalId};
 
-use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
+use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::schema::Schema;
 use crate::stats::AnalyzeStats;
 use crate::translate::collate::comparison_collation;
@@ -39,7 +40,8 @@ use crate::{
 
 use super::{
     constraints::{
-        usable_constraints_for_join_order, usable_constraints_for_lhs_mask, TableConstraints,
+        fill_usable_constraints_for_lhs_mask, usable_constraints_for_join_order,
+        usable_constraints_for_lhs_mask, TableConstraints,
     },
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
@@ -47,13 +49,10 @@ use super::{
         AnalyzeCtx, Cost, IndexInfo,
     },
     join::JoinPlanningContext,
-    multi_index::{
-        consider_multi_index_intersection, consider_multi_index_union, MultiIndexBranchParams,
-        MultiIndexTableWork,
-    },
+    multi_index::{MultiIndexBranchParams, MultiIndexSearch, MultiIndexTableWork},
     order::{
         btree_access_order_consumed, subquery_intrinsic_order_consumed, ColumnTarget,
-        EqualityPrefixScope, OrderTarget,
+        EliminatesSortBy, OrderTarget, OrderTargetPurpose,
     },
     AvailableIndexes,
 };
@@ -89,18 +88,9 @@ pub enum AccessMethodParams {
         /// a non-empty list means a search.
         constraint_refs: Vec<RangeConstraintRef>,
     },
-    VirtualTable {
-        /// Index identifier returned by the table's `best_index` method.
-        idx_num: i32,
-        /// Optional index string returned by the table's `best_index` method.
-        idx_str: Option<String>,
-        /// Constraint descriptors passed to the virtual table’s `filter` method.
-        /// Each corresponds to a column/operator pair from the WHERE clause.
-        constraints: Vec<ConstraintInfo>,
-        /// Information returned by the virtual table's `best_index` method
-        /// describing how each constraint will be used.
-        constraint_usages: Vec<ConstraintUsage>,
-    },
+    /// Boxed, as the query of `IndexMethod`: these two variants are the
+    /// largest, and the planner moves many access methods of other tables.
+    VirtualTable(Box<VirtualTableAccess>),
     /// FROM-subquery scan. Coroutine-backed scans run forwards; materialized
     /// subqueries may also be scanned backwards when their intrinsic order
     /// matches the requested extremum order.
@@ -140,7 +130,7 @@ pub enum AccessMethodParams {
     /// should be used for table access in a join query.
     IndexMethod {
         /// The fully constructed IndexMethodQuery operation to apply to this table.
-        query: IndexMethodQuery,
+        query: Box<IndexMethodQuery>,
         /// Index in WHERE clause that was covered by this index method (if any).
         where_covered: Option<usize>,
     },
@@ -163,6 +153,21 @@ pub enum AccessMethodParams {
     },
 }
 
+/// How the planner reads a virtual table: what its `best_index` method chose.
+#[derive(Debug, Clone)]
+pub struct VirtualTableAccess {
+    /// Index identifier returned by the table's `best_index` method.
+    pub idx_num: i32,
+    /// Optional index string returned by the table's `best_index` method.
+    pub idx_str: Option<String>,
+    /// Constraint descriptors passed to the virtual table’s `filter` method.
+    /// Each corresponds to a column/operator pair from the WHERE clause.
+    pub constraints: Vec<ConstraintInfo>,
+    /// Information returned by the virtual table's `best_index` method
+    /// describing how each constraint will be used.
+    pub constraint_usages: Vec<ConstraintUsage>,
+}
+
 /// Result of generic btree candidate selection before it is wrapped into a full
 /// [`AccessMethod`].
 pub(super) struct ChosenBtreeCandidate {
@@ -171,6 +176,19 @@ pub(super) struct ChosenBtreeCandidate {
     pub(super) constraint_refs: SmallVec<[RangeConstraintRef; 2]>,
     pub(super) base_row_count: RowCountEstimate,
     pub(super) cost: Cost,
+}
+
+impl ChosenBtreeCandidate {
+    /// A forward table scan of `base_row_count` rows that costs nothing.
+    pub(super) fn table_scan(base_row_count: RowCountEstimate) -> Self {
+        Self {
+            iter_dir: IterationDirection::Forwards,
+            index: None,
+            constraint_refs: SmallVec::new(),
+            base_row_count,
+            cost: Cost(0.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -196,11 +214,42 @@ pub(super) enum BranchReadMode {
     FullRow,
 }
 
+/// Going to the table for every row is slow, but the planner thinks it is fast.
+/// So we only skip the sort if the index already has all the columns we read.
+fn unique_key_order_needs_no_lookup(
+    table: &JoinedTable,
+    index: Option<&Index>,
+    order_target: &OrderTarget,
+    consumed: usize,
+) -> bool {
+    let Some(index) = index else {
+        return true;
+    };
+    // GROUP BY still reads the dropped columns.
+    let ignore_dropped =
+        order_target.purpose == OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order);
+    table.index_covers_columns_except(
+        index,
+        order_target.columns[consumed..]
+            .iter()
+            .filter(|_| ignore_dropped)
+            .filter_map(|column| match column.target {
+                ColumnTarget::Column(column_pos) => Some(column_pos),
+                _ => None,
+            }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Choose the best ordinary btree lookup candidate for one table under the
 /// current join-order prefix.
 ///
-/// This returns `None` if every forced candidate is unsafe for unmatched-right-row output.
+/// The function writes the best candidate into `best_choice` and does not read
+/// the value that it held. A returned candidate is large, and the compiler copies
+/// it several times on its way to the caller. The join order search calls this
+/// function for each table that it tries.
+///
+/// This returns `false` if every forced candidate is unsafe for unmatched-right-row output.
 pub(super) fn choose_best_btree_candidate(
     rhs_table: &JoinedTable,
     rhs_constraints: &TableConstraints,
@@ -213,7 +262,9 @@ pub(super) fn choose_best_btree_candidate(
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
-) -> Result<Option<ChosenBtreeCandidate>> {
+    resolver: &Resolver,
+    best_choice: &mut ChosenBtreeCandidate,
+) -> Result<bool> {
     let keeps_right_rows = rhs_table
         .join_info
         .as_ref()
@@ -237,28 +288,34 @@ pub(super) fn choose_best_btree_candidate(
     } else {
         Cost(f64::MAX)
     };
-    let mut best_choice = ChosenBtreeCandidate {
-        iter_dir: IterationDirection::Forwards,
-        index: None,
-        constraint_refs: SmallVec::new(),
-        base_row_count,
+    *best_choice = ChosenBtreeCandidate {
         cost: best_cost,
+        ..ChosenBtreeCandidate::table_scan(base_row_count)
     };
-    let mut best_adjusted_output = f64::MAX;
+    // The residual selectivity of the best candidate. Only a tie of costs
+    // reads it, so it is computed when a later candidate has the same cost,
+    // and not when a candidate becomes the best one. `None` means that it is
+    // not computed yet.
+    let mut best_adjusted_output = Some(f64::MAX);
     let mut best_is_ordered = false;
 
     // Build a mask for the rhs table itself.
     let mut rhs_table_mask = TableMask::default();
     rhs_table_mask.set(rhs_table_idx)?;
 
+    // One buffer holds the refs of each candidate in turn. The best candidate
+    // takes the refs out of it.
+    let mut usable_constraint_refs = SmallVec::new();
     // Estimate cost for each candidate index (including the rowid index) and
     // keep the best candidate.
     for candidate in rhs_constraints.candidates.iter() {
-        let usable_constraint_refs = usable_constraints_for_lhs_mask(
+        usable_constraint_refs.clear();
+        fill_usable_constraints_for_lhs_mask(
             &rhs_constraints.constraints,
             &candidate.refs,
             lhs_mask,
             rhs_table_idx,
+            &mut usable_constraint_refs,
         );
         // The unmatched-row pass reads expressions from the table cursor after
         // a full index scan ends. An expression-index cursor cannot supply
@@ -298,35 +355,41 @@ pub(super) fn choose_best_btree_candidate(
         let (iter_dir, is_index_ordered, order_satisfiability_bonus) =
             if let Some(order_target) = maybe_order_target {
                 // Reuse the same index-vs-order matching logic as final plan
-                // validation, but allow any equality-constrained seek prefix to
-                // be skipped here. Candidate scoring only needs to know whether
+                // validation. Candidate scoring only needs to know whether
                 // this specific access path can emit rows ordered after its seek
-                // key; final global ORDER BY validation is stricter and only
-                // skips globally constant prefixes.
-                let all_same_direction = btree_access_order_consumed(
-                    rhs_table,
-                    IterationDirection::Forwards,
-                    candidate.index.as_deref(),
-                    &usable_constraint_refs,
-                    order_target,
-                    0,
-                    schema,
-                    EqualityPrefixScope::AnyEquality,
-                )
-                .consumed
-                    == order_target.columns.len();
-                let all_opposite_direction = btree_access_order_consumed(
-                    rhs_table,
-                    IterationDirection::Backwards,
-                    candidate.index.as_deref(),
-                    &usable_constraint_refs,
-                    order_target,
-                    0,
-                    schema,
-                    EqualityPrefixScope::AnyEquality,
-                )
-                .consumed
-                    == order_target.columns.len();
+                // key.
+                let consumption = |iter_dir| {
+                    btree_access_order_consumed(
+                        rhs_table,
+                        iter_dir,
+                        candidate.index.as_deref(),
+                        &usable_constraint_refs,
+                        &rhs_constraints.constraints,
+                        order_target,
+                        0,
+                        schema,
+                    )
+                };
+                let forwards = consumption(IterationDirection::Forwards);
+                let backwards = consumption(IterationDirection::Backwards);
+                let all_same_direction =
+                    forwards.satisfies(order_target, rhs_table.internal_id, || {
+                        unique_key_order_needs_no_lookup(
+                            rhs_table,
+                            candidate.index.as_deref(),
+                            order_target,
+                            forwards.consumed,
+                        )
+                    });
+                let all_opposite_direction =
+                    backwards.satisfies(order_target, rhs_table.internal_id, || {
+                        unique_key_order_needs_no_lookup(
+                            rhs_table,
+                            candidate.index.as_deref(),
+                            order_target,
+                            backwards.consumed,
+                        )
+                    });
 
                 let satisfies_order = all_same_direction || all_opposite_direction;
                 if satisfies_order {
@@ -372,6 +435,7 @@ pub(super) fn choose_best_btree_candidate(
                     schema,
                     available_indexes,
                     params,
+                    resolver,
                 )
                 .clamp(1e-6, 1.0);
                 RowCountEstimate::AnalyzeStats((*base_row_count * selectivity).max(1.0))
@@ -389,77 +453,6 @@ pub(super) fn choose_best_btree_candidate(
             Some(&analyze_ctx),
         );
 
-        // Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
-        //
-        // When two indexes have the same seek cost, the one whose seek
-        // prerequisites already cover more residual WHERE constraints will
-        // produce fewer output rows (because those residual filters can be
-        // accounted for). This breaks ties correctly: a join-driven seek
-        // like fromId=e1.toId (prereqs={e1}) can claim credit for the
-        // constant residual label='requires', but a constant seek like
-        // label='requires' (prereqs={}) cannot claim credit for the
-        // join-dependent residual fromId=e1.toId.
-        let loop_prereq_mask = {
-            let mut mask = TableMask::default();
-            for ucref in usable_constraint_refs.iter() {
-                for idx in [
-                    ucref.eq.as_ref().map(|e| e.constraint_pos),
-                    ucref.lower_bound,
-                    ucref.upper_bound,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
-                }
-            }
-            mask
-        };
-        // Tables whose constraints this loop can account for: the loop's own
-        // prerequisite tables plus the current table itself.
-        let mut allowed_mask = loop_prereq_mask;
-        allowed_mask.union_with(&rhs_table_mask)?;
-
-        // Collect which constraint positions are consumed by the index seek.
-        let consumed: SmallVec<[usize; 8]> = usable_constraint_refs
-            .iter()
-            .flat_map(|ucref| {
-                [
-                    ucref.eq.as_ref().map(|e| e.constraint_pos),
-                    ucref.lower_bound,
-                    ucref.upper_bound,
-                ]
-                .into_iter()
-                .flatten()
-            })
-            .collect();
-
-        // Multiply selectivities of residual constraints whose prerequisites
-        // are within the allowed mask (i.e. already satisfied by this loop).
-        let residual_selectivity: f64 = rhs_constraints
-            .constraints
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| {
-                !consumed.contains(i)
-                    && c.usable
-                    && c.outer_join_compatible
-                    && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
-                    && matches!(
-                        c.operator,
-                        ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::Greater)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::GreaterEquals)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::Less)
-                            | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals)
-                    )
-            })
-            .map(|(_, c)| c.selectivity)
-            .product();
-
-        // Adjusted output: lower means the loop delivers fewer rows downstream.
-        let adjusted_output = residual_selectivity;
-
         // Only apply the order bonus when this candidate satisfies order but
         // the current best does not. When both satisfy order, switching saves
         // no additional sort cost.
@@ -469,24 +462,108 @@ pub(super) fn choose_best_btree_candidate(
             Cost(0.0)
         };
         let adjusted_best = best_cost + effective_bonus;
+        let is_cheaper = cost < adjusted_best;
         let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
-        if cost < adjusted_best || (costs_equal && adjusted_output < best_adjusted_output - 1e-12) {
-            best_cost = cost;
-            best_adjusted_output = adjusted_output;
-            best_is_ordered = is_index_ordered;
-            best_choice = ChosenBtreeCandidate {
-                iter_dir,
-                index: candidate.index.clone(),
-                constraint_refs: usable_constraint_refs,
-                base_row_count: candidate_base_row_count,
-                cost,
-            };
+        // The adjusted output only breaks a tie of costs. Most candidates cost
+        // more than the best one, and they do not need it.
+        if !is_cheaper && !costs_equal {
+            continue;
         }
+        best_adjusted_output = if is_cheaper {
+            None
+        } else {
+            // Adjusted output: lower means the loop delivers fewer rows downstream.
+            let adjusted_output =
+                residual_selectivity(rhs_constraints, &usable_constraint_refs, &rhs_table_mask)?;
+            let best_output = match best_adjusted_output {
+                Some(best_output) => best_output,
+                None => residual_selectivity(
+                    rhs_constraints,
+                    &best_choice.constraint_refs,
+                    &rhs_table_mask,
+                )?,
+            };
+            if adjusted_output < best_output - 1e-12 {
+                Some(adjusted_output)
+            } else {
+                best_adjusted_output = Some(best_output);
+                continue;
+            }
+        };
+        best_cost = cost;
+        best_is_ordered = is_index_ordered;
+        *best_choice = ChosenBtreeCandidate {
+            iter_dir,
+            index: candidate.index.clone(),
+            constraint_refs: std::mem::take(&mut usable_constraint_refs),
+            base_row_count: candidate_base_row_count,
+            cost,
+        };
     }
 
     // `best_choice` starts as a table scan even when INDEXED BY removed that choice.
-    // Do not return that placeholder if all forced candidates were rejected.
-    Ok(has_valid_candidate.then_some(best_choice))
+    // Do not use that placeholder if all forced candidates were rejected.
+    Ok(has_valid_candidate)
+}
+
+/// Residual filter output adjustment (mirrors SQLite's whereLoopOutputAdjust).
+///
+/// When two indexes have the same seek cost, the one whose seek
+/// prerequisites already cover more residual WHERE constraints will
+/// produce fewer output rows (because those residual filters can be
+/// accounted for). This breaks ties correctly: a join-driven seek
+/// like fromId=e1.toId (prereqs={e1}) can claim credit for the
+/// constant residual label='requires', but a constant seek like
+/// label='requires' (prereqs={}) cannot claim credit for the
+/// join-dependent residual fromId=e1.toId.
+fn residual_selectivity(
+    rhs_constraints: &TableConstraints,
+    usable_constraint_refs: &[RangeConstraintRef],
+    rhs_table_mask: &TableMask,
+) -> Result<f64> {
+    // Tables whose constraints this loop can account for: the loop's own
+    // prerequisite tables plus the current table itself. One pass over the
+    // refs also collects which constraint positions the index seek consumes.
+    let mut allowed_mask = rhs_table_mask.try_clone()?;
+    let mut consumed: SmallVec<[usize; 8]> = SmallVec::new();
+    for ucref in usable_constraint_refs {
+        for idx in [
+            ucref.eq.as_ref().map(|e| e.constraint_pos),
+            ucref.lower_bound,
+            ucref.upper_bound,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            allowed_mask.union_with(&rhs_constraints.constraints[idx].lhs_mask)?;
+            consumed.push(idx);
+        }
+    }
+
+    // Multiply selectivities of residual constraints whose prerequisites
+    // are within the allowed mask (i.e. already satisfied by this loop).
+    // The tests of the constraint's own fields come first, because they are
+    // cheaper than the tests of the consumed positions and the masks.
+    Ok(rhs_constraints
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            c.usable
+                && c.outer_join_compatible
+                && matches!(
+                    c.operator,
+                    ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::Greater)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::GreaterEquals)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::Less)
+                        | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals)
+                )
+                && !consumed.contains(i)
+                && allowed_mask.contains_all_set_bits_of(&c.lhs_mask)
+        })
+        .map(|(_, c)| c.selectivity)
+        .product())
 }
 
 fn consumed_where_terms_from_constraint_refs(
@@ -515,8 +592,9 @@ fn consume_partial_index_predicate_terms(
     index: &Index,
     rhs_table: &JoinedTable,
     where_clause: &[WhereTerm],
+    resolver: &Resolver,
 ) -> Result<()> {
-    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause)
+    let predicate_terms = partial_index_predicate_terms(index, rhs_table, where_clause, resolver)
         .expect("selected partial index predicate must be implied by query");
     for term_idx in predicate_terms {
         consumed.set(term_idx)?;
@@ -569,7 +647,11 @@ pub(super) fn choose_best_in_seek_candidate(
             .and_then(|idx| idx.columns.first().map(|c| c.pos_in_table));
 
         let rowid_only = matches!(read_mode, BranchReadMode::RowIdOnly);
-        let index_info = match candidate.index.as_ref() {
+        // Most candidates have no IN constraint on their first column, so the
+        // index info is made only for the first constraint that can drive
+        // the seek of the candidate.
+        let mut index_info = None;
+        let make_index_info = || match candidate.index.as_ref() {
             Some(index) => IndexInfo {
                 unique: index.unique,
                 covering: rowid_only || rhs_table.index_is_covering(index),
@@ -640,6 +722,7 @@ pub(super) fn choose_best_in_seek_candidate(
                 }
             }
 
+            let index_info = *index_info.get_or_insert_with(make_index_info);
             let rows_per_seek = if (index_info.unique && index_info.column_count == 1)
                 || candidate.index.is_none()
             {
@@ -815,8 +898,11 @@ pub fn find_best_access_method_for_join_order<'a>(
             multi_index_work,
         ),
         Table::Virtual(vtab) => find_best_access_method_for_vtab(
+            rhs_table,
             vtab,
             &rhs_constraints.constraints,
+            where_clause,
+            lhs_mask,
             join_order,
             input_cardinality,
             base_row_count,
@@ -875,7 +961,8 @@ fn find_best_access_method_for_btree<'a>(
     multi_index_work: Option<&MultiIndexTableWork<'a>>,
 ) -> Result<Option<AccessMethod>> {
     let rhs_table_idx = join_order.last().unwrap().original_idx;
-    let Some(best) = choose_best_btree_candidate(
+    let mut best = ChosenBtreeCandidate::table_scan(base_row_count);
+    if !choose_best_btree_candidate(
         rhs_table,
         rhs_constraints,
         lhs_mask,
@@ -887,10 +974,11 @@ fn find_best_access_method_for_btree<'a>(
         input_cardinality,
         base_row_count,
         params,
-    )?
-    else {
+        resolver,
+        &mut best,
+    )? {
         return Ok(None);
-    };
+    }
 
     let access_base_row_count = best.base_row_count;
     let estimated_rows_per_outer_row = if best.constraint_refs.is_empty() {
@@ -937,6 +1025,7 @@ fn find_best_access_method_for_btree<'a>(
             index,
             rhs_table,
             where_clause,
+            resolver,
         )?;
     }
     let mut best_access_method = AccessMethod {
@@ -947,7 +1036,16 @@ fn find_best_access_method_for_btree<'a>(
             iter_dir: best.iter_dir,
             index: best.index,
             build_index: false,
-            constraint_refs: best.constraint_refs.into_vec(),
+            // For refs that the `SmallVec` keeps inline, `into_vec` moves the
+            // `SmallVec` into an iterator and collects the refs one at a time
+            // into a `Vec` with space for four. A copy of the slice allocates
+            // only space for the refs. Spilled refs already have a heap
+            // buffer, which `into_vec` keeps.
+            constraint_refs: if best.constraint_refs.spilled() {
+                best.constraint_refs.into_vec()
+            } else {
+                best.constraint_refs.to_vec()
+            },
         },
     };
     let mut best_cost_with_filters =
@@ -1067,6 +1165,7 @@ fn find_best_access_method_for_btree<'a>(
                         index,
                         rhs_table,
                         where_clause,
+                        resolver,
                     )?;
                 }
             }
@@ -1088,22 +1187,24 @@ fn find_best_access_method_for_btree<'a>(
             return Ok(Some(best_access_method));
         }
 
-        if let Some(multi_idx_method) = consider_multi_index_union(
+        let multi_index_search = MultiIndexSearch {
             rhs_table,
+            lhs_mask,
             where_clause,
-            available_indexes,
             table_references,
+            available_indexes,
             subqueries,
             schema,
+            analyze_stats,
+            params,
+            resolver,
             input_cardinality,
             base_row_count,
-            params,
-            best_cost_with_filters,
-            lhs_mask,
-            analyze_stats,
-            resolver,
-            multi_index_work,
-        )? {
+            work: multi_index_work,
+        };
+        if let Some(multi_idx_method) =
+            multi_index_search.consider_multi_index_union(best_cost_with_filters)?
+        {
             replace_if_cheaper(
                 &mut best_access_method,
                 &mut best_cost_with_filters,
@@ -1117,22 +1218,9 @@ fn find_best_access_method_for_btree<'a>(
         if !has_two_local_constraint_terms(rhs_constraints, where_clause) {
             return Ok(Some(best_access_method));
         }
-        if let Some(multi_idx_and_method) = consider_multi_index_intersection(
-            rhs_table,
-            where_clause,
-            available_indexes,
-            table_references,
-            subqueries,
-            schema,
-            input_cardinality,
-            base_row_count,
-            params,
-            best_cost_with_filters,
-            lhs_mask,
-            analyze_stats,
-            resolver,
-            multi_index_work,
-        )? {
+        if let Some(multi_idx_and_method) =
+            multi_index_search.consider_multi_index_intersection(best_cost_with_filters)?
+        {
             replace_if_cheaper(
                 &mut best_access_method,
                 &mut best_cost_with_filters,
@@ -1165,14 +1253,62 @@ fn has_two_local_constraint_terms(
     false
 }
 
+/// Whether an argument of this table function reads a table that is not joined before it.
+fn table_function_argument_reads_a_later_table(
+    table_function: &JoinedTable,
+    constraints: &[Constraint],
+    where_clause: &[WhereTerm],
+    lhs_mask: &TableMask,
+    join_order: &[JoinOrderMember],
+) -> bool {
+    let own_index = join_order
+        .iter()
+        .find(|member| member.table_id == table_function.internal_id)
+        .map(|member| member.original_idx);
+    constraints.iter().any(|constraint| {
+        let term = &where_clause[constraint.where_clause_pos.0];
+        if term.origin.table_function_table() != Some(table_function.internal_id) {
+            return false;
+        }
+        let mut read = constraint.lhs_mask.clone();
+        if let Some(own_index) = own_index {
+            read.clear(own_index);
+        }
+        !lhs_mask.contains_all_set_bits_of(&read)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn find_best_access_method_for_vtab(
+    table: &JoinedTable,
     vtab: &VirtualTable,
     constraints: &[Constraint],
+    where_clause: &[WhereTerm],
+    lhs_mask: &TableMask,
     join_order: &[JoinOrderMember],
     input_cardinality: f64,
     base_row_count: RowCountEstimate,
     params: &CostModelParams,
 ) -> Result<Option<AccessMethod>> {
+    debug_assert!(
+        where_clause
+            .iter()
+            .enumerate()
+            .filter(|(_, term)| term.origin.table_function_table() == Some(table.internal_id))
+            .all(|(pos, _)| constraints
+                .iter()
+                .any(|constraint| constraint.where_clause_pos.0 == pos)),
+        "every argument of a table function must be one of its constraints"
+    );
+    if table_function_argument_reads_a_later_table(
+        table,
+        constraints,
+        where_clause,
+        lhs_mask,
+        join_order,
+    ) {
+        return Ok(None);
+    }
     let vtab_constraints = convert_to_vtab_constraint(constraints, join_order)?;
 
     // TODO: get proper order_by information to pass to the vtab.
@@ -1222,12 +1358,12 @@ fn find_best_access_method_for_vtab(
                 ),
                 estimated_rows_per_outer_row,
                 consumed_where_terms,
-                params: AccessMethodParams::VirtualTable {
+                params: AccessMethodParams::VirtualTable(Box::new(VirtualTableAccess {
                     idx_num: index_info.idx_num,
                     idx_str: index_info.idx_str,
                     constraints: vtab_constraints,
                     constraint_usages: index_info.constraint_usages,
-                },
+                })),
             }))
         }
         Err(ResultCode::ConstraintViolation) => Ok(None),
@@ -1435,8 +1571,8 @@ pub fn try_hash_join_access_method(
         }),
     );
     tracing::debug!(
-        build_table = build_table.table.get_name(),
-        probe_table = probe_table.table.get_name(),
+        build_table = build_table.table.name(),
+        probe_table = probe_table.table.name(),
         join_key_count = join_keys.len(),
         "hash-join equi-join keys"
     );
@@ -1703,14 +1839,18 @@ fn hash_keys_cover_unique_build_key(
             ast::Expr::Column {
                 table,
                 is_rowid_alias,
-                ..
+                database: _database,
+                column: _column,
             } if *table == build_table.internal_id => {
                 if *is_rowid_alias {
                     return true;
                 }
                 join_key_indices.push(join_key.where_clause_idx);
             }
-            ast::Expr::RowId { table, .. } if *table == build_table.internal_id => return true,
+            ast::Expr::RowId {
+                table,
+                database: _database,
+            } if *table == build_table.internal_id => return true,
             _ => {}
         }
     }
@@ -1993,7 +2133,7 @@ fn find_best_access_method_for_subquery(
     let has_search_constraints = !usable_constraint_refs.is_empty();
     if !has_search_constraints {
         tracing::trace!(
-            table = rhs_table.table.get_name(),
+            table = rhs_table.table.name(),
             cost = ?scan_cost,
             "using coroutine subquery access because no usable seek constraints remain"
         );
@@ -2014,6 +2154,7 @@ fn find_best_access_method_for_subquery(
             rhs_table,
             &ephemeral_index,
             &usable_constraint_refs,
+            &rhs_constraints.constraints,
             maybe_order_target,
             schema,
             base_row_count,
@@ -2172,13 +2313,14 @@ fn materialized_subquery_ephemeral_index(
     Ok(Arc::new(Index {
         // Match the runtime autoindex naming so EQP and bytecode make it clear
         // that this is a synthetic probe/index-on-temp-table path.
-        name: format!("ephemeral_subquery_{}", rhs_table.internal_id),
+        name: Ident::new(format!("ephemeral_subquery_{}", rhs_table.internal_id)),
         columns: index_columns,
         unique: false,
         ephemeral: true,
         table_name: subquery.name.clone(),
         root_page: 0,
         where_clause: None,
+        prefilter: None,
         has_rowid: true,
         index_method: None,
         on_conflict: None,
@@ -2191,10 +2333,12 @@ fn materialized_subquery_ephemeral_index(
 ///
 /// The returned bonus is the estimated sorter work avoided by getting rows in
 /// the right order directly from the temporary index.
+#[allow(clippy::too_many_arguments)]
 fn materialized_subquery_order_properties(
     rhs_table: &JoinedTable,
     index: &Arc<Index>,
     constraint_refs: &[RangeConstraintRef],
+    constraints: &[Constraint],
     maybe_order_target: Option<&OrderTarget>,
     schema: &Schema,
     base_row_count: RowCountEstimate,
@@ -2211,10 +2355,10 @@ fn materialized_subquery_order_properties(
         IterationDirection::Forwards,
         Some(index.as_ref()),
         constraint_refs,
+        constraints,
         order_target,
         0,
         schema,
-        EqualityPrefixScope::AnyEquality,
     )
     .consumed
         == order_target.columns.len();
@@ -2223,10 +2367,10 @@ fn materialized_subquery_order_properties(
         IterationDirection::Backwards,
         Some(index.as_ref()),
         constraint_refs,
+        constraints,
         order_target,
         0,
         schema,
-        EqualityPrefixScope::AnyEquality,
     )
     .consumed
         == order_target.columns.len();
@@ -2245,4 +2389,17 @@ fn materialized_subquery_order_properties(
         true,
         order_bonus,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AccessMethod;
+
+    /// The join order search moves access methods by value many times. On
+    /// x86-64 the compiler copies a value of up to 128 bytes with inline
+    /// loads and stores, and calls memcpy for a larger one.
+    #[test]
+    fn access_method_stays_small() {
+        assert!(std::mem::size_of::<AccessMethod>() <= 128);
+    }
 }

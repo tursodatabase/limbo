@@ -17,10 +17,12 @@ pub(crate) mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
+pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
 pub(crate) mod expression_index;
 pub(crate) mod fkeys;
+pub(crate) mod foreign_key_check;
 pub(crate) mod group_by;
 pub(crate) mod index;
 pub(crate) mod insert;
@@ -52,10 +54,13 @@ mod values;
 pub(crate) mod view;
 mod window;
 
+use crate::alloc::{DynBox, StatementAllocationSite, TursoBoxExt};
+use crate::ast;
 use crate::schema::Schema;
 use crate::storage::pager::Pager;
 use crate::sync::Arc;
-use crate::translate::delete::translate_delete;
+use crate::translate::delete::plan_delete;
+use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::WalkControl;
 use crate::util::walk_stmt_expressions;
@@ -71,8 +76,7 @@ use schema::{translate_create_table, translate_create_virtual_table, translate_d
 use select::translate_select;
 use tracing::{instrument, Level};
 use transaction::{translate_tx_begin, translate_tx_commit};
-use turso_parser::ast;
-use update::translate_update;
+use update::plan_update;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 #[allow(clippy::too_many_arguments)]
@@ -99,13 +103,15 @@ pub fn translate(
     } else {
         connection.get_capture_data_changes_info().clone()
     };
-    // Boxed so the ~800 B builder sits on the heap instead of the prepare frame.
-    let mut program = Box::new(ProgramBuilder::new(
-        query_mode,
-        capture_data_changes_info,
-        // These options will be extended whithin each translate program
-        ProgramBuilderOpts::new(1, 32, 2),
-    ));
+    let mut program =
+        new_program_builder(&connection, StatementAllocationSite::ProgramBuilder, || {
+            ProgramBuilder::new(
+                query_mode,
+                capture_data_changes_info,
+                // These options will be extended whithin each translate program
+                ProgramBuilderOpts::new(1, 32, 2),
+            )
+        })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
     program.flags.set_reads_stored_values(matches!(
         origin,
@@ -122,12 +128,7 @@ pub fn translate(
     // invariant as unmarked schema rows. They look names up in every
     // database, like SQLite does, whatever the connection's search path
     // says.
-    let is_engine_statement = matches!(
-        origin,
-        crate::statement::StatementOrigin::InternalHelper
-            | crate::statement::StatementOrigin::EngineMetadataRead
-            | crate::statement::StatementOrigin::EngineSchemaWrite
-    );
+    let is_engine_statement = origin.is_engine();
     let search_path = if is_engine_statement {
         None
     } else {
@@ -157,8 +158,10 @@ pub fn translate(
         },
         search_path.as_deref(),
         row_security_role,
+        origin,
     );
     resolver.automatic_index = connection.automatic_index();
+    resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
 
@@ -192,20 +195,69 @@ pub fn translate(
                 &mut program,
             )?;
         }
-        stmt => translate_inner(stmt, &mut resolver, &mut program, &connection, input)?,
+        stmt => translate_inner(
+            Box::new(stmt),
+            &mut resolver,
+            &mut program,
+            &connection,
+            input,
+        )?,
     };
 
     program.epilogue(schema);
 
-    program.build(&connection, change_cnt_on, input)
+    build_program(program, &connection, change_cnt_on, input)
+}
+
+/// Makes a program builder with `new`, in memory from the statement allocator
+/// of the database. The allocation is at `site`. Rust makes the builder on the
+/// stack and then copies it into the box. This function is not inlined, so
+/// that the builder is in the stack frame of this function, and not in the
+/// frame of its caller.
+#[inline(never)]
+pub(crate) fn new_program_builder(
+    connection: &Connection,
+    site: StatementAllocationSite,
+    new: impl FnOnce() -> ProgramBuilder,
+) -> Result<DynBox<ProgramBuilder>> {
+    let builder = new();
+    let alloc = connection.db.allocators.statement.clone();
+    #[cfg(feature = "allocation_metric")]
+    let _site_guard = crate::alloc::enter_allocation_site(site);
+    #[cfg(not(feature = "allocation_metric"))]
+    let _ = site;
+    Ok(DynBox::try_new_in(builder, alloc)?)
+}
+
+/// Builds the program of a builder in memory from the statement allocator.
+/// [ProgramBuilder::build] takes the builder as a value, so the builder leaves
+/// its box here. This function is not inlined, so that the builder is in the
+/// stack frame of this function, and not in the frame of its caller. The
+/// compilation of nested triggers recurses one time for each level, so the
+/// builder must not be in the frame of the code that recurses.
+#[inline(never)]
+pub(crate) fn build_program(
+    builder: DynBox<ProgramBuilder>,
+    connection: &Arc<Connection>,
+    change_cnt_on: bool,
+    input: &str,
+) -> Result<Program> {
+    TursoBoxExt::into_inner(builder).build(connection, change_cnt_on, input)
 }
 
 // TODO: for now leaving the return value as a Program. But ideally to support nested parsing of arbitraty
 // statements, we would have to return a program builder instead
 /// Translate SQL statement into bytecode program.
+///
+/// A trigger body and a foreign key action are nested programs. Their
+/// compilation recurses through this function one time for each level of nested
+/// triggers or foreign key actions, up to the trigger depth limit, and each level
+/// uses stack. Thus, the functions on this recursive path keep their large values
+/// in a [Box], or in functions that are not inlined. The statement is in a [Box]
+/// for the same reason.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
 pub fn translate_inner(
-    stmt: ast::Stmt,
+    stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
@@ -224,16 +276,23 @@ pub fn translate_inner(
     result
 }
 
+/// Translates one statement for [translate_inner], its only caller. The
+/// compilation of nested triggers and foreign key actions recurses through
+/// [translate_inner] one time for each level. This function is always
+/// inlined: in some builds, LLVM did not inline it, and the two frames
+/// together were more than twice as large as the one frame.
+#[inline(always)]
 fn translate_statement(
-    stmt: ast::Stmt,
+    mut stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
 ) -> Result<()> {
     let is_write = matches!(
-        stmt,
+        *stmt,
         ast::Stmt::AlterTable { .. }
+            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::CreateIndex { .. }
             | ast::Stmt::CreateTable { .. }
@@ -244,6 +303,7 @@ fn translate_statement(
             | ast::Stmt::CreateType { .. }
             | ast::Stmt::CreateDomain { .. }
             | ast::Stmt::CreateRole { .. }
+            | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
@@ -263,7 +323,7 @@ fn translate_statement(
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }
     );
-    let is_vacuum = matches!(stmt, ast::Stmt::Vacuum { .. });
+    let is_vacuum = matches!(*stmt, ast::Stmt::Vacuum { .. });
 
     if is_vacuum && connection.get_query_only() {
         bail_parse_error!("Cannot execute VACUUM in query_only mode")
@@ -273,9 +333,9 @@ fn translate_statement(
         bail_parse_error!("Cannot execute write statement in query_only mode")
     }
 
-    let is_select = matches!(stmt, ast::Stmt::Select { .. });
+    let is_select = matches!(*stmt, ast::Stmt::Select { .. });
     let is_dml = matches!(
-        stmt,
+        *stmt,
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
     );
 
@@ -286,23 +346,290 @@ fn translate_statement(
         && !connection.is_nested_stmt()
         && !program.flags.is_subprogram()
     {
-        match &stmt {
-            ast::Stmt::Insert { .. } => Some("rows inserted"),
-            ast::Stmt::Update { .. } => Some("rows updated"),
-            ast::Stmt::Delete { .. } => Some("rows deleted"),
+        match &*stmt {
+            ast::Stmt::Insert {
+                with: _with,
+                or_conflict: _or_conflict,
+                tbl_name: _tbl_name,
+                columns: _columns,
+                body: _body,
+                returning: _returning,
+                overriding_system_value: _overriding_system_value,
+            } => Some("rows inserted"),
+            ast::Stmt::Update(_) => Some("rows updated"),
+            ast::Stmt::Delete {
+                with: _with,
+                tbl_name: _tbl_name,
+                indexed: _indexed,
+                where_clause: _where_clause,
+                returning: _returning,
+                truncate: _truncate,
+            } => Some("rows deleted"),
             _ => None,
         }
     } else {
         None
     };
 
-    let mut stmt = stmt;
     let bound_sequence_names = resolver.catalog.dialect.binds_names_at_create()
         && sequence::bind_sequence_names_in_stored_expressions(&mut stmt, resolver)?;
+    if resolver.catalog.dialect.binds_names_at_create() {
+        if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
+            view::bind_table_names(select, resolver);
+        }
+    }
 
-    match stmt {
+    // The compilation of nested triggers and foreign key actions recurses
+    // through this function one time for each level, with a DELETE, INSERT,
+    // UPDATE or SELECT. Each kind of statement is translated in a function
+    // that is not inlined, so that the values of the other kinds are not in
+    // the stack frame of this function.
+    match &*stmt {
+        ast::Stmt::Delete {
+            with: _with,
+            tbl_name: _tbl_name,
+            indexed: _indexed,
+            where_clause: _where_clause,
+            returning: _returning,
+            truncate: _truncate,
+        } => translate_delete_statement(stmt, resolver, program, connection)?,
+        ast::Stmt::Insert {
+            with: _with,
+            or_conflict: _or_conflict,
+            tbl_name: _tbl_name,
+            columns: _columns,
+            body: _body,
+            returning: _returning,
+            overriding_system_value: _overriding_system_value,
+        } => translate_insert_statement(stmt, resolver, program, connection)?,
+        ast::Stmt::Update(_) => translate_update_statement(stmt, resolver, program, connection)?,
+        ast::Stmt::Select(_) => translate_select_statement(stmt, resolver, program, connection)?,
+        _ => translate_other_statement(
+            stmt,
+            resolver,
+            program,
+            connection,
+            input,
+            bound_sequence_names,
+        )?,
+    };
+
+    if is_write {
+        if is_dml {
+            // DML translators register their actual write database. Keep a
+            // main read transaction to coordinate connection-level autocommit,
+            // without upgrading an unrelated main snapshot for attached-only
+            // writes.
+            program.begin_read_operation()?;
+        } else {
+            program.begin_write_operation()?;
+        }
+    }
+
+    // Indicate read operations so that in the epilogue we can emit the correct type of transaction
+    if is_select && !program.table_references.is_empty() {
+        program.begin_read_operation()?;
+    }
+
+    // A statement with RETURNING already produces rows, so it never also returns
+    // a count row (same as SQLite).
+    if let Some(column_name) = count_changes_column {
+        if program.result_columns.is_empty() {
+            let reg = program.alloc_register();
+            program.emit_insn(crate::vdbe::insn::Insn::ChangeCount { dest: reg });
+            program.emit_result_row(reg, 1);
+            program.add_pragma_result_column(column_name.to_string());
+        }
+    }
+
+    if connection.experimental_custom_types_enabled() {
+        program.result_column_types = result_column_types::result_column_types(
+            &program.result_columns,
+            &program.table_references,
+            resolver,
+        );
+    }
+
+    // After translation so that name resolution errors come first, as in
+    // PostgreSQL, which rejects read-only violations when the command starts
+    // executing.
+    if is_write
+        && connection.is_tx_read_only()
+        && matches!(program.get_query_mode(), QueryMode::Normal)
+    {
+        return Err(crate::LimboError::ReadOnly);
+    }
+
+    Ok(())
+}
+
+/// Translates a DELETE for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of a DELETE.
+#[inline(never)]
+fn translate_delete_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let plan = plan_delete_statement(stmt, resolver, program, connection)?;
+    emit_program(connection, resolver, program, plan)
+}
+
+/// Plans a DELETE for [translate_delete_statement]. This function is not
+/// inlined, so that the values of the planning are not in the stack frame of
+/// [translate_delete_statement], which is on the recursive path of nested
+/// programs (see [translate_inner]).
+#[inline(never)]
+fn plan_delete_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<plan::Plan> {
+    let ast::Stmt::Delete {
+        tbl_name,
+        where_clause,
+        returning,
+        indexed,
+        with,
+        truncate,
+    } = *stmt
+    else {
+        unreachable!("plan_delete_statement plans a DELETE")
+    };
+    if where_clause.is_none() && connection.get_dml_require_where() {
+        bail_parse_error!(
+            "DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
+        );
+    }
+    plan_delete(
+        &tbl_name,
+        resolver,
+        where_clause,
+        returning,
+        indexed,
+        with,
+        truncate,
+        program,
+        connection,
+    )
+}
+
+/// Translates an INSERT for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of an INSERT.
+#[inline(never)]
+fn translate_insert_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let ast::Stmt::Insert {
+        with,
+        or_conflict,
+        tbl_name,
+        columns,
+        body,
+        returning,
+        overriding_system_value,
+    } = *stmt
+    else {
+        unreachable!("translate_insert_statement translates an INSERT")
+    };
+    translate_insert(
+        resolver,
+        or_conflict,
+        tbl_name,
+        columns,
+        body,
+        returning,
+        with,
+        overriding_system_value,
+        program,
+        connection,
+    )
+}
+
+/// Translates an UPDATE for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of an UPDATE.
+#[inline(never)]
+fn translate_update_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let plan = plan_update_statement(stmt, resolver, program, connection)?;
+    emit_program(connection, resolver, program, plan)
+}
+
+/// Plans an UPDATE for [translate_update_statement]. This function is not
+/// inlined, so that the values of the planning are not in the stack frame of
+/// [translate_update_statement], which is on the recursive path of nested
+/// programs (see [translate_inner]).
+#[inline(never)]
+fn plan_update_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<plan::Plan> {
+    let ast::Stmt::Update(update) = *stmt else {
+        unreachable!("plan_update_statement plans an UPDATE")
+    };
+    if update.where_clause.is_none() && connection.get_dml_require_where() {
+        bail_parse_error!(
+            "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
+        );
+    }
+    plan_update(update, resolver, program, connection)
+}
+
+/// Translates a SELECT for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of a SELECT.
+#[inline(never)]
+fn translate_select_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let ast::Stmt::Select(select) = *stmt else {
+        unreachable!("translate_select_statement translates a SELECT")
+    };
+    translate_select(
+        select,
+        resolver,
+        program,
+        plan::QueryDestination::ResultRows,
+        connection,
+    )?;
+    Ok(())
+}
+
+/// Translates the statements that are not a DELETE, an INSERT, an UPDATE or
+/// a SELECT, for [translate_statement]. This function is not inlined, so that
+/// the values of these statements are not in the stack frame of
+/// [translate_statement].
+#[inline(never)]
+fn translate_other_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    input: &str,
+    bound_sequence_names: bool,
+) -> Result<()> {
+    match *stmt {
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input)?;
+        }
+        ast::Stmt::AlterType { type_name, body } => {
+            if !connection.experimental_custom_types_enabled() {
+                bail_parse_error!("Custom types are not supported in SQLite mode");
+            }
+            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
         }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
@@ -324,7 +651,7 @@ fn translate_statement(
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
         ast::Stmt::CreateIndex { .. } => {
-            translate_create_index(program, connection, resolver, stmt)?;
+            translate_create_index(program, connection, resolver, *stmt)?;
         }
         ast::Stmt::CreateTable {
             temporary,
@@ -399,31 +726,6 @@ fn translate_statement(
         ast::Stmt::CreateVirtualTable(vtab) => {
             translate_create_virtual_table(vtab, resolver, program, connection)?
         }
-        ast::Stmt::Delete {
-            tbl_name,
-            where_clause,
-            returning,
-            indexed,
-            with,
-            truncate,
-        } => {
-            if where_clause.is_none() && connection.get_dml_require_where() {
-                bail_parse_error!(
-                    "DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
-                );
-            }
-            translate_delete(
-                &tbl_name,
-                resolver,
-                where_clause,
-                returning,
-                indexed,
-                with,
-                truncate,
-                program,
-                connection,
-            )?
-        }
         ast::Stmt::Detach { name } => {
             crate::attach::translate_detach(&name, resolver, program, connection.clone())?
         }
@@ -438,13 +740,22 @@ fn translate_statement(
         ast::Stmt::DropTrigger {
             if_exists,
             trigger_name,
-        } => trigger::translate_drop_trigger(resolver, &trigger_name, if_exists, program)?,
+        } => trigger::translate_drop_trigger(
+            resolver,
+            &trigger_name,
+            if_exists,
+            connection,
+            program,
+        )?,
         ast::Stmt::DropView {
             if_exists,
             view_name,
         } => view::translate_drop_view(resolver, &view_name, if_exists, connection, program)?,
         ast::Stmt::CreateRole { role_name, options } => {
             roles::translate_create_role(role_name, options, resolver, program, connection)?
+        }
+        ast::Stmt::DropRole { if_exists, roles } => {
+            roles::translate_drop_role(if_exists, roles, resolver, program, connection)?
         }
         ast::Stmt::Grant(grant) => roles::translate_grant(&grant, resolver, program, connection)?,
         ast::Stmt::CreateType {
@@ -453,9 +764,16 @@ fn translate_statement(
             body,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
-            schema::translate_create_type(&type_name, &body, if_not_exists, resolver, program)?
+            schema::translate_create_type(
+                &type_name,
+                &body,
+                if_not_exists,
+                resolver,
+                connection,
+                program,
+            )?
         }
         ast::Stmt::CreateDomain {
             if_not_exists,
@@ -466,7 +784,7 @@ fn translate_statement(
             constraints,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_create_domain(
                 &domain_name,
@@ -476,6 +794,7 @@ fn translate_statement(
                 default,
                 if_not_exists,
                 resolver,
+                connection,
                 program,
             )?
         }
@@ -484,18 +803,27 @@ fn translate_statement(
             type_name,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
-            schema::translate_drop_type(&type_name, if_exists, false, resolver, program)?
+            schema::translate_drop_type(
+                &type_name, if_exists, false, resolver, connection, program,
+            )?
         }
         ast::Stmt::DropDomain {
             if_exists,
             domain_name,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
-            schema::translate_drop_type(&domain_name, if_exists, true, resolver, program)?
+            schema::translate_drop_type(
+                &domain_name,
+                if_exists,
+                true,
+                resolver,
+                connection,
+                program,
+            )?
         }
         ast::Stmt::Pragma { .. } => {
             bail_parse_error!("PRAGMA statement cannot be evaluated in a nested context")
@@ -510,49 +838,12 @@ fn translate_statement(
             savepoint_name,
         } => translate_rollback(program, tx_name, savepoint_name)?,
         ast::Stmt::Savepoint { name } => translate_savepoint(program, name)?,
-        ast::Stmt::Select(select) => {
-            translate_select(
-                select,
-                resolver,
-                program,
-                plan::QueryDestination::ResultRows,
-                connection,
-            )?;
-        }
-        ast::Stmt::Update(update) => {
-            if update.where_clause.is_none() && connection.get_dml_require_where() {
-                bail_parse_error!(
-                    "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
-                );
-            }
-            translate_update(update, resolver, program, connection)?
-        }
         ast::Stmt::Vacuum { name, into } => vacuum::translate_vacuum(
             program,
             resolver,
             name.as_ref(),
             into.as_deref(),
             connection.clone(),
-        )?,
-        ast::Stmt::Insert {
-            with,
-            or_conflict,
-            tbl_name,
-            columns,
-            body,
-            returning,
-            overriding_system_value,
-        } => translate_insert(
-            resolver,
-            or_conflict,
-            tbl_name,
-            columns,
-            body,
-            returning,
-            with,
-            overriding_system_value,
-            program,
-            connection,
         )?,
         ast::Stmt::CreateSequence {
             if_not_exists,
@@ -592,10 +883,10 @@ fn translate_statement(
             )?;
         }
         ast::Stmt::CreateSchema { name } => {
-            schema::translate_create_schema(&name, resolver, program)?;
+            schema::translate_create_schema(&name, resolver, connection, program)?;
         }
         ast::Stmt::DropSchema { name } => {
-            schema::translate_drop_schema(&name, resolver, program)?;
+            schema::translate_drop_schema(&name, resolver, connection, program)?;
         }
         ast::Stmt::CreatePolicy(policy) => {
             row_security::translate_create_policy(&policy, resolver, program, connection)?;
@@ -614,60 +905,20 @@ fn translate_statement(
                 connection,
             )?;
         }
+        ast::Stmt::Delete { .. }
+        | ast::Stmt::Insert { .. }
+        | ast::Stmt::Update(_)
+        | ast::Stmt::Select(_) => {
+            unreachable!("translate_statement translates DELETE, INSERT, UPDATE and SELECT")
+        }
     };
-
-    if is_write {
-        if is_dml {
-            // DML translators register their actual write database. Keep a
-            // main read transaction to coordinate connection-level autocommit,
-            // without upgrading an unrelated main snapshot for attached-only
-            // writes.
-            program.begin_read_operation()?;
-        } else {
-            program.begin_write_operation()?;
-        }
-    }
-
-    // Indicate read operations so that in the epilogue we can emit the correct type of transaction
-    if is_select && !program.table_references.is_empty() {
-        program.begin_read_operation()?;
-    }
-
-    // A statement with RETURNING already produces rows, so it never also returns
-    // a count row (same as SQLite).
-    if let Some(column_name) = count_changes_column {
-        if program.result_columns.is_empty() {
-            let reg = program.alloc_register();
-            program.emit_insn(crate::vdbe::insn::Insn::ChangeCount { dest: reg });
-            program.emit_result_row(reg, 1);
-            program.add_pragma_result_column(column_name.to_string());
-        }
-    }
-
-    if connection.experimental_custom_types_enabled() {
-        program.result_column_types = result_column_types::result_column_types(
-            &program.result_columns,
-            &program.table_references,
-            resolver,
-        );
-    }
-
-    // After translation so that name resolution errors come first, as in
-    // PostgreSQL, which rejects read-only violations when the command starts
-    // executing.
-    if is_write
-        && connection.is_tx_read_only()
-        && matches!(program.get_query_mode(), QueryMode::Normal)
-    {
-        return Err(crate::LimboError::ReadOnly);
-    }
-
     Ok(())
 }
 
 fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
     match stmt {
         ast::Stmt::AlterTable(_) => "alter_table",
+        ast::Stmt::AlterType { .. } => "alter_type",
         ast::Stmt::Analyze { .. } => "analyze",
         ast::Stmt::Attach { .. } => "attach",
         ast::Stmt::Begin { .. } => "begin",
@@ -681,6 +932,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateType { .. } => "create_type",
         ast::Stmt::CreateDomain { .. } => "create_domain",
         ast::Stmt::CreateRole { .. } => "create_role",
+        ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
@@ -697,7 +949,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Rollback { .. } => "rollback",
         ast::Stmt::Savepoint { .. } => "savepoint",
         ast::Stmt::Select { .. } => "select",
-        ast::Stmt::Update { .. } => "update",
+        ast::Stmt::Update(_) => "update",
         ast::Stmt::Vacuum { .. } => "vacuum",
         ast::Stmt::Optimize { .. } => "optimize",
         ast::Stmt::CreateSequence { .. } => "create_sequence",
@@ -714,30 +966,25 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
 mod tests {
     use super::*;
     use crate::alloc::TryClone;
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::io::MemoryIO;
     use crate::namespace::NamespaceId;
-    use crate::schema::{BTreeTable, Table, SQLITE_SEQUENCE_TABLE_NAME};
+    use crate::schema::{
+        BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Table, Type,
+        SQLITE_SEQUENCE_TABLE_NAME,
+    };
     use crate::security::roles::SessionRole;
     use crate::ConnectOpts;
     use crate::Database;
-    use crate::EngineDialect;
 
     #[test]
     fn view_expansion_restores_context_after_errors() {
         let mut program =
             ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
-        program.push_cte_being_defined("caller".into());
 
         let result = program.with_view_expansion(0, "v", |program| {
-            assert!(!program.is_cte_being_defined("caller"));
-            program.push_cte_being_defined("outer_view".into());
-
             // The same view name in another schema is not a circular reference.
-            program.with_view_expansion(1, "v", |program| {
-                assert!(!program.is_cte_being_defined("outer_view"));
-                Ok(())
-            })?;
-            assert!(program.is_cte_being_defined("outer_view"));
+            program.with_view_expansion(1, "v", |_| Ok(()))?;
 
             // An indirect circular reference must unwind both expansion scopes.
             program.with_view_expansion(0, "nested", |program| {
@@ -752,8 +999,6 @@ mod tests {
             matches!(result, Err(crate::LimboError::ParseError(ref message))
             if message == "view v is circularly defined")
         );
-        assert!(program.is_cte_being_defined("caller"));
-        assert!(!program.is_cte_being_defined("outer_view"));
 
         // Both names can be expanded again after the failed expansion.
         program
@@ -761,31 +1006,41 @@ mod tests {
                 program.with_view_expansion(0, "nested", |_| Ok(()))
             })
             .unwrap();
-        assert!(program.is_cte_being_defined("caller"));
     }
 
     /// Verify that REGEXP produces the correct error when no regexp function is registered.
     #[test]
     fn test_regexp_no_function_registered() {
-        let io = Arc::new(MemoryIO::new());
-        let db = Database::open_file(io, ":memory:", Arc::new(EngineDialect)).unwrap();
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let (db, conn) = open_database();
         let schema = db.schema.lock().clone();
         let pager = conn.pager.load().clone();
 
         // Use an empty SymbolTable so regexp() is not available.
         let empty_syms = SymbolTable::new();
-        let cmd = crate::dialect::parse_statement(&crate::EngineDialect, "SELECT 'x' REGEXP 'y'")
-            .transpose()
-            .unwrap()
-            .unwrap();
-        let stmt = match cmd {
-            ast::Cmd::Stmt(s) => s,
-            _ => panic!("expected statement"),
+        // SELECT 'x' REGEXP 'y'
+        let regexp = ast::Expr::Like {
+            lhs: Box::new(text("x")),
+            not: false,
+            op: ast::LikeOperator::Regexp,
+            rhs: Box::new(text("y")),
+            escape: None,
         };
-
+        let stmt = ast::Stmt::Select(ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::Expr(Box::new(regexp), None)],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![],
+                },
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        });
         let result = translate(
             &schema,
             stmt,
@@ -805,26 +1060,31 @@ mod tests {
 
     #[test]
     fn test_insert_autoincrement_with_malformed_sqlite_sequence_is_corrupt() {
-        let io = Arc::new(MemoryIO::new());
-        let db = Database::open_file(io, ":memory:", Arc::new(EngineDialect)).unwrap();
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
-            .unwrap();
-
+        let (db, conn) = open_database();
         let mut schema = db.schema.lock().as_ref().try_clone().unwrap();
-        let seq_root_page = schema
-            .get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
-            .expect("sqlite_sequence should exist after creating AUTOINCREMENT table")
-            .root_page;
-        let malformed_seq = BTreeTable::from_stored_sql(
-            &crate::EngineDialect,
-            "CREATE TABLE sqlite_sequence(name)",
-            seq_root_page,
-            false,
-        )
-        .expect("malformed sqlite_sequence SQL should parse");
+        schema
+            .add_btree_table(NamespaceId::ROOT, Arc::new(autoincrement_table_t()))
+            .unwrap();
+        // CREATE TABLE sqlite_sequence(name)
+        let malformed_seq = BTreeTable::new(
+            3,
+            SQLITE_SEQUENCE_TABLE_NAME.to_string(),
+            crate::alloc::vec![],
+            crate::alloc::vec![Column::new(
+                Some("name".to_string()),
+                String::new(),
+                None,
+                None,
+                Type::Null,
+                None,
+                ColDef::default(),
+            )],
+            BTreeCharacteristics::HAS_ROWID,
+            crate::alloc::vec![],
+            crate::alloc::vec![],
+            crate::alloc::vec![],
+            None,
+        );
         schema.insert_table(
             NamespaceId::ROOT,
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
@@ -834,19 +1094,9 @@ mod tests {
         let pager = conn.pager.load().clone();
         let syms = SymbolTable::new();
 
-        let cmd =
-            crate::dialect::parse_statement(&crate::EngineDialect, "INSERT INTO t(v) VALUES('x')")
-                .transpose()
-                .unwrap()
-                .unwrap();
-        let stmt = match cmd {
-            ast::Cmd::Stmt(s) => s,
-            _ => panic!("expected statement"),
-        };
-
         let err = translate(
             &schema,
-            stmt,
+            insert_into_t(),
             pager,
             conn,
             &syms,
@@ -868,33 +1118,21 @@ mod tests {
 
     #[test]
     fn test_insert_autoincrement_with_missing_sqlite_sequence_is_corrupt() {
-        let io = Arc::new(MemoryIO::new());
-        let db = Database::open_file(io, ":memory:", Arc::new(EngineDialect)).unwrap();
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
-            .unwrap();
-
+        let (db, conn) = open_database();
         let mut schema = db.schema.lock().as_ref().try_clone().unwrap();
-        schema.take_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME);
+        schema
+            .add_btree_table(NamespaceId::ROOT, Arc::new(autoincrement_table_t()))
+            .unwrap();
+        assert!(schema
+            .get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
+            .is_none());
 
         let pager = conn.pager.load().clone();
         let syms = SymbolTable::new();
 
-        let cmd =
-            crate::dialect::parse_statement(&crate::EngineDialect, "INSERT INTO t(v) VALUES('x')")
-                .transpose()
-                .unwrap()
-                .unwrap();
-        let stmt = match cmd {
-            ast::Cmd::Stmt(s) => s,
-            _ => panic!("expected statement"),
-        };
-
         let err = translate(
             &schema,
-            stmt,
+            insert_into_t(),
             pager,
             conn,
             &syms,
@@ -912,5 +1150,70 @@ mod tests {
             }
             other => panic!("expected LimboError::Corrupt, got: {other}"),
         }
+    }
+
+    fn open_database() -> (Arc<Database>, Arc<crate::Connection>) {
+        let io = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        (db, conn)
+    }
+
+    /// `CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`
+    fn autoincrement_table_t() -> BTreeTable {
+        let id = Column::new(
+            Some("id".to_string()),
+            "INTEGER".to_string(),
+            None,
+            None,
+            Type::Integer,
+            None,
+            ColDef {
+                flags: ColDefFlags::PrimaryKey | ColDefFlags::RowIdAlias,
+                ..Default::default()
+            },
+        );
+        let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
+        BTreeTable::new(
+            2,
+            "t".to_string(),
+            crate::alloc::vec![("id".to_string(), ast::SortOrder::Asc)],
+            crate::alloc::vec![id, v],
+            BTreeCharacteristics::HAS_ROWID | BTreeCharacteristics::HAS_AUTOINCREMENT,
+            crate::alloc::vec![],
+            crate::alloc::vec![],
+            crate::alloc::vec![],
+            None,
+        )
+    }
+
+    /// `INSERT INTO t(v) VALUES('x')`
+    fn insert_into_t() -> ast::Stmt {
+        ast::Stmt::Insert {
+            with: None,
+            or_conflict: None,
+            tbl_name: ast::QualifiedName::single(ast::Name::exact("t".to_string())),
+            columns: vec![ast::Name::exact("v".to_string())],
+            body: ast::InsertBody::Select(
+                ast::Select {
+                    with: None,
+                    body: ast::SelectBody {
+                        select: ast::OneSelect::Values(vec![vec![Box::new(text("x"))]]),
+                        compounds: vec![],
+                    },
+                    order_by: vec![],
+                    limit: None,
+                },
+                None,
+            ),
+            returning: vec![],
+            overriding_system_value: false,
+        }
+    }
+
+    fn text(value: &str) -> ast::Expr {
+        ast::Expr::Literal(ast::Literal::String(format!("'{value}'")))
     }
 }

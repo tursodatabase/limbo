@@ -1,6 +1,7 @@
 //! ATTACH and DETACH: open a database on the connection and give it a
 //! namespace, or remove both.
 
+use crate::ast::{Expr, Literal};
 use crate::function::{Func, ScalarFunc};
 #[cfg(feature = "fs")]
 use crate::io::{MemoryIO, IO};
@@ -23,7 +24,6 @@ use crate::{is_memory_like, DatabaseOpts, EncryptionKey, IOResult};
 use crate::{
     turso_assert, Connection, Database, LimboError, Pager, Result, MAIN_DB_ID, TEMP_DB_ID,
 };
-use turso_parser::ast::{Expr, Literal};
 
 /// Translate ATTACH statement
 pub fn translate_attach(
@@ -34,6 +34,7 @@ pub fn translate_attach(
     program: &mut ProgramBuilder,
     connection: Arc<Connection>,
 ) -> Result<()> {
+    connection.dialect_ref().checks().validate_attach()?;
     if !connection.experimental_attach_enabled() {
         return Err(crate::LimboError::ParseError(
             "ATTACH is an experimental feature. Enable with --experimental-attach flag".to_string(),
@@ -120,8 +121,8 @@ pub fn translate_attach(
     // Call sqlite_attach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 3, // Result register (not used but required)
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 3), // Result register (not used but required)
         func: crate::function::FuncCtx {
             func: Func::Scalar(ScalarFunc::Attach),
             arg_count: 3,
@@ -139,6 +140,7 @@ pub fn translate_detach(
     program: &mut ProgramBuilder,
     connection: Arc<Connection>,
 ) -> Result<()> {
+    connection.dialect_ref().checks().validate_attach()?;
     if !connection.experimental_attach_enabled() {
         return Err(crate::LimboError::ParseError(
             "DETACH is an experimental feature. Enable with --experimental-attach flag".to_string(),
@@ -183,8 +185,8 @@ pub fn translate_detach(
     // Call sqlite_detach function
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: arg_reg,
-        dest: arg_reg + 1, // Result register (not used but required)
+        start_reg: crate::vdbe::insn::to_u32(arg_reg),
+        dest: crate::vdbe::insn::to_u32(arg_reg + 1), // Result register (not used but required)
         func: crate::function::FuncCtx {
             func: Func::Scalar(ScalarFunc::Detach),
             arg_count: 1,
@@ -235,6 +237,15 @@ pub struct AttachDatabaseBootstrapState {
     encryption_key: Option<EncryptionKey>,
     bootstrap_conn: Option<Arc<Connection>>,
     bootstrap_st: crate::mvcc::database::BootstrapState,
+}
+
+#[cfg(feature = "fs")]
+impl Drop for AttachDatabaseState {
+    fn drop(&mut self) {
+        if let Self::Init(init) = self {
+            init.init_st.cancel();
+        }
+    }
 }
 
 impl Connection {
@@ -302,6 +313,15 @@ impl Connection {
         attached_db_pager: &Pager,
         reserved_space: Option<u8>,
     ) -> Result<()> {
+        if attached_db_pager.encryption_cipher() != crate::CipherMode::None {
+            let required = attached_db_pager.encryption_cipher().metadata_size() as u8;
+            if reserved_space.is_some_and(|space| space != required) {
+                return Err(LimboError::InvalidArgument(
+                    "encrypted attached database reserved bytes must match its cipher".into(),
+                ));
+            }
+            return attached_db_pager.set_initial_page_size(self.get_page_size());
+        }
         let target_page_size = self.get_page_size();
         let attached_min_reserved_space =
             Self::minimum_reserved_space_for_fresh_attach(attached_db_pager);
@@ -428,6 +448,7 @@ impl Connection {
         reserved_space: Option<u8>,
         state: &mut AttachDatabaseState,
     ) -> IOResultOr<()> {
+        self.dialect_ref().checks().validate_attach()?;
         loop {
             match state {
                 AttachDatabaseState::Start => {
@@ -473,12 +494,13 @@ impl Connection {
                         self.db.io.clone()
                     };
                     let main_db_flags = self.db.open_flags;
-                    let (db, encryption_opts) = Self::from_uri_attached(
+                    let (db, encryption_key) = Self::from_uri_attached(
                         path,
                         db_opts,
                         main_db_flags,
                         io,
                         self.db.dialect(),
+                        self.get_page_size(),
                     )?;
                     let attached_is_fresh = !db.initialized();
                     if !is_memory_db {
@@ -489,12 +511,6 @@ impl Connection {
                         &db,
                         attached_is_fresh,
                     )?;
-
-                    let encryption_key = if let Some(ref enc) = encryption_opts {
-                        Some(EncryptionKey::from_hex_string(&enc.hexkey)?)
-                    } else {
-                        None
-                    };
 
                     *state = AttachDatabaseState::Init(Box::new(AttachDatabaseInitState {
                         alias: alias.to_string(),
@@ -601,6 +617,15 @@ impl Connection {
                     };
                 }
                 AttachDatabaseState::Publish { alias, db, pager } => {
+                    // Another statement on this connection can attach the same
+                    // alias while this one waits for I/O after the check in
+                    // `Start`, so check again before publishing.
+                    if self.is_attached(alias) {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "database {alias} is already in use"
+                        ))
+                        .into());
+                    }
                     self.has_non_main_pagers.store(true, Ordering::Release);
                     let database_id = self
                         .attached_databases
@@ -622,6 +647,7 @@ impl Connection {
 
     // Detach a database by alias name
     pub(crate) fn detach_database(&self, alias: &str) -> Result<()> {
+        self.dialect_ref().checks().validate_attach()?;
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
