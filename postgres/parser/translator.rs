@@ -66,6 +66,10 @@ type RelationNameCheck = Box<dyn Fn(&str, &str) -> bool>;
 /// that is neither an aggregate nor a window function.
 type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
+/// Says whether the type with this name takes no modifier: its `typmodin` in
+/// `pg_type` is 0.
+type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
+
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
@@ -77,6 +81,8 @@ pub struct PostgreSQLTranslator {
     /// None when nothing is known about the functions, as when a table
     /// stored in the schema is translated again.
     is_scalar_function: Option<ScalarFunctionCheck>,
+    /// None when nothing is known about the types, as in tests.
+    type_takes_no_modifier: Option<TypeTakesNoModifierCheck>,
     /// Table name in scope while a generation expression is being translated.
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
@@ -111,6 +117,56 @@ impl PostgreSQLTranslator {
     ) -> Self {
         self.is_scalar_function = Some(Box::new(is_scalar));
         self
+    }
+
+    /// A translator that fails with 42601, as PostgreSQL does, when a type
+    /// that `takes_no_modifier(name)` says has no `typmodin` is written with a
+    /// modifier. For any other type, a modifier is refused as not supported.
+    pub fn with_type_modifier_check(
+        mut self,
+        takes_no_modifier: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
+        self.type_takes_no_modifier = Some(Box::new(takes_no_modifier));
+        self
+    }
+
+    /// The error for a modifier written after the type `pg_type`, which is
+    /// `otherwise` when the type may take a modifier.
+    fn type_modifier_error(&self, pg_type: &str, otherwise: ParseError) -> ParseError {
+        let takes_none = self
+            .type_takes_no_modifier
+            .as_ref()
+            .is_some_and(|takes_no_modifier| takes_no_modifier(pg_type));
+        if takes_none {
+            let element = pg_type.trim_end_matches("[]");
+            let written = if element.len() == pg_type.len() {
+                element.to_string()
+            } else {
+                format!("{element}[]")
+            };
+            return ParseError::sqlstate(
+                crate::sqlstate::SQLSTATE_SYNTAX_ERROR,
+                format!("type modifier is not allowed for type \"{written}\""),
+            );
+        }
+        otherwise
+    }
+
+    fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
+        let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
+            ParseError::sqlstate(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!("unsupported PostgreSQL type: {pg_type}"),
+            )
+        })?;
+        if !typmods.is_empty() && mapping.type_params.is_empty() {
+            return Err(self.type_modifier_error(
+                pg_type,
+                ParseError::not_supported(format!("a type modifier on {pg_type}")),
+            ));
+        }
+        check_array_dimensions(mapping.array_dimensions)?;
+        Ok(mapping)
     }
 
     /// Translate an `ALTER TABLE ... ADD COLUMN` of a table with these generated columns.
@@ -724,7 +780,7 @@ impl PostgreSQLTranslator {
 
         let is_serial = is_serial_type(&pg_type);
 
-        let mapping = map_column_type(&pg_type, &typmods)?;
+        let mapping = self.map_column_type(&pg_type, &typmods)?;
 
         // Serial does NOT imply PRIMARY KEY in PostgreSQL
         let mut is_primary_key = false;
@@ -1558,7 +1614,7 @@ impl PostgreSQLTranslator {
             );
         }
         let typmods = extract_integer_typmods(col_def)?;
-        let mapping = map_column_type(&pg_type, &typmods)?;
+        let mapping = self.map_column_type(&pg_type, &typmods)?;
         let size = match mapping.type_params.as_slice() {
             [p, s] => Some(ast::TypeSize::TypeSize(
                 Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
@@ -3734,16 +3790,17 @@ impl PostgreSQLTranslator {
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
                 if !pg_type_name.typmods.is_empty() && !takes_modifier_in_cast(pg_type_name) {
                     let error = ParseError::not_supported("a type modifier in a cast");
-                    let hint = match extract_type_name_from_typename(pg_type_name)
-                        .ok()
-                        .map(|name| name.to_ascii_lowercase())
-                        .as_deref()
-                    {
+                    let written = extract_type_name_from_typename(pg_type_name).ok();
+                    let hint = match written.as_deref().map(str::to_ascii_lowercase).as_deref() {
                         Some("varchar") => Some("Use substr(x, 1, n)."),
                         _ => None,
                     };
-                    return Err(match hint {
+                    let error = match hint {
                         Some(hint) => error.with_hint(hint),
+                        None => error,
+                    };
+                    return Err(match written {
+                        Some(name) => self.type_modifier_error(&name, error),
                         None => error,
                     });
                 }
@@ -6214,19 +6271,20 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE DOMAIN missing base type"))?;
         let pg_type = extract_type_name_from_typename(type_name_node)?;
+        if !type_name_node.typmods.is_empty() {
+            let error =
+                ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
+            let error = if pg_type == "varchar" {
+                error.with_hint("Use varchar with CHECK (length(VALUE) <= n). A cast of a longer value to the domain then fails instead of being cut to n characters.")
+            } else {
+                error
+            };
+            return Err(self.type_modifier_error(&pg_type, error));
+        }
         if !type_name_node.array_bounds.is_empty() {
             return Err(ParseError::not_supported(
                 "CREATE DOMAIN over an array type",
             ));
-        }
-        if !type_name_node.typmods.is_empty() {
-            let error =
-                ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
-            return Err(if pg_type == "varchar" {
-                error.with_hint("Use varchar with CHECK (length(VALUE) <= n). A cast of a longer value to the domain then fails instead of being cut to n characters.")
-            } else {
-                error
-            });
         }
         if domain
             .coll_clause
@@ -8669,22 +8727,6 @@ fn type_size_of_modifiers(modifiers: &[i64]) -> Option<ast::TypeSize> {
         [length] => Some(ast::TypeSize::MaxSize(number(*length))),
         [precision, scale, ..] => Some(ast::TypeSize::TypeSize(number(*precision), number(*scale))),
     }
-}
-
-fn map_column_type(pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
-    let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
-        ParseError::sqlstate(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!("unsupported PostgreSQL type: {pg_type}"),
-        )
-    })?;
-    if !typmods.is_empty() && mapping.type_params.is_empty() {
-        return Err(ParseError::not_supported(format!(
-            "a type modifier on {pg_type}"
-        )));
-    }
-    check_array_dimensions(mapping.array_dimensions)?;
-    Ok(mapping)
 }
 
 /// PostgreSQL accepts any number of `[]` in a type name, but a Turso column

@@ -427,7 +427,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | Phrase search | ❌ Not supported | tsvector/tsquery degrade to TEXT; no full-text search |
 | Range types | ❌ Not supported | |
 | smallserial type | ✅ Supported | serial2/serial4/serial8 aliases too; serial implies NOT NULL + implicit sequence, not PRIMARY KEY |
-| Type modifier support | 🟡 Partial | varchar(n) and char(n) lengths enforced (22001 "value too long for type character varying(n)"), char(n) padded with spaces; numeric(p,s) scale applied; a cast to varchar(n), char(n) and numeric(p,s) cuts, pads or rounds as PostgreSQL does; modifiers on other types and in casts (`x::timestamp(0)`) rejected |
+| Type modifier support | 🟡 Partial | varchar(n) and char(n) lengths enforced (22001 "value too long for type character varying(n)"), char(n) padded with spaces; numeric(p,s) scale applied; a cast to varchar(n), char(n) and numeric(p,s) cuts, pads or rounds as PostgreSQL does; a modifier on a type that takes none (`int(3)`, `text(5)`, `date(2)`), in a column, a cast or `CREATE DOMAIN`, fails with 42601 as in PostgreSQL, which `typmodin` of `pg_type` decides; an array such as `text(3)[]` is decided by the row of its array (`_text`), and the message names `text[]`; a modifier on another type, such as `timestamp(0)` or `bit(8)`, and a modifier on an enum or a domain, is rejected with 0A000 |
 | UUIDv7 | ❌ Not supported | |
 | XML data type | ❌ Not supported | xml columns degrade to TEXT; no XML functions |
 

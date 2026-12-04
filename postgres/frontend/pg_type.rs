@@ -466,6 +466,23 @@ pub(crate) fn type_modifier_input(oid: i64) -> Option<&'static str> {
     turso_pg_catalog::PgProc::by_oid(row.typmodin).map(|function| function.proname)
 }
 
+/// Whether the type written `name` takes no modifier: its `typmodin` in
+/// `pg_type` is 0, so a modifier after its name is a syntax error. An array
+/// such as `text[]` is the row `_text`. False for a name that `pg_type` does
+/// not have.
+pub(crate) fn takes_no_type_modifier(name: &str) -> bool {
+    let element = name.trim_end_matches("[]");
+    let typname = if element.len() == name.len() {
+        element.to_string()
+    } else {
+        format!("_{element}")
+    };
+    turso_pg_catalog::PG_TYPE
+        .iter()
+        .find(|row| row.typname == typname)
+        .is_some_and(|row| type_modifier_input(i64::from(row.oid)).is_none())
+}
+
 /// Whether `typname` is a type of `pg_catalog` in PostgreSQL that tursopg
 /// has no pg_type row for, or the array of one.
 fn only_postgres_has_type(typname: &str) -> bool {
