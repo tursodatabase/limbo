@@ -4611,8 +4611,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// [`Self::index_rows_epoch`].
     table_rows_epoch: AtomicU64,
     txs: SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    /// Final state for removed transactions. Readers may still race with stale TxID
-    /// references in row versions after a transaction is removed from `txs`.
+    /// Commit state of writers removed from `txs`, until `drop_unused_row_versions` prunes it.
     finalized_tx_states: SkipMap<TxID, TransactionState, BasicComparator, A>,
     /// Allocator backing every skiplist in this store, including lazily
     /// created per-index maps in `index_rows`.
