@@ -676,6 +676,7 @@ pub(crate) fn emit_output_for_assignment(
     let CastSource::Typed(TypeRef {
         identity: TypeIdentity::Registered(source_type),
         array_dimensions: 0,
+        ..
     }) = source
     else {
         return Ok(());

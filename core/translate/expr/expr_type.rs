@@ -860,7 +860,7 @@ fn custom_cast_target(name: &str, type_name: &ast::Type, schema: &Schema) -> Opt
 
 /// The arguments written after a type name: `10, 2` in `numeric(10, 2)`.
 #[allow(clippy::vec_box)]
-fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
+pub(crate) fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
     match &type_name.size {
         Some(ast::TypeSize::MaxSize(e)) => vec![e.clone()],
         Some(ast::TypeSize::TypeSize(e1, e2)) => vec![e1.clone(), e2.clone()],
@@ -1452,6 +1452,7 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
     CastSource::Typed(type_ref_of_name(
         &column.ty_str,
         column.array_dimensions(),
+        column_modifiers(column),
         schema,
     ))
 }
@@ -1473,6 +1474,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
         CastSource::Typed(TypeRef {
             identity,
             array_dimensions,
+            modifiers: Vec::new(),
         })
     };
     let named = |name: &str| typed(TypeIdentity::Name(name.to_string()), 0);
@@ -1498,9 +1500,24 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
     }
 }
 
-/// The type written as `name`, with `array_dimensions` dimensions: the
-/// registered type of that name when the schema has one.
-pub(crate) fn type_ref_of_name(name: &str, array_dimensions: u32, schema: &Schema) -> TypeRef {
+/// The modifiers that `column` is declared with.
+pub(crate) fn column_modifiers(column: &crate::schema::Column) -> Vec<ast::Expr> {
+    column
+        .ty_params
+        .iter()
+        .map(|param| (**param).clone())
+        .collect()
+}
+
+/// The type written as `name`, with `array_dimensions` dimensions and the
+/// modifiers `modifiers`: the registered type of that name when the schema has
+/// one.
+pub(crate) fn type_ref_of_name(
+    name: &str,
+    array_dimensions: u32,
+    modifiers: Vec<ast::Expr>,
+    schema: &Schema,
+) -> TypeRef {
     let identity = match schema.get_type_def_unchecked(name) {
         Some(type_def) => TypeIdentity::Registered(Arc::clone(type_def)),
         None => TypeIdentity::Name(name.to_string()),
@@ -1508,6 +1525,7 @@ pub(crate) fn type_ref_of_name(name: &str, array_dimensions: u32, schema: &Schem
     TypeRef {
         identity,
         array_dimensions,
+        modifiers,
     }
 }
 

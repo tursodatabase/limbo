@@ -1119,6 +1119,11 @@ pub struct TypeRef {
     pub identity: TypeIdentity,
     /// 0 for a type that is not an array.
     pub array_dimensions: u32,
+    /// The modifiers of the type as they are written or declared, such as the
+    /// 3 of `varchar(3)` or the 10 and 2 of `numeric(10, 2)`. Core does not
+    /// interpret them. Empty for a type without modifiers, and for the type of
+    /// an expression.
+    pub modifiers: Vec<ast::Expr>,
 }
 
 /// How core knows a type.
