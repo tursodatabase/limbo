@@ -10138,7 +10138,7 @@ fn edit_page(
     usable_space: usize,
 ) -> Result<()> {
     #[cfg(debug_assertions)]
-    let valid_before = validate_page(page, usable_space).is_ok();
+    let valid_before = page_was_valid(page, usable_space);
     tracing::debug!(
         "edit_page start_old_cells={} start_new_cells={} number_new_cells={} cell_array={}",
         start_old_cells,
@@ -10388,7 +10388,7 @@ fn page_insert_array(
         return Ok(());
     }
     #[cfg(debug_assertions)]
-    let valid_before = validate_page(page, _usable_space).is_ok();
+    let valid_before = page_was_valid(page, _usable_space);
 
     tracing::debug!(
         "page_insert_array(first={}, count={}, start_insert={}, cell_count={}, page_type={:?})",
@@ -10700,7 +10700,7 @@ fn defragment_page_fast(
     freeblock_2nd: usize,
 ) -> Result<()> {
     #[cfg(debug_assertions)]
-    let valid_before = validate_page(page, usable_space).is_ok();
+    let valid_before = page_was_valid(page, usable_space);
     if unlikely(freeblock_1st == 0) {
         return_corrupt!("defragment_page_fast: expected at least one freeblock");
     }
@@ -10860,7 +10860,7 @@ fn defragment_page_for_insert(
 )]
 fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isize) -> Result<()> {
     #[cfg(debug_assertions)]
-    let valid_before = validate_page(page, usable_space).is_ok();
+    let valid_before = page_was_valid(page, usable_space);
     tracing::debug!("defragment_page (optimized in-place)");
 
     let cell_count = page.cell_count();
@@ -11074,7 +11074,7 @@ fn _insert_into_cell(
     allow_regular_insert_despite_overflow: bool, // used during balancing to allow regular insert despite overflow cells
 ) -> Result<()> {
     #[cfg(debug_assertions)]
-    let valid_before = validate_page(page, usable_space).is_ok();
+    let valid_before = page_was_valid(page, usable_space);
     turso_assert_less_than_or_equal!(
         cell_idx, page.cell_count() + page.overflow_cells.len(),
         "attempting to add cell to incorrect place",
@@ -11634,7 +11634,7 @@ fn delete_may_need_balancing(
 )]
 fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
     #[cfg(debug_assertions)]
-    let valid_before = validate_page(page, usable_space).is_ok();
+    let valid_before = page_was_valid(page, usable_space);
     // The cell count comes from the file. If the cell pointer array does not fit in the page,
     // shifting the pointers would copy past the end of the page. Check this before we change
     // the page, as SQLite does when it decodes the page header.
@@ -11664,6 +11664,21 @@ fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Re
 
     debug_validate_cells!(page, usable_space, valid_before);
     Ok(())
+}
+
+/// Returns true when `validate_page` accepts the page. A page that it accepted once since the
+/// last load is not checked again: a change by Turso keeps it valid, or the debug check after
+/// the change panics. Without this, each change would check the whole page twice.
+#[cfg(debug_assertions)]
+fn page_was_valid(page: &PageContent, usable_space: usize) -> bool {
+    if page.is_debug_valid() {
+        return true;
+    }
+    let valid = validate_page(page, usable_space).is_ok();
+    if valid {
+        page.set_debug_valid();
+    }
+    valid
 }
 
 /// Checks the cells of the page with `validate_cells`, and checks that the cells, the freeblocks

@@ -256,6 +256,18 @@ mod page_inner {
 }
 
 impl PageInner {
+    /// Debug builds only: whether the debug page check accepted the current contents. See
+    /// [PAGE_DEBUG_VALID].
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_debug_valid(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & PAGE_DEBUG_VALID != 0
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn set_debug_valid(&self) {
+        self.flags.fetch_or(PAGE_DEBUG_VALID, Ordering::Release);
+    }
+
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn read_u8(&self, pos: usize) -> u8 {
@@ -1009,6 +1021,10 @@ const PAGE_SPILLED: usize = 0b100000;
 /// contents and each [Pager::add_dirty] clears it, so the bit is set only while the contents
 /// are the ones that were checked, or a b-tree page that Turso made with `btree_init_page`.
 const PAGE_BTREE_HEADER_CHECKED: usize = 0b1000000;
+/// Debug builds only: the debug page check accepted the current contents. Each load of the
+/// contents clears it. A change by Turso keeps the page valid, or the debug check after the
+/// change panics, so the bit stays set across changes.
+const PAGE_DEBUG_VALID: usize = 0b10000000;
 
 impl Page {
     pub fn new(id: i64) -> Self {
@@ -1110,6 +1126,9 @@ impl Page {
     #[inline]
     pub fn set_loaded(&self) {
         self.clear_btree_header_checked();
+        self.get()
+            .flags
+            .fetch_and(!PAGE_DEBUG_VALID, Ordering::Release);
         self.get().flags.fetch_or(PAGE_LOADED, Ordering::Release);
     }
 
@@ -1117,7 +1136,7 @@ impl Page {
     pub fn clear_loaded(&self) {
         tracing::debug!("clear loaded {}", self.get().id());
         self.get().flags.fetch_and(
-            !(PAGE_LOADED | PAGE_BTREE_HEADER_CHECKED),
+            !(PAGE_LOADED | PAGE_BTREE_HEADER_CHECKED | PAGE_DEBUG_VALID),
             Ordering::Release,
         );
     }
