@@ -1380,12 +1380,22 @@ fn bind_node(
                             };
                             referenced_tables.mark_column_used(tbl_id, col_idx);
                             resolved_as_db_table_col = true;
-                        } else {
-                            // Table exists in database but not in FROM clause
+                        } else if resolver
+                            .catalog
+                            .dialect
+                            .unknown_qualifier_is_missing_table()
+                        {
                             return Err(LimboError::ParseError(format!(
                                 "table {normalized_tbl_name} is not in FROM clause — \
                                  cross-database column references require the table to be explicitly joined"
                             )));
+                        } else {
+                            crate::bail_parse_error!(
+                                "no such column: {}.{}.{}",
+                                db_name_str,
+                                tbl_name_str,
+                                col_name_str
+                            );
                         }
                     }
                 }
