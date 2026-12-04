@@ -79,6 +79,15 @@ inductive CurFlag where
   op_delete; btree.rs delete). The flag of the pair `(a, b)` with `a < b` is
   at cursor `a`. -/
   | ne (b : Nat)
+  /-- The ephemeral cursor deleted its row and did not move after that, and no
+  other cursor wrote to the b-tree. The position of the cursor is the rowid of
+  the deleted row, and `Next` goes to the first row after it (execute.rs
+  op_delete, op_next; btree.rs delete, next_row). -/
+  | gap
+  /-- The ephemeral cursor has no record and no saved position: `Next` did not
+  find a row, or `Rewind` found an empty b-tree. A write through another cursor
+  does not change it (btree.rs try_save_position_for_external_balance). -/
+  | eof
   deriving DecidableEq, Hashable, Repr, Inhabited
 
 inductive Loc where
