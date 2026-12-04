@@ -6,6 +6,7 @@
 mod boolean;
 mod bytea;
 mod bytea_functions;
+mod datetime;
 mod float;
 mod float_operators;
 mod integer;
@@ -24,6 +25,12 @@ mod uuid;
 mod vector;
 
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
+pub(crate) use datetime::{
+    date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
+    timestamp_from_unix, timestamp_json_text, timestamp_out_of_range, timestamp_plus_interval,
+    timestamp_text, timestamp_to_date, timestamptz_json_text, timestamptz_text, truncate_timestamp,
+    DateOperator,
+};
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
@@ -39,6 +46,11 @@ pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
 pub(crate) use uuid::{canonical_uuid, random_uuid_text};
 pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
+
+/// Whether `byte` is white space as C's `isspace` says in the C locale.
+fn is_c_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
 
 use crate::error::sqlstate_error;
 use crate::session::relation_lookup_namespaces;
@@ -230,12 +242,12 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 27] = built_in_types! {
     (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", Support::NotRegistered(FormatName::Plain("inet")), InformationSchemaFacts::None),
     // FIXME(registered-types): varchar with a length is the type that core registers, and without a length it is the TEXT of the engine. A varchar type registered in the frontend, with its INPUT, replaces this.
     (1043, "varchar", "S", false, -1, false, "i", "x", 1015, ",", Support::NotRegistered(FormatName::Length("character varying")), InformationSchemaFacts::CharacterWithLength),
-    // FIXME(registered-types): date: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A date type registered in the frontend, with its INPUT, replaces this. It has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.
-    (1082, "date", "D", false, 4, true, "i", "p", 0, ",", Support::NotRegistered(FormatName::Plain("date")), InformationSchemaFacts::Date),
-    // FIXME(registered-types): timestamp: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamp type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamp[]` is refused, so typarray is 0 and not the 1115 of PostgreSQL.
-    (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp without time zone")), InformationSchemaFacts::Timestamp),
-    // FIXME(registered-types): timestamptz: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamptz type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
-    (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp with time zone")), InformationSchemaFacts::Timestamp),
+    // FIXME(registered-types): date has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.
+    (1082, "date", "D", false, 4, true, "i", "p", 0, ",", Support::Registered(&datetime::DateTime::Date), InformationSchemaFacts::Date),
+    // FIXME(registered-types): timestamp has no array yet: `timestamp[]` is refused, so typarray is 0 and not the 1115 of PostgreSQL.
+    (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::Registered(&datetime::DateTime::Timestamp), InformationSchemaFacts::Timestamp),
+    // FIXME(registered-types): timestamptz has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
+    (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::Registered(&datetime::DateTime::TimestampTz), InformationSchemaFacts::Timestamp),
     (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),

@@ -1,6 +1,6 @@
 //! PostgreSQL's macaddr and macaddr8 types.
 
-use super::{FormatName, RegisteredType};
+use super::{is_c_space, FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::types::{Conversion, Representation, StorageClass, TextInput, TextOutput, Type};
@@ -173,10 +173,6 @@ fn invalid_syntax(type_name: &str, text: &str) -> turso_core::LimboError {
         format!("invalid input syntax for type {type_name}: \"{text}\""),
         None,
     )
-}
-
-fn is_c_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
 fn hex_digit(byte: Option<&u8>) -> Option<u8> {

@@ -6,7 +6,7 @@ use crate::catalog::{pg_type_category, pg_type_name, pg_type_oid};
 use crate::error::sqlstate_error;
 use crate::functions::{built_in_input_error, format_type, undefined_operator_of};
 use crate::pg_type::{
-    built_in_type, type_input, FloatOperator, FloatType, IntegerOperator, IntegerType,
+    built_in_type, type_input, DateOperator, FloatOperator, FloatType, IntegerOperator, IntegerType,
 };
 use turso_core::ast;
 use turso_core::dialect::{
@@ -74,8 +74,8 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         return Ok(OperatorChoice::LeftToTheEngine);
     };
     // FIXME(pg-catalog): `OPERATORS` has the row of `||` for text and bytea only, and none for `@>`, where PostgreSQL has rows for arrays, jsonb and a text next to any non-array type. Until it has them all, the engine runs these operators when no operand is bytea.
-    if op == "||" && has_mac_address(&types) {
-        return mac_address_concatenation(&types);
+    if op == "||" && has_type_written_by_output(&types) {
+        return concatenation_with_output(&types);
     }
     if matches!(op, "||" | "@>") && !has_bytea(&types) {
         return Ok(OperatorChoice::LeftToTheEngine);
@@ -104,6 +104,9 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         if let Some(choice) = mac_address_operator_choice(op, &types) {
             return choice;
         }
+    }
+    if let Some(choice) = date_and_timestamp_comparison(op, &types) {
+        return Ok(choice);
     }
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
@@ -462,24 +465,31 @@ fn has_mac_address(types: &[Option<Checked>]) -> bool {
         .any(|ty| matches!(ty.oid, MACADDR | MACADDR8))
 }
 
-/// The choice of `||` when an operand is of type macaddr or macaddr8: the
-/// address is written as text and joined to a text, or to a string literal or
-/// parameter. Another type finds no operator.
+/// Whether an operand is of a registered type that `||` writes as text with
+/// the OUTPUT of the type: macaddr, macaddr8, date, timestamp and timestamptz.
+fn has_type_written_by_output(types: &[Option<Checked>]) -> bool {
+    types.iter().flatten().any(is_written_by_output)
+}
+
+fn is_written_by_output(ty: &Checked) -> bool {
+    ty.engine.is_none() && [MACADDR, MACADDR8, DATE, TIMESTAMP, TIMESTAMPTZ].contains(&ty.oid)
+}
+
+/// The choice of `||` when an operand is of a type that is written by its
+/// OUTPUT: the value is written as text and joined to a text, or to a string
+/// literal or parameter. Another type finds no operator.
 ///
 /// FIXME(pg-catalog): PostgreSQL has the rows `anynonarray || text` (2780, `anytextcat`) and `text || anynonarray` (2779, `textanycat`) for this. See `bytea_operator_choice`.
-fn mac_address_concatenation(types: &[Option<Checked>]) -> Result<OperatorChoice> {
+fn concatenation_with_output(types: &[Option<Checked>]) -> Result<OperatorChoice> {
     let [left, right] = types else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
-    let is_address = |ty: &Option<Checked>| {
-        ty.as_ref()
-            .is_some_and(|ty| matches!(ty.oid, MACADDR | MACADDR8))
-    };
-    let address_is_left = is_address(left);
-    let other = if address_is_left { right } else { left };
+    let is_written = |ty: &Option<Checked>| ty.as_ref().is_some_and(is_written_by_output);
+    let value_is_left = is_written(left);
+    let other = if value_is_left { right } else { left };
     let joins_text = other
         .as_ref()
-        .is_none_or(|ty| !is_address(other) && implicitly_casts(ty.oid, TEXT));
+        .is_none_or(|ty| !is_written(other) && implicitly_casts(ty.oid, TEXT));
     if !joins_text {
         let names: Vec<String> = types
             .iter()
@@ -497,9 +507,72 @@ fn mac_address_concatenation(types: &[Option<Checked>]) -> Result<OperatorChoice
         array_dimensions: 0,
     };
     Ok(OperatorChoice::Chosen(ChosenOperator {
-        id: if address_is_left { 2780 } else { 2779 },
+        id: if value_is_left { 2780 } else { 2779 },
         operands: vec![text.clone(), text],
-        cast_operands: vec![address_is_left, !address_is_left],
+        cast_operands: vec![value_is_left, !value_is_left],
+        function: None,
+    }))
+}
+
+/// The choice of a comparison of two different types among date, timestamp and
+/// timestamptz: the row of the pair takes the operands, and the engine
+/// compares them as the wider type of the two. A date is cast to it. A timestamp
+/// and a timestamptz store the same number, because the session time zone is UTC.
+///
+/// FIXME(pg-catalog): PostgreSQL runs the functions of these rows, such as `date_cmp_timestamp`, which turn an out-of-range date into infinity where the cast fails. The functions of pg_proc replace the casts.
+fn date_and_timestamp_comparison(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
+    let is_time_type = |oid: i64| [DATE, TIMESTAMP, TIMESTAMPTZ].contains(&oid);
+    if !COMPARISONS.contains(&op) {
+        return None;
+    }
+    let (left, right) = match types {
+        [Some(left), Some(right)] => (left, right),
+        [Some(known), None] | [None, Some(known)] if is_time_type(known.oid) => {
+            return same_type_comparison(op, known, types[0].is_none());
+        }
+        _ => return None,
+    };
+    if left.oid == right.oid || !is_time_type(left.oid) || !is_time_type(right.oid) {
+        return None;
+    }
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == op && row.left == left.oid && row.right == right.oid)?;
+    let common = if left.oid == TIMESTAMPTZ || right.oid == TIMESTAMPTZ {
+        TIMESTAMPTZ
+    } else {
+        TIMESTAMP
+    };
+    let common_type = ast::Type {
+        name: pg_type_name(common)
+            .expect("a row names types of pg_type")
+            .to_string(),
+        size: None,
+        array_dimensions: 0,
+    };
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![common_type.clone(), common_type],
+        cast_operands: vec![left.oid == DATE, right.oid == DATE],
+        function: None,
+    }))
+}
+
+/// The choice of a comparison of a date or a timestamp with a string literal or
+/// a parameter: the row of the type takes the operands, and the other operand
+/// is read as the type with its INPUT.
+fn same_type_comparison(
+    op: &str,
+    known: &Checked,
+    left_is_unknown: bool,
+) -> Option<OperatorChoice> {
+    let row = OPERATORS
+        .iter()
+        .find(|row| row.name == op && row.left == known.oid && row.right == known.oid)?;
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![known.cast_to.clone(), known.cast_to.clone()],
+        cast_operands: vec![left_is_unknown, !left_is_unknown],
         function: None,
     }))
 }
@@ -699,7 +772,26 @@ fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoi
 
 /// The function that runs `op` on operands of exactly these types.
 fn operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
-    integer_operator_function(op, types).or_else(|| float_operator_function(op, types))
+    integer_operator_function(op, types)
+        .or_else(|| float_operator_function(op, types))
+        .or_else(|| date_operator_function(op, types))
+}
+
+/// The function that runs `op` on a date and an integer, or on two dates.
+fn date_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
+    let [left, right] = types else {
+        return None;
+    };
+    let name = |ty: &Checked| pg_type_name(ty.oid);
+    let operator = DateOperator::find(op, name(left)?, name(right)?)?;
+    Some(OperatorFunction {
+        name: operator.function_name().to_string(),
+        result: ast::Type {
+            name: operator.result_type().to_string(),
+            size: None,
+            array_dimensions: 0,
+        },
+    })
 }
 
 /// FIXME(registered-types): A float that has no registered type, such as a decimal written in the statement or the result of a function, is left to the engine, because the engine type REAL stands for double precision and numeric. A type for each value replaces this.
@@ -963,8 +1055,8 @@ const IMPLICIT_CASTS: [(i64, i64); 20] = [
 /// for the arithmetic and bit operators, and the prefix `-` and `~`. Core has
 /// no signature for a comparison, so `OPERATORS` decides every comparison.
 ///
-/// FIXME(pg-catalog): Core runs these operators with its own functions (`date_plus`, `numeric_add`) and decides which operand types they take. Once `pg_operator` names the function of each row (`oprcode`, with `pg_proc` under PostgreSQL's oids) and `pg_cast` gives the implicit casts, the rows decide these operators too and this list goes away.
-const OPERATORS_RUN_BY_CORE: [i64; 2] = [DATE, NUMERIC];
+/// FIXME(pg-catalog): Core runs these operators with its own functions (`numeric_add`) and decides which operand types they take. Once `pg_operator` names the function of each row (`oprcode`, with `pg_proc` under PostgreSQL's oids) and `pg_cast` gives the implicit casts, the rows decide these operators too and this list goes away.
+const OPERATORS_RUN_BY_CORE: [i64; 1] = [NUMERIC];
 
 /// Whether core's operator signatures, and not `OPERATORS`, decide whether
 /// `op` exists for these operands: an operand is a registered type of
@@ -1595,6 +1687,42 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (2063, "<=", TIMESTAMP, TIMESTAMP, BOOL, 2065, 2064, false, false),
     (2064, ">", TIMESTAMP, TIMESTAMP, BOOL, 2062, 2063, false, false),
     (2065, ">=", TIMESTAMP, TIMESTAMP, BOOL, 2063, 2062, false, false),
+    (2345, "<", DATE, TIMESTAMP, BOOL, 2375, 2348, false, false),
+    (2346, "<=", DATE, TIMESTAMP, BOOL, 2374, 2349, false, false),
+    (2347, "=", DATE, TIMESTAMP, BOOL, 2373, 2350, true, false),
+    (2348, ">=", DATE, TIMESTAMP, BOOL, 2372, 2345, false, false),
+    (2349, ">", DATE, TIMESTAMP, BOOL, 2371, 2346, false, false),
+    (2350, "<>", DATE, TIMESTAMP, BOOL, 2376, 2347, false, false),
+    (2358, "<", DATE, TIMESTAMPTZ, BOOL, 2388, 2361, false, false),
+    (2359, "<=", DATE, TIMESTAMPTZ, BOOL, 2387, 2362, false, false),
+    (2360, "=", DATE, TIMESTAMPTZ, BOOL, 2386, 2363, true, false),
+    (2361, ">=", DATE, TIMESTAMPTZ, BOOL, 2385, 2358, false, false),
+    (2362, ">", DATE, TIMESTAMPTZ, BOOL, 2384, 2359, false, false),
+    (2363, "<>", DATE, TIMESTAMPTZ, BOOL, 2389, 2360, false, false),
+    (2371, "<", TIMESTAMP, DATE, BOOL, 2349, 2374, false, false),
+    (2372, "<=", TIMESTAMP, DATE, BOOL, 2348, 2375, false, false),
+    (2373, "=", TIMESTAMP, DATE, BOOL, 2347, 2376, true, false),
+    (2374, ">=", TIMESTAMP, DATE, BOOL, 2346, 2371, false, false),
+    (2375, ">", TIMESTAMP, DATE, BOOL, 2345, 2372, false, false),
+    (2376, "<>", TIMESTAMP, DATE, BOOL, 2350, 2373, false, false),
+    (2384, "<", TIMESTAMPTZ, DATE, BOOL, 2362, 2387, false, false),
+    (2385, "<=", TIMESTAMPTZ, DATE, BOOL, 2361, 2388, false, false),
+    (2386, "=", TIMESTAMPTZ, DATE, BOOL, 2360, 2389, true, false),
+    (2387, ">=", TIMESTAMPTZ, DATE, BOOL, 2359, 2384, false, false),
+    (2388, ">", TIMESTAMPTZ, DATE, BOOL, 2358, 2385, false, false),
+    (2389, "<>", TIMESTAMPTZ, DATE, BOOL, 2363, 2386, false, false),
+    (2534, "<", TIMESTAMP, TIMESTAMPTZ, BOOL, 2544, 2537, false, false),
+    (2535, "<=", TIMESTAMP, TIMESTAMPTZ, BOOL, 2543, 2538, false, false),
+    (2536, "=", TIMESTAMP, TIMESTAMPTZ, BOOL, 2542, 2539, true, false),
+    (2537, ">=", TIMESTAMP, TIMESTAMPTZ, BOOL, 2541, 2534, false, false),
+    (2538, ">", TIMESTAMP, TIMESTAMPTZ, BOOL, 2540, 2535, false, false),
+    (2539, "<>", TIMESTAMP, TIMESTAMPTZ, BOOL, 2545, 2536, false, false),
+    (2540, "<", TIMESTAMPTZ, TIMESTAMP, BOOL, 2538, 2543, false, false),
+    (2541, "<=", TIMESTAMPTZ, TIMESTAMP, BOOL, 2537, 2544, false, false),
+    (2542, "=", TIMESTAMPTZ, TIMESTAMP, BOOL, 2536, 2545, true, false),
+    (2543, ">=", TIMESTAMPTZ, TIMESTAMP, BOOL, 2535, 2540, false, false),
+    (2544, ">", TIMESTAMPTZ, TIMESTAMP, BOOL, 2534, 2541, false, false),
+    (2545, "<>", TIMESTAMPTZ, TIMESTAMP, BOOL, 2539, 2542, false, false),
     (2555, "+", INT4, DATE, DATE, 1100, 0, false, false),
     (2972, "=", UUID, UUID, BOOL, 2972, 2973, true, true),
     (2973, "<>", UUID, UUID, BOOL, 2973, 2972, false, false),
@@ -1767,16 +1895,93 @@ mod tests {
     }
 
     #[test]
-    fn core_decides_the_arithmetic_of_a_registered_date_or_numeric() {
+    fn core_decides_the_arithmetic_of_a_registered_numeric() {
         let integer = || engine(EngineType::Integer);
         for op in ["+", "*", "&"] {
             for operands in [
-                [registered("date"), integer()],
                 [integer(), registered("numeric")],
-                [registered("date"), engine(EngineType::Decimal)],
+                [registered("numeric"), engine(EngineType::Decimal)],
             ] {
                 assert_eq!(chosen_id(op, &operands), None, "{op}");
             }
+        }
+    }
+
+    #[test]
+    fn a_date_is_added_and_subtracted_by_the_functions_of_its_rows() {
+        let integer = || engine(EngineType::Integer);
+        let function = |op: &str, operands: &[OperandType]| {
+            let Ok(OperatorChoice::Chosen(chosen)) = choose_operator(op, operands) else {
+                return None;
+            };
+            let function = chosen.function?;
+            Some((chosen.id, function.name, function.result.name))
+        };
+        let expected =
+            |id, name: &str, result: &str| Some((id, name.to_string(), result.to_string()));
+        assert_eq!(
+            function("+", &[registered("date"), integer()]),
+            expected(1100, "date_pli", "date")
+        );
+        assert_eq!(
+            function("+", &[integer(), registered("date")]),
+            expected(2555, "integer_pl_date", "date")
+        );
+        assert_eq!(
+            function("-", &[registered("date"), integer()]),
+            expected(1101, "date_mii", "date")
+        );
+        assert_eq!(
+            function("-", &[registered("date"), registered("date")]),
+            expected(1099, "date_mi", "int4")
+        );
+        for refused in [
+            ("*", [registered("date"), integer()]),
+            ("+", [registered("date"), registered("date")]),
+            ("-", [integer(), registered("date")]),
+        ] {
+            let error = choose_operator(refused.0, &refused.1).expect_err("no row takes these");
+            assert!(error.to_string().contains("operator does not exist"));
+        }
+    }
+
+    #[test]
+    fn a_date_compares_with_a_timestamp_as_the_timestamp() {
+        let cast = |op: &str, left: &str, right: &str| {
+            let Ok(OperatorChoice::Chosen(chosen)) =
+                choose_operator(op, &[registered(left), registered(right)])
+            else {
+                panic!("a row takes {left} and {right}");
+            };
+            let wanted: Vec<_> = chosen.operands.iter().map(|ty| ty.name.clone()).collect();
+            (chosen.id, wanted, chosen.cast_operands)
+        };
+        let names = |name: &str| vec![name.to_string(), name.to_string()];
+        assert_eq!(
+            cast("=", "date", "timestamp"),
+            (2347, names("timestamp"), vec![true, false])
+        );
+        assert_eq!(
+            cast("<", "timestamptz", "date"),
+            (2384, names("timestamptz"), vec![false, true])
+        );
+        assert_eq!(
+            cast(">=", "timestamp", "timestamptz"),
+            (2537, names("timestamptz"), vec![false, false])
+        );
+    }
+
+    #[test]
+    fn a_literal_next_to_a_date_is_read_as_a_date() {
+        let literal = || OperandType::StringLiteral("2024-01-05".to_string());
+        for ty in ["date", "timestamp", "timestamptz"] {
+            let Ok(OperatorChoice::Chosen(chosen)) =
+                choose_operator("<", &[literal(), registered(ty)])
+            else {
+                panic!("a row takes {ty}");
+            };
+            assert!(chosen.operands.iter().all(|operand| operand.name == ty));
+            assert_eq!(chosen.cast_operands, [true, false]);
         }
     }
 

@@ -5,7 +5,6 @@ use crate::pg_type::{
     built_in_type_named, lookup_type_name, regtype_text, type_input, NamedTypeKind,
 };
 use crate::settings::{find_parameter, Parameter, SettingScope};
-use chrono::{DateTime, NaiveDateTime};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -16,14 +15,13 @@ use crate::roles::{connection_roles, RoleCatalog};
 use turso_core::dialect::ScalarFuncContext;
 use turso_core::types::{IOResultOr, TextOutput};
 use turso_core::{
-    exec_temporal_encode, Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric,
-    OpenOptions, Register, Result, Value, WallClockInstant,
+    Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register,
+    Result, Value, WallClockInstant,
 };
 pub(crate) use turso_pg_catalog::{float4_text, float8_text, float_numeric_text};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_DATETIME_FIELD_OVERFLOW,
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_DATETIME_FORMAT,
+    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
     SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
@@ -62,6 +60,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_integer_operator_functions(options);
     let options = crate::pg_type::register_float_operator_functions(options);
     let options = crate::pg_type::register_numeric_operator_functions(options);
+    let options = crate::pg_type::register_date_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
     options
@@ -217,16 +216,12 @@ fn check_date_trunc_types(types: &[String]) -> Result<()> {
 /// is computed like timestamp. The type of `time` is checked when the
 /// statement is compiled.
 fn exec_timestamp_plus_interval(args: &[Register]) -> Result<Value> {
-    use chrono::Datelike;
     let (args, types) = args.split_at(args.len() / 2);
     let time_type = types[0].get_value().to_string();
-    // The function can be called by name with any arguments, and a value
-    // typed timestamp can reach it in a form the ENCODE of timestamp would
-    // not write, so unexpected arguments are errors, not assertions.
     let not_supported = |what: String| sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, what, None);
-    let text = match args[0].get_value() {
+    let timestamp = match args[0].get_value() {
         Value::Null => return Ok(Value::Null),
-        Value::Text(text) => text.as_str(),
+        Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
         other => {
             return Err(not_supported(format!(
                 "adding an interval to the {time_type} value {other} is not supported"
@@ -240,39 +235,9 @@ fn exec_timestamp_plus_interval(args: &[Register]) -> Result<Value> {
         ))),
     };
     let (months, days, micros) = (integer(&args[1])?, integer(&args[2])?, integer(&args[3])?);
-    let unreadable = || {
-        not_supported(format!(
-            "adding an interval to the {time_type} value \"{text}\" is not supported"
-        ))
-    };
-    let time =
-        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").map_err(|_| unreadable())?;
-    let sum = add_interval(time, months, days, micros)
-        .filter(|sum| (1..=9999).contains(&sum.year()))
-        .ok_or_else(|| {
-            sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "a result outside the years 1 to 9999 is not supported",
-                None,
-            )
-        })?;
-    Ok(Value::build_text(timestamp_text(sum)))
-}
-
-/// `time` plus `months`, then `days`, then `micros`, as PostgreSQL's
-/// timestamp_pl_interval adds them, or None if a step leaves chrono's range.
-/// Adding months clamps the day to the last day of the target month, as
-/// PostgreSQL does.
-fn add_interval(time: NaiveDateTime, months: i64, days: i64, micros: i64) -> Option<NaiveDateTime> {
-    use chrono::{Duration, Months};
-    let month_count = Months::new(u32::try_from(months.unsigned_abs()).ok()?);
-    let time = if months >= 0 {
-        time.checked_add_months(month_count)?
-    } else {
-        time.checked_sub_months(month_count)?
-    };
-    time.checked_add_signed(Duration::try_days(days)?)?
-        .checked_add_signed(Duration::microseconds(micros))
+    Ok(Value::from_i64(crate::pg_type::timestamp_plus_interval(
+        timestamp, months, days, micros,
+    )?))
 }
 
 /// date_trunc(field, timestamp) and date_trunc(field, timestamptz). The result
@@ -323,83 +288,29 @@ fn exec_date_trunc(args: &[Register]) -> Result<Value> {
             ))
         }
     };
-    let Value::Text(value) = args[1].get_value() else {
-        return Ok(Value::Null);
+    let timestamp = match args[1].get_value() {
+        Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
+        Value::Null => return Ok(Value::Null),
+        other => {
+            return Err(not_supported(format!(
+                "date_trunc is not supported for the {argument_type} value {other}"
+            )))
+        }
     };
-    let time =
-        NaiveDateTime::parse_from_str(value.as_str(), "%Y-%m-%d %H:%M:%S%.f").map_err(|_| {
-            not_supported(format!(
-                "date_trunc is not supported for the {argument_type} value \"{}\"",
-                value.as_str()
-            ))
-        })?;
     let lowered_field = field.as_str().to_ascii_lowercase();
-    let parsed = DatetimeUnit::parse(field.as_str());
-    if parsed == Some(DatetimeUnit::TimeZone) {
-        return Err(not_supported(format!(
-            "unit \"{lowered_field}\" not supported for type {type_name}"
-        )));
-    }
-    let Some(unit) = parsed else {
+    let Some(unit) = DatetimeUnit::parse(field.as_str()) else {
         return Err(sqlstate_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,
             format!("unit \"{lowered_field}\" not recognized for type {type_name}"),
             None,
         ));
     };
-    let truncated = truncate_timestamp(time, unit).ok_or_else(|| {
-        not_supported(format!(
-            "date_trunc is not supported for the unit \"{}\" with the value \"{}\"",
-            field.as_str(),
-            value.as_str()
-        ))
-    })?;
-    Ok(Value::build_text(timestamp_text(truncated)))
-}
-
-/// `time` truncated to `unit`, as PostgreSQL's date_trunc does it, or None
-/// when the result is before year 1: PostgreSQL prints it as BC, which the
-/// timestamptz encoding cannot store. Weeks start on Monday; century and
-/// millennium start at years ending in 01, as in PostgreSQL.
-fn truncate_timestamp(time: NaiveDateTime, unit: DatetimeUnit) -> Option<NaiveDateTime> {
-    use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike};
-    let date = time.date();
-    let first_day_of_year = |year: i32| NaiveDate::from_ymd_opt(year, 1, 1);
-    let day = match unit {
-        DatetimeUnit::Microsecond => return Some(time),
-        DatetimeUnit::Millisecond => {
-            let nanos = time.nanosecond() / 1_000_000 * 1_000_000;
-            return time.with_nanosecond(nanos);
-        }
-        DatetimeUnit::Second => return time.with_nanosecond(0),
-        DatetimeUnit::Minute => return time.with_nanosecond(0)?.with_second(0),
-        DatetimeUnit::Hour => return time.with_nanosecond(0)?.with_second(0)?.with_minute(0),
-        DatetimeUnit::Day => date,
-        DatetimeUnit::Week => {
-            date - Duration::days(i64::from(date.weekday().num_days_from_monday()))
-        }
-        DatetimeUnit::Month => date.with_day(1)?,
-        DatetimeUnit::Quarter => {
-            NaiveDate::from_ymd_opt(date.year(), (date.month() - 1) / 3 * 3 + 1, 1)?
-        }
-        DatetimeUnit::Year => first_day_of_year(date.year())?,
-        DatetimeUnit::Decade => first_day_of_year(date.year().div_euclid(10) * 10)?,
-        DatetimeUnit::Century => first_day_of_year((date.year() - 1).div_euclid(100) * 100 + 1)?,
-        DatetimeUnit::Millennium => {
-            first_day_of_year((date.year() - 1).div_euclid(1000) * 1000 + 1)?
-        }
-        DatetimeUnit::TimeZone => {
-            unreachable!("date_trunc refuses the time zone units before truncating")
-        }
-    };
-    // A year before 1 is BC in PostgreSQL. Only the decade of years 1 to 9
-    // gets here, because the other units stay in the year of `time` or start
-    // at year 1.
-    assert!(day.year() >= 0, "date_trunc result before year 0");
-    if day.year() < 1 {
-        return None;
+    match crate::pg_type::truncate_timestamp(unit, timestamp)? {
+        Some(truncated) => Ok(Value::from_i64(truncated)),
+        None => Err(not_supported(format!(
+            "unit \"{lowered_field}\" not supported for type {type_name}"
+        ))),
     }
-    Some(day.and_time(NaiveTime::MIN))
 }
 
 fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
@@ -477,6 +388,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
                 "to_timestamp is not supported", None,
             )
         )?,
+        // FIXME(pg-catalog): `to_char` writes numbers only. The function that function_choice.rs names for a date or a timestamp stands for PostgreSQL's `to_char(timestamp, text)`, which is not ported.
+        "to_char_of_time_type"(FunctionArity::Exact(2), true) => {
+            if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {
+                None::<String>
+            } else {
+                return Err(to_char_not_supported());
+            }
+        },
         "pg_input_is_valid"(FunctionArity::Exact(2), true) => {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
         },
@@ -551,18 +470,10 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
 /// The timestamptz of `instant`, a reading of the system clock, with
 /// microseconds as PostgreSQL keeps them.
 fn timestamptz_at(instant: WallClockInstant) -> Timestamptz {
-    let time: NaiveDateTime = DateTime::from_timestamp(instant.secs, instant.micros * 1_000)
-        .expect("a system clock reading is a valid date and time")
-        .naive_utc();
-    Timestamptz(timestamp_text(time))
-}
-
-/// The text of `time` with microseconds, without trailing zeros of the
-/// fraction and without a dot that has no digits after it, as PostgreSQL
-/// prints it.
-fn timestamp_text(time: NaiveDateTime) -> String {
-    let text = time.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+    Timestamptz(crate::pg_type::timestamp_from_unix(
+        instant.secs,
+        i64::from(instant.micros),
+    ))
 }
 
 pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
@@ -612,16 +523,16 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     }
 }
 
-/// A `timestamptz` value in its text form, such as `2000-01-01 00:00:00.5`.
-/// Returning one gives the function the type `timestamptz`, so `now() + 1` is
-/// an error as in PostgreSQL instead of adding 1 to text.
-struct Timestamptz(String);
+/// A `timestamptz` value in its stored form, the microseconds since
+/// 2000-01-01. Returning one gives the function the type `timestamptz`, so
+/// `now() + 1` is an error as in PostgreSQL.
+struct Timestamptz(i64);
 
 impl ScalarReturn for Timestamptz {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("timestamptz"));
 
     fn into_value(self) -> Value {
-        Value::build_text(self.0)
+        Value::from_i64(self.0)
     }
 }
 
@@ -2045,6 +1956,8 @@ enum JsonElement {
     RegClass,
     /// The name of the type that has the value as its oid, as a JSON string.
     RegType,
+    /// A JSON string with the date as `2024-01-05`.
+    Date,
     /// A JSON string with a `T` between the date and the time.
     Timestamp,
     /// Like Timestamp, followed by the UTC offset `+00:00`.
@@ -2070,6 +1983,7 @@ impl JsonElement {
             "bytea" | "blob" => Self::Bytea,
             "regclass" => Self::RegClass,
             "regtype" => Self::RegType,
+            "date" => Self::Date,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::Timestamptz,
             "anyarray" | "any" | "unknown" | "null" => Self::Unknown,
@@ -2161,13 +2075,23 @@ fn write_json_element(
         (JsonElement::Jsonb, Value::Text(text)) => {
             write_jsonb_text(&read_json_document(text.as_str())?, json)
         }
-        (JsonElement::Timestamp, Value::Text(text)) => {
-            write_json_string(&text.as_str().replacen(' ', "T", 1), json)
+        (JsonElement::Date, Value::Numeric(Numeric::Integer(days))) => {
+            let date = i32::try_from(*days)
+                .map(crate::pg_type::date_text)
+                .map_err(|_| LimboError::InternalError(format!("{days} is not a date")))?;
+            write_json_string(&date, json)
         }
-        (JsonElement::Timestamptz, Value::Text(text)) => write_json_string(
-            &format!("{}+00:00", text.as_str().replacen(' ', "T", 1)),
-            json,
-        ),
+        (JsonElement::Timestamp, Value::Numeric(Numeric::Integer(micros))) => {
+            let text = crate::pg_type::timestamp_json_text(*micros)
+                .ok_or_else(|| LimboError::InternalError(format!("{micros} is not a timestamp")))?;
+            write_json_string(&text, json)
+        }
+        (JsonElement::Timestamptz, Value::Numeric(Numeric::Integer(micros))) => {
+            let text = crate::pg_type::timestamptz_json_text(*micros).ok_or_else(|| {
+                LimboError::InternalError(format!("{micros} is not a timestamptz"))
+            })?;
+            write_json_string(&text, json)
+        }
         // A numeric value is read as its text, such as `1.50`, and written as
         // numeric writes it, which is also a JSON number. NaN and the
         // infinities are not numbers, so they are strings.
@@ -2885,10 +2809,6 @@ fn hand_written_input_error(
             }
             None
         }
-        "date" => check_temporal_input(input, "date"),
-        "timestamp" => check_temporal_input(input, "timestamp"),
-        "timestamptz" => check_temporal_input(input, "timestamptz"),
-        "time" => check_temporal_input(input, "time"),
         "json" | "jsonb" => {
             if is_valid_json(trimmed) {
                 None
@@ -2957,24 +2877,6 @@ pub fn parse_pg_bool(text: &str) -> Option<bool> {
         Some(false)
     } else {
         None
-    }
-}
-
-/// Reads `input` as the date or time type `type_name` does when it stores a
-/// value, so `pg_input_is_valid` and the type agree on what is valid.
-fn check_temporal_input(input: &str, type_name: &'static str) -> Option<(String, String)> {
-    match exec_temporal_encode(
-        &Value::build_text(input.to_string()),
-        &Value::build_text(type_name),
-    ) {
-        Ok(_) => None,
-        Err(LimboError::InvalidDate(message)) => {
-            Some((message, SQLSTATE_INVALID_DATETIME_FORMAT.to_string()))
-        }
-        Err(LimboError::DatetimeFieldOverflow(message)) => {
-            Some((message, SQLSTATE_DATETIME_FIELD_OVERFLOW.to_string()))
-        }
-        Err(other) => unreachable!("temporal_encode of text failed with {other}"),
     }
 }
 

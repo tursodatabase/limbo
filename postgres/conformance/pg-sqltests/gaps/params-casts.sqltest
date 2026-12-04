@@ -178,15 +178,12 @@ expect {
 }
 
 # A-38: special values infinity/epoch
-@compat-gap "type:timestamptz"
 test special-values-infinity-epoch {
     SELECT 'infinity'::timestamptz, 'epoch'::timestamptz;
 }
 expect {
     infinity|1970-01-01 00:00:00+00
 }
-@sqlstate 22007
-expect @tursopg error {}
 
 # A-38: special value epoch
 test special-value-epoch {

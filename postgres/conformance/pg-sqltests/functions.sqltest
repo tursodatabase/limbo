@@ -3723,15 +3723,12 @@ expect @tursopg {
 
 # PostgreSQL has no year 0. A decade that starts before year 1 is BC in
 # PostgreSQL, which tursopg cannot store, so it refuses.
-@compat-gap "function:date_trunc"
 test date-trunc-decade-before-year-1 {
     SELECT date_trunc('decade', '0001-05-03 00:00:00+00'::timestamptz);
 }
 expect {
     0001-01-01 00:00:00+00 BC
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # Centuries and millennia of years 1 to 99 and 1 to 999 start at year 1.
 test date-trunc-century-millennium-low-years {

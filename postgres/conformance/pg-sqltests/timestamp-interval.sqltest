@@ -98,22 +98,26 @@ expect error {
     an interval part that is not an integer, 1.5, is not supported
 }
 
-@skip-if postgres "PostgreSQL accepts years past 9999 and BC"
-test timestamp-plus-interval-out-of-range {
+test timestamp-plus-interval-past-year-9999 {
     SELECT timestamp '9999-12-31' + interval '1 day';
 }
-@sqlstate 0A000
-expect error {
-    a result outside the years 1 to 9999 is not supported
+expect {
+    10000-01-01 00:00:00
 }
 
-@skip-if postgres "PostgreSQL accepts years past 9999 and BC"
 test timestamp-minus-interval-before-year-1 {
     SELECT timestamp '0001-01-01' - interval '1 day';
 }
-@sqlstate 0A000
+expect {
+    0001-12-31 00:00:00 BC
+}
+
+test timestamp-plus-interval-out-of-range {
+    SELECT timestamp '294276-12-31' + interval '1000 years';
+}
+@sqlstate 22008
 expect error {
-    a result outside the years 1 to 9999 is not supported
+    timestamp out of range
 }
 
 @compat-gap "type:interval"

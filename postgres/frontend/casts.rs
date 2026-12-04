@@ -15,8 +15,11 @@ use crate::pg_type::{
     bytea_to_int, check_oid_range, convert_float, int_to_bytea, name_input, type_input,
     IntegerType, NumericType,
 };
-use crate::pg_type::{mac_address_text, regtype_text, vector_text};
-use crate::text::{encode_bytea, value_text, TextType};
+use crate::pg_type::{
+    date_out_of_range, date_text, date_to_timestamp, mac_address_text, regtype_text,
+    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamptz_text, vector_text,
+};
+use crate::text::encode_bytea;
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
 use turso_core::types::Type;
@@ -48,6 +51,7 @@ pub(crate) enum CastType {
     Int2Vector,
     OidVector,
     Bytea,
+    Date,
     Timestamp,
     TimestampTz,
     Json,
@@ -81,6 +85,7 @@ impl CastType {
             Self::Int2Vector => "int2vector",
             Self::OidVector => "oidvector",
             Self::Bytea => "bytea",
+            Self::Date => "date",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
             Self::Json => "json",
@@ -119,6 +124,7 @@ impl CastType {
             "int2vector" => Self::Int2Vector,
             "oidvector" => Self::OidVector,
             "bytea" => Self::Bytea,
+            "date" => Self::Date,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
             "json" => Self::Json,
@@ -245,6 +251,10 @@ const CASTS: &[Cast] = &[
     cast(Numeric, Int8, A),
     cast(Numeric, Float4, I),
     cast(Numeric, Float8, I),
+    cast(Date, Timestamp, I),
+    cast(Date, TimestampTz, I),
+    cast(Timestamp, Date, A),
+    cast(TimestampTz, Date, A),
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
     cast(Json, Jsonb, A),
@@ -366,6 +376,12 @@ pub(crate) fn convert(
     {
         return read(Some(connection), text.as_str());
     }
+    if let (Value::Numeric(number), true, Date | Timestamp | TimestampTz) =
+        (value, source.is_string(), target)
+    {
+        let read = type_input(target.oid()).expect("a date or time type has an INPUT");
+        return read(Some(connection), &Value::Numeric(*number).to_string());
+    }
     if let (Bytea, Some(target)) = (source, target.integer_type()) {
         return from_bytea(value, target);
     }
@@ -378,6 +394,9 @@ pub(crate) fn convert(
     if let (Value::Text(text), Json, Jsonb) = (value, source, target) {
         let read = type_input(target.oid()).expect("jsonb has an INPUT");
         return read(Some(connection), text.as_str());
+    }
+    if let Some(converted) = between_date_and_timestamps(value, source, target) {
+        return converted;
     }
     if target.is_integer() {
         return to_integer(value, source, target);
@@ -394,6 +413,31 @@ pub(crate) fn convert(
         Bool => to_bool(value),
         Numeric => to_numeric(value, source),
         _ => Ok(value.clone()),
+    }
+}
+
+/// The cast between date, timestamp and timestamptz, for a value of the
+/// stored form. The session time zone is UTC, so a timestamp and a timestamptz
+/// store the same number.
+fn between_date_and_timestamps(
+    value: &Value,
+    source: CastType,
+    target: CastType,
+) -> Option<Result<Value>> {
+    let Value::Numeric(Numeric::Integer(stored)) = value else {
+        return None;
+    };
+    match (source, target) {
+        (Date, Timestamp | TimestampTz) => Some(
+            i32::try_from(*stored)
+                .map_err(|_| date_out_of_range())
+                .and_then(date_to_timestamp)
+                .map(Value::from_i64),
+        ),
+        (Timestamp | TimestampTz, Date) => {
+            Some(timestamp_to_date(*stored).map(|days| Value::from_i64(i64::from(days))))
+        }
+        _ => None,
     }
 }
 
@@ -627,6 +671,15 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         }
         (Value::Numeric(Numeric::Integer(n)), CastType::RegClass) => regclass_text(connection, *n),
         (Value::Numeric(Numeric::Integer(n)), CastType::RegType) => regtype_text(connection, *n),
+        (Value::Numeric(Numeric::Integer(stored)), CastType::Date) => i32::try_from(*stored)
+            .map(date_text)
+            .map_err(|_| date_out_of_range())?,
+        (Value::Numeric(Numeric::Integer(stored)), CastType::Timestamp) => {
+            timestamp_text(*stored).ok_or_else(timestamp_out_of_range)?
+        }
+        (Value::Numeric(Numeric::Integer(stored)), CastType::TimestampTz) => {
+            timestamptz_text(*stored).ok_or_else(timestamp_out_of_range)?
+        }
         (Value::Numeric(Numeric::Integer(n)), _) => n.to_string(),
         (Value::Numeric(Numeric::Float(f)), CastType::Float4) => float4_text(f64::from(*f) as f32),
         (Value::Numeric(Numeric::Float(f)), CastType::Float8) => float8_text(f64::from(*f)),
@@ -635,12 +688,6 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,
-                None => return Ok(value.clone()),
-            }
-        }
-        (Value::Text(_), CastType::TimestampTz) => {
-            match value_text(value, &TextType::TimestampTz, connection) {
-                Some(text) => text.into_owned(),
                 None => return Ok(value.clone()),
             }
         }

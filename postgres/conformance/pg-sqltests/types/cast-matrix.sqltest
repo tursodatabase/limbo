@@ -716,23 +716,17 @@ test cast-date-to-int4 {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:int4 -> date"
 test cast-int4-to-date {
     SELECT 5::date;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "cast:bool -> date"
 test cast-bool-to-date {
     SELECT true::date;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22007
-expect @tursopg error {}
 
 test cast-text-literal-to-json {
     SELECT '1'::json;
@@ -2286,7 +2280,6 @@ expect {
     2020-01-02
 }
 
-@compat-gap "cast:int4 -> date"
 test assign-int4-to-date-column {
     CREATE TABLE t (c date);
     INSERT INTO t VALUES (5);
@@ -2294,10 +2287,7 @@ test assign-int4-to-date-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "cast:date -> int4"
 test assign-date-to-int4-column {
     CREATE TABLE t (c int);
     INSERT INTO t VALUES ('2020-01-02'::date);
@@ -2305,8 +2295,6 @@ test assign-date-to-int4-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 23000
-expect @tursopg error {}
 
 test assign-date-to-text-column {
     CREATE TABLE t (c text);

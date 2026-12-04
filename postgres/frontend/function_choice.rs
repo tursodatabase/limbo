@@ -141,6 +141,19 @@ pub(crate) fn choose_function(
             refuse_untyped_next_to_enum(what, &args[..args.len().min(2)], false)?;
             FunctionChoice::LeftToTheEngine
         }
+        "to_char" if args.first().and_then(registered_time_type).is_some() => {
+            FunctionChoice::Chosen(ChosenFunction {
+                function: Some("to_char_of_time_type".to_string()),
+                cast_args: vec![],
+                cast_result: None,
+            })
+        }
+        "sum" | "avg" | "abs" | "length"
+            if args.first().and_then(registered_time_type).is_some() =>
+        {
+            refuse_time_types(&name, &args)?;
+            FunctionChoice::LeftToTheEngine
+        }
         "sum" => aggregate_of_floats(args, None),
         "avg" if windowed => aggregate_of_floats(args, Some("float8")),
         "avg" => match choose_numeric_aggregate(&name, &args) {
@@ -322,6 +335,37 @@ fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice 
         cast_args: vec![],
         cast_result: Some(type_named("numeric")),
     })
+}
+
+/// The registered date, timestamp or timestamptz type of an operand.
+fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
+    let OperandType::Registered(ty) = arg else {
+        return None;
+    };
+    if ty.array_dimensions > 0 {
+        return None;
+    }
+    match ty.name.to_ascii_lowercase().as_str() {
+        "date" => Some("date"),
+        "timestamp" => Some("timestamp"),
+        "timestamptz" => Some("timestamptz"),
+        _ => None,
+    }
+}
+
+/// Fails with 42883 for the function `name` of a date, timestamp or
+/// timestamptz, which PostgreSQL has no such function for.
+///
+/// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg`, `abs` and `length` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
+fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
+    let Some(time_type) = args.first().and_then(registered_time_type) else {
+        return Ok(());
+    };
+    let type_name = crate::functions::format_type(
+        crate::catalog::pg_type_oid(time_type).expect("a time type has a pg_type oid"),
+        -1,
+    );
+    Err(crate::functions::undefined_function(name, &[&type_name]))
 }
 
 /// Casts each numeric and float argument to text, as PostgreSQL writes an argument of

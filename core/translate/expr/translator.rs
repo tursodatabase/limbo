@@ -1954,12 +1954,8 @@ fn translate_function_call_expr(
                 | ScalarFunc::BooleanToInt
                 | ScalarFunc::IntToBoolean
                 | ScalarFunc::ValidateIpAddr
-                | ScalarFunc::TemporalEncode
                 | ScalarFunc::EnumInvalidLabel
                 | ScalarFunc::NumericFit
-                | ScalarFunc::DatePlus
-                | ScalarFunc::DateMinus
-                | ScalarFunc::DateDiff
                 | ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayLower
                 | ScalarFunc::ArrayUpper

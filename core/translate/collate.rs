@@ -1012,8 +1012,8 @@ fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> 
 /// FIXME(pg-catalog): HACK. This hand-written pair stands in for pg_operator's
 /// comparison operators of timestamp with timestamptz and for pg_cast's
 /// implicit cast of timestamp to timestamptz. It is correct ONLY because both
-/// types store the same UTC text and the session time zone is always UTC, so
-/// the stored texts compare as PostgreSQL's values do. It becomes WRONG as
+/// types store the same number of microseconds and the session time zone is
+/// always UTC, so the stored numbers compare as PostgreSQL's values do. It becomes WRONG as
 /// soon as a session time zone other than UTC exists (a SET TIME ZONE, or a
 /// TimeZone setting): then a timestamp must be read in that zone before it is
 /// compared. It covers comparisons of the two scalar types only ([check_comparable] with
