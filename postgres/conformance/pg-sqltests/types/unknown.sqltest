@@ -1,0 +1,28 @@
+# The unknown type: a pseudo-type, which is the type of an expression and
+# never of a column.
+
+@database :memory:
+
+test unknown-is-a-pseudo-type {
+    SELECT typname, typtype, typcategory, typlen FROM pg_type WHERE typname = 'unknown';
+}
+expect {
+    unknown|p|X|-2
+}
+
+test a-column-cannot-have-the-unknown-type {
+    CREATE TABLE t (c unknown);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type unknown
+}
+
+test a-column-cannot-be-added-with-the-unknown-type {
+    CREATE TABLE t (id int);
+    ALTER TABLE t ADD COLUMN c unknown;
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type unknown
+}
