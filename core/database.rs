@@ -4375,7 +4375,7 @@ fn journal_mode_mvcc_pragma() -> ast::Stmt {
     }
 }
 
-/// Keeps both files in the same journal mode until DETACH.
+/// Blocks journal-mode changes on the main and attached databases until DETACH.
 pub struct AttachedJournalModes {
     pub(crate) _main: JournalModeReadGuard,
     pub(crate) _attached: JournalModeReadGuard,

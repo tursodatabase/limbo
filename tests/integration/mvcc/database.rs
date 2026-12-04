@@ -7275,6 +7275,46 @@ fn journal_mode_change_waits_for_an_idle_transaction() {
 }
 
 #[test]
+fn journal_mode_change_waits_for_a_pending_wal_cache_flush() {
+    let path = "journal-mode-pending-cache-flush.db";
+    let io = Arc::new(QueuedIo::new());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let writer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let peer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    writer.execute("CREATE TABLE t(x)").unwrap();
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    // Cache page 1 so the peer can try the switch without driving I/O for the flush.
+    peer.execute("PRAGMA journal_mode").unwrap();
+
+    writer.execute("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    let flush = writer.cacheflush().unwrap();
+    writer.execute("ROLLBACK").unwrap();
+    // The transaction has released its locks, but the VFS still owns its WAL write.
+    assert!(io
+        .pending_events()
+        .iter()
+        .any(|event| event.kind == QueuedIoOpKind::Pwritev && event.path.ends_with("-wal")));
+    let change = peer.execute("PRAGMA journal_mode=mvcc");
+    assert!(matches!(change, Err(LimboError::Busy)), "{change:?}");
+
+    for completion in flush {
+        io.wait_for_completion(completion).unwrap();
+    }
+    assert_eq!(
+        get_rows(&peer, "PRAGMA journal_mode=mvcc")[0][0].to_string(),
+        "mvcc"
+    );
+    assert_eq!(
+        get_rows(&peer, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(0)
+    );
+}
+
+#[test]
 fn journal_mode_keeps_the_original_header_write_error() {
     for next in ["wal", "mvcc"] {
         assert_journal_header_write_error(next);
