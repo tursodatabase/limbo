@@ -848,24 +848,28 @@ fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoi
     let Some(types) = types.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
         return OperatorChoice::LeftToTheEngine;
     };
-    let Some(function) = operator_function(op, &types) else {
-        return OperatorChoice::LeftToTheEngine;
-    };
+    let function = operator_function(op, &types);
     let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
     let takes_these = |row: &&Operator| match oids[..] {
         [right] => row.name == op && row.left == NONE && row.right == right,
         [left, right] => row.name == op && row.left == left && row.right == right,
         _ => false,
     };
-    let row = OPERATORS
-        .iter()
-        .find(takes_these)
-        .expect("an operator function is the oprcode of a row");
+    let Some(row) = OPERATORS.iter().find(takes_these) else {
+        assert!(
+            function.is_none(),
+            "an operator function is the oprcode of a row"
+        );
+        return OperatorChoice::LeftToTheEngine;
+    };
+    if function.is_none() && types.iter().any(|ty| ty.engine.is_some()) {
+        return OperatorChoice::LeftToTheEngine;
+    }
     OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: types.iter().map(|ty| ty.cast_to.clone()).collect(),
         cast_operands: vec![],
-        function: Some(function),
+        function,
     })
 }
 
