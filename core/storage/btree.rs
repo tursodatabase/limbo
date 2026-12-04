@@ -1739,6 +1739,18 @@ impl BTreeCursor {
                                 "payload size is smaller than local payload bytes".to_string(),
                             )
                         })? as usize;
+                // The payload size comes from the cell. A chain has at most one page for each
+                // page of the database, so a larger size means that the cell is corrupt. Without
+                // this check, a chain that loops reads pages until the memory is used up.
+                let database_size =
+                    return_if_io!(self.pager.with_header(|header| header.database_size)).get();
+                let max_overflow_bytes =
+                    database_size as u64 * (self.pager.usable_space() as u64 - 4);
+                if unlikely(remaining_to_read as u64 > max_overflow_bytes) {
+                    crate::bail_corrupt_error!(
+                        "payload of {payload_size} bytes needs more overflow pages than the {database_size} pages of the database"
+                    );
+                }
                 // We must not populate `read_overflow_state` before the page
                 // is actually produced — otherwise an `IO(spill_c)` yield
                 // would leave `read_overflow_state` half-initialized on a
@@ -8470,6 +8482,18 @@ impl BTreeCursor {
         offset: usize,
         len: usize,
     ) -> IOResultOr<&[u8]> {
+        if len > self.usable_space() {
+            // The payload size comes from the cell. A read of more bytes than the database has
+            // means that the cell is corrupt. Without this check, the buffer for the read can
+            // use up the memory before the overflow chain ends.
+            let database_size =
+                return_if_io!(self.pager.with_header(|header| header.database_size)).get();
+            if unlikely(len as u64 > database_size as u64 * self.usable_space() as u64) {
+                crate::bail_corrupt_error!(
+                    "read of {len} payload bytes is larger than the {database_size} pages of the database"
+                );
+            }
+        }
         self.ensure_payload_layout()?;
         let mut kept = std::mem::take(self.blob_cache.kept_read_mut(which));
         if !(kept.valid && kept.offset == offset && kept.len == len) {
