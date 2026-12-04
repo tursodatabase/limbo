@@ -1220,7 +1220,8 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "REAL" | "FLOAT" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL" => {
             Type::FLOAT8
         }
-        "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER VARYING" | "CHARACTER" => Type::TEXT,
+        "CHAR" => Type::CHAR,
+        "TEXT" | "VARCHAR" | "CHARACTER VARYING" | "CHARACTER" => Type::TEXT,
         "NAME" => Type::NAME,
         "BLOB" | "BYTEA" => Type::BYTEA,
         "BOOLEAN" | "BOOL" => Type::BOOL,

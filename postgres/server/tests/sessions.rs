@@ -160,6 +160,32 @@ fn computed_bytea_is_described_as_bytea() {
     );
 }
 
+/// A "char" value is described as "char", whether it is a column, a cast or a
+/// column of a catalog, and is sent as its character.
+#[test]
+fn char_values_are_described_as_char() {
+    const CHAR_OID: u32 = 18;
+    let server = TestServer::start();
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t1 (c \"char\")");
+    query(&mut client, "INSERT INTO t1 VALUES ('r')");
+    assert_eq!(
+        column_type_oids(&mut client, "SELECT c, 'a'::\"char\" FROM t1"),
+        vec![CHAR_OID, CHAR_OID]
+    );
+    assert_eq!(
+        column_type_oids(
+            &mut client,
+            "SELECT relkind FROM pg_class WHERE relname = 't1'"
+        ),
+        vec![CHAR_OID]
+    );
+    assert_eq!(
+        column_type_oids(&mut client, "SELECT c FROM (SELECT c FROM t1) s"),
+        vec![CHAR_OID]
+    );
+}
+
 #[test]
 fn slow_statement_does_not_stall_other_clients() {
     // With one worker thread, a statement that holds the worker stops all
