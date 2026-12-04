@@ -3267,6 +3267,28 @@ impl BTreeCursor {
                 WriteState::Start => {
                     let page = self.stack.top();
 
+                    // The descent to this page does not check the page types of the children,
+                    // so a corrupt file can put a page of an index b-tree in a table b-tree,
+                    // or the reverse. SQLite checks this in getAndInitPage(). An index insert
+                    // can stop on an interior page to overwrite an equal interior cell.
+                    let page_type = page.get_contents().page_type()?;
+                    let page_type_fits_key = match bkey {
+                        BTreeKey::TableRowId(_) => page_type == PageType::TableLeaf,
+                        BTreeKey::IndexKey(_) => {
+                            matches!(page_type, PageType::IndexLeaf | PageType::IndexInterior)
+                        }
+                    };
+                    crate::assert_or_bail_corrupt!(
+                        page_type_fits_key,
+                        "insert of a {} key into page {} of type {page_type:?}",
+                        if bkey.maybe_rowid().is_some() {
+                            "table"
+                        } else {
+                            "index"
+                        },
+                        page.get().id()
+                    );
+
                     // get page and find cell
                     let cell_idx = {
                         self.pager.add_dirty(&page)?;
@@ -3790,6 +3812,10 @@ impl BTreeCursor {
                     panic!("balance_non_root: unexpected state {sub_state:?}")
                 }
                 BalanceSubState::NonRootPickSiblings => {
+                    // The page numbers of the siblings come from the file, so they are checked
+                    // against the database size before they are read.
+                    let database_size =
+                        return_if_io!(self.pager.with_header(|header| header.database_size)).get();
                     // Since we are going to change the btree structure, let's forget our cached knowledge of the rightmost page.
                     let _ = self.move_to_right_state.1.take();
 
@@ -3926,40 +3952,12 @@ impl BTreeCursor {
                         unsafe { buf.add(start_of_cell) }
                     };
 
-                    // load sibling pages
-                    // start loading right page first
+                    // Read the page numbers of the siblings from the parent, right to left.
+                    let mut sibling_pgnos = [0u32; MAX_SIBLING_PAGES_TO_BALANCE];
                     let mut pgno: u32 =
                         unsafe { right_pointer.cast::<u32>().read_unaligned().swap_bytes() };
-                    let current_sibling = sibling_pointer;
-                    let group =
-                        sibling_load_group.get_or_insert_with(|| CompletionGroup::new(|_| {}));
-                    for i in (0..=current_sibling).rev() {
-                        match self.pager.read_page_into(pgno as i64, Some(group)) {
-                            Err(e) => {
-                                mark_unlikely();
-                                tracing::error!("error reading page {}: {}", pgno, e);
-                                // Drain any in-flight reads we accumulated
-                                // across previous iterations / yields so the
-                                // IO scheduler can finalize them before we
-                                // bail out.
-                                self.pager.io.drain_completions(group.completions())?;
-                                *sibling_load_group = None;
-                                return Err(e);
-                            }
-                            Ok(IOResult::Done((page, _))) => {
-                                pages_to_balance[i].replace(PinGuard::new(page));
-                            }
-                            Ok(IOResult::IO(IOCompletions(spill_c))) => {
-                                // Spill yield. The loop is fully re-entrant:
-                                // on re-entry we re-execute from the top of
-                                // `NonRootPickSiblings`, the pager's
-                                // `pending_reads` returns the same PageRef
-                                // for the in-flight sibling (its read is
-                                // already in the group), and cache hits for
-                                // previously-loaded siblings need no read.
-                                io_yield_one!(spill_c);
-                            }
-                        }
+                    for i in (0..=sibling_pointer).rev() {
+                        sibling_pgnos[i] = pgno;
                         if i == 0 {
                             break;
                         }
@@ -4019,6 +4017,63 @@ impl BTreeCursor {
                         }
                     }
 
+                    // Like getAndInitPage() in SQLite, check the page numbers before the reads.
+                    // A page that is also an ancestor or that is two of the siblings would make
+                    // the balance write one page twice.
+                    for (i, &pgno) in sibling_pgnos[..sibling_count].iter().enumerate() {
+                        if unlikely(pgno < 2 || pgno > database_size) {
+                            crate::bail_corrupt_error!(
+                                "sibling page {pgno} of parent page {} is out of range, database size is {database_size}",
+                                parent_page.get().id()
+                            );
+                        }
+                        let is_ancestor = (0..=parent_page_idx).any(|level| {
+                            self.stack
+                                .get_page_at_level(level)
+                                .is_some_and(|page| page.get().id() == pgno as usize)
+                        });
+                        if unlikely(is_ancestor || sibling_pgnos[..i].contains(&pgno)) {
+                            crate::bail_corrupt_error!(
+                                "sibling page {pgno} of parent page {} is used twice in the b-tree",
+                                parent_page.get().id()
+                            );
+                        }
+                    }
+
+                    // load sibling pages
+                    // start loading right page first
+                    let group =
+                        sibling_load_group.get_or_insert_with(|| CompletionGroup::new(|_| {}));
+                    for i in (0..sibling_count).rev() {
+                        let pgno = sibling_pgnos[i];
+                        match self.pager.read_page_into(pgno as i64, Some(group)) {
+                            Err(e) => {
+                                mark_unlikely();
+                                tracing::error!("error reading page {}: {}", pgno, e);
+                                // Drain any in-flight reads we accumulated
+                                // across previous iterations / yields so the
+                                // IO scheduler can finalize them before we
+                                // bail out.
+                                self.pager.io.drain_completions(group.completions())?;
+                                *sibling_load_group = None;
+                                return Err(e);
+                            }
+                            Ok(IOResult::Done((page, _))) => {
+                                pages_to_balance[i].replace(PinGuard::new(page));
+                            }
+                            Ok(IOResult::IO(IOCompletions(spill_c))) => {
+                                // Spill yield. The loop is fully re-entrant:
+                                // on re-entry we re-execute from the top of
+                                // `NonRootPickSiblings`, the pager's
+                                // `pending_reads` returns the same PageRef
+                                // for the in-flight sibling (its read is
+                                // already in the group), and cache hits for
+                                // previously-loaded siblings need no read.
+                                io_yield_one!(spill_c);
+                            }
+                        }
+                    }
+
                     balance_info.replace(BalanceInfo {
                         pages_to_balance,
                         rightmost_pointer: right_pointer,
@@ -4041,6 +4096,32 @@ impl BTreeCursor {
                 BalanceSubState::NonRootDoBalancing => {
                     // Ensure all involved pages are in memory.
                     let balance_info = balance_info.as_mut().unwrap();
+                    // Like balance_nonroot() in SQLite, check the page types of the siblings
+                    // before any page changes. The siblings must all have the same type, and
+                    // they must be in the same kind of b-tree as the parent.
+                    let parent_is_index = matches!(
+                        self.stack.top_ref().get_contents().page_type()?,
+                        PageType::IndexInterior
+                    );
+                    let mut page_type_of_siblings = None;
+                    for page in balance_info
+                        .pages_to_balance
+                        .iter()
+                        .take(balance_info.sibling_count)
+                    {
+                        let page = page.as_ref().unwrap();
+                        let page_type = page.get_contents().page_type()?;
+                        let is_index =
+                            matches!(page_type, PageType::IndexLeaf | PageType::IndexInterior);
+                        let first_type = *page_type_of_siblings.get_or_insert(page_type);
+                        crate::assert_or_bail_corrupt!(
+                            page_type == first_type && is_index == parent_is_index,
+                            "sibling page {} has type {page_type:?}, expected {first_type:?} in a b-tree whose parent page {} is an {} page",
+                            page.get().id(),
+                            self.stack.top_ref().get().id(),
+                            if parent_is_index { "index" } else { "table" }
+                        );
+                    }
                     for page in balance_info
                         .pages_to_balance
                         .iter()
@@ -4373,9 +4454,10 @@ impl BTreeCursor {
                             let needs_new_page = i + 1 >= sibling_count_new;
                             if needs_new_page {
                                 sibling_count_new = i + 2;
-                                turso_assert!(
-                                    sibling_count_new <= 5,
-                                    "it is corrupt to require more than 5 pages to balance 3 siblings"
+                                crate::assert_or_bail_corrupt!(
+                                    sibling_count_new <= MAX_NEW_SIBLING_PAGES_AFTER_BALANCE,
+                                    "balance needs more than {MAX_NEW_SIBLING_PAGES_AFTER_BALANCE} pages for {} siblings",
+                                    balance_info.sibling_count
                                 );
 
                                 new_page_sizes[sibling_count_new - 1] = 0;
@@ -4448,6 +4530,19 @@ impl BTreeCursor {
                             sibling_count_new = i + 1;
                             break;
                         }
+                        // Each new page except the last must get at least one cell. When it
+                        // gets none, the sizes that the siblings report are wrong. SQLite has
+                        // the same check.
+                        let previous_cumulative = if i > 0 {
+                            cell_array.cell_count_per_page_cumulative[i - 1]
+                        } else {
+                            0
+                        };
+                        crate::assert_or_bail_corrupt!(
+                            cell_array.cell_count_per_page_cumulative[i] > previous_cumulative,
+                            "balance gives no cells to new sibling {i} of parent page {}",
+                            self.stack.top_ref().get().id()
+                        );
                         i += 1;
                         if i >= sibling_count_new {
                             break;
@@ -4569,13 +4664,18 @@ impl BTreeCursor {
 
                         new_page_sizes[i] = size_right_page;
                         new_page_sizes[i - 1] = size_left_page;
-                        turso_assert_greater_than!(
-                            cell_array.cell_count_per_page_cumulative[i - 1],
-                            if i > 1 {
-                                cell_array.cell_count_per_page_cumulative[i - 2]
-                            } else {
-                                0
-                            }
+                        // A corrupt file can give the siblings sizes that leave a page
+                        // with no cells here. SQLite has the same check.
+                        let previous_cumulative = if i > 1 {
+                            cell_array.cell_count_per_page_cumulative[i - 2]
+                        } else {
+                            0
+                        };
+                        crate::assert_or_bail_corrupt!(
+                            cell_array.cell_count_per_page_cumulative[i - 1] > previous_cumulative,
+                            "balance gives no cells to new sibling {} of parent page {}",
+                            i - 1,
+                            self.stack.top_ref().get().id()
                         );
                     }
 
@@ -5168,7 +5268,11 @@ impl BTreeCursor {
     ) {
         let mut valid = true;
         let mut current_index_cell = 0;
-        for cell_idx in 0..parent_contents.cell_count() {
+        // Check only the divider cells that the balance wrote. The other cells of the parent
+        // come from the file, and a corrupt file can have a cell that points to the parent.
+        let written_dividers = balance_info.first_divider_cell
+            ..balance_info.first_divider_cell + sibling_count_new.saturating_sub(1);
+        for cell_idx in written_dividers.take_while(|&idx| idx < parent_contents.cell_count()) {
             let cell = parent_contents.cell_get(cell_idx, usable_space).unwrap();
             match cell {
                 BTreeCell::TableInteriorCell(table_interior_cell) => {

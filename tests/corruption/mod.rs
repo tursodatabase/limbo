@@ -386,11 +386,26 @@ fn btree_operations_on_corrupt_file_terminate_with_bounded_memory() {
 /// Cases that panicked before a fix. Each fix of a panic on a corrupt file
 /// adds the `(CORRUPTION_SEED, CORRUPTION_CASE)` that found it.
 const CASES_THAT_MUST_NOT_PANIC: &[(u64, u64)] = &[
+    (1, 10),
+    (1, 47),
+    (1, 77),
+    (1, 79),
+    (1, 90),
+    (1, 109),
+    (1, 148),
     (2, 2),
+    (2, 41),
+    (2, 97),
+    (3, 0),
+    (3, 4),
     (3, 15),
     (3, 16),
+    (3, 51),
+    (3, 89),
     (3, 108),
     (4, 14),
+    (4, 109),
+    (7, 103),
 ];
 
 #[test]
