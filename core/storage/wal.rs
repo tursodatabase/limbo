@@ -49,6 +49,7 @@ use crate::{
     bail_corrupt_error, io_yield_one, Buffer, Completion, CompletionError, IOContext, LimboError,
     Result, SyncMode,
 };
+use turso_macros::spec;
 
 /// this contains the frame to rollback to and its associated checksum.
 #[derive(Debug, Clone)]
@@ -1353,6 +1354,29 @@ impl WalCoordination for InProcessWalCoordination {
             .store(true, Ordering::Release);
     }
 
+    // Unit tests seed the frame cache with arbitrary frames, so the
+    // preconditions run only outside `cfg(test)`. `frame_id` can be at or
+    // below the high-water mark: after another process truncates the WAL,
+    // the high-water mark of this process is stale, and the body drops the
+    // stale mappings.
+    // An append of a new frame checks only the list of `page_id`. A check of
+    // the full frame cache after each frame makes a transaction with many
+    // frames quadratic. A reuse of a frame slot can leave a stale mapping in
+    // any list, so it checks the full frame cache.
+    #[spec(
+        #[cfg(not(test))]
+        requires: frame_id > Self::snapshot_of(&self.shared.read()).max_frame,
+        captures: [
+            self.shared.read().runtime.frame_cache_high_water.load(Ordering::Acquire) as old_high_water
+        ],
+        ensures: [
+            |_out| {
+                let shared = self.shared.read();
+                page_frames_end_at(&shared, page_id, frame_id)
+                    && (frame_id > old_high_water || frame_cache_is_ordered(&shared))
+            }
+        ],
+    )]
     fn cache_frame(&self, page_id: u64, frame_id: u64) {
         let shared = self.shared.read();
         let mut frame_cache = shared.runtime.frame_cache.lock();
@@ -3583,6 +3607,15 @@ impl Wal for WalFile {
 
     /// Begin a write transaction
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        ensures: [
+            |out| out.is_err() || (self.holds_write_lock() && {
+                let snapshot = self.load_coordination_snapshot();
+                self.max_frame.load(Ordering::Acquire) == snapshot.max_frame
+                    && self.checkpoint_seq.load(Ordering::Acquire) == snapshot.checkpoint_seq
+            })
+        ],
+    )]
     fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> Result<()> {
         tracing::debug!("begin_write_tx");
         let begin_write_result: Result<()> = {
@@ -3695,6 +3728,12 @@ impl Wal for WalFile {
         id = "aristos:wal_find_frame_range_invariant",
         verify = "full",
         parent = "wal_protocol_correctness"
+    )]
+    #[spec(
+        ensures: [
+            |out| !matches!(out, Ok(Some(frame)) if *frame < self.min_frame.load(Ordering::Acquire)
+                || *frame > frame_watermark.unwrap_or_else(|| self.max_frame.load(Ordering::Acquire)))
+        ],
     )]
     fn find_frame(&self, page_id: u64, frame_watermark: Option<u64>) -> Result<Option<u64>> {
         #[cfg(not(feature = "conn_raw_api"))]
@@ -4183,6 +4222,14 @@ impl Wal for WalFile {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        captures: [self.load_coordination_snapshot().nbackfills as nbackfills_before],
+        ensures: [
+            |out| !matches!(out, Ok(IOResult::Done(r)) if r.wal_checkpoint_backfilled > r.wal_total_backfilled
+                || r.wal_total_backfilled > r.wal_max_frame
+                || r.wal_total_backfilled < nbackfills_before)
+        ],
+    )]
     fn checkpoint(
         &self,
         pager: &Pager,
@@ -4314,7 +4361,16 @@ impl Wal for WalFile {
         self.last_checksum()
     }
     #[instrument(skip_all, level = Level::DEBUG)]
-
+    #[spec(
+        captures: [rollback_to.as_ref().map(|r| r.frame) as target],
+        ensures: [
+            |_out| self.max_frame.load(Ordering::Acquire)
+                == target.unwrap_or_else(|| self.load_coordination_snapshot().max_frame),
+            |_out| self.with_shared(|shared| frame_cache_is_ordered(shared)
+                && shared.runtime.frame_cache_high_water.load(Ordering::Acquire)
+                    <= self.max_frame.load(Ordering::Acquire))
+        ],
+    )]
     fn rollback(&self, rollback_to: Option<RollbackTo>) {
         let is_savepoint = rollback_to.is_some();
         let snapshot = self.load_coordination_snapshot();
@@ -4452,6 +4508,13 @@ impl Wal for WalFile {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        requires: [self.holds_write_lock()],
+        ensures: [
+            |out| out.is_err()
+                || self.load_coordination_snapshot().max_frame == self.max_frame.load(Ordering::Acquire)
+        ],
+    )]
     fn finish_append_frames_commit(&self) -> Result<()> {
         let max_frame = self.max_frame.load(Ordering::Acquire);
         let last_checksum = self.last_checksum();
@@ -4695,6 +4758,12 @@ impl Wal for WalFile {
 
     /// For each prepared frame, update in-memory WAL index and rolling checksum.
     /// and advance max_frame to make frames visible to readers.
+    #[spec(
+        requires: [
+            self.holds_write_lock(),
+            prepared_frames_follow(self.max_frame.load(Ordering::Acquire), batches)
+        ],
+    )]
     fn commit_prepared_frames(&self, batches: &[PreparedFrames]) {
         for batch in batches {
             for (page, frame_id, checksum) in &batch.metadata {
@@ -6233,6 +6302,58 @@ impl WalFileShared {
         );
         self.runtime.overflow_fallback_coverage = restored.runtime.overflow_fallback_coverage;
     }
+}
+
+/// Spec helper: each page's frame list is strictly ascending and no cached
+/// frame is above the frame cache high-water mark.
+#[cfg(anodized_panic)]
+fn frame_cache_is_ordered(shared: &WalFileShared) -> bool {
+    let high_water = shared
+        .runtime
+        .frame_cache_high_water
+        .load(Ordering::Acquire);
+    shared.runtime.frame_cache.lock().values().all(|frames| {
+        frames.windows(2).all(|pair| pair[0] < pair[1])
+            && frames.last().is_none_or(|&frame| frame <= high_water)
+    })
+}
+
+/// Spec helper: the frame list of `page_id` is in ascending order and ends at
+/// `frame_id`, and the high-water mark of the frame cache is `frame_id`.
+#[cfg(anodized_panic)]
+fn page_frames_end_at(shared: &WalFileShared, page_id: u64, frame_id: u64) -> bool {
+    let high_water = shared
+        .runtime
+        .frame_cache_high_water
+        .load(Ordering::Acquire);
+    high_water == frame_id
+        && shared
+            .runtime
+            .frame_cache
+            .lock()
+            .get(&page_id)
+            .is_some_and(|frames| {
+                frames.windows(2).all(|pair| pair[0] < pair[1]) && frames.last() == Some(&frame_id)
+            })
+}
+
+/// Spec helper: the prepared frames continue the WAL at `max_frame + 1`
+/// without gaps, and each batch ends at its last frame.
+#[cfg(anodized_panic)]
+fn prepared_frames_follow(max_frame: u64, batches: &[PreparedFrames]) -> bool {
+    let mut next = max_frame + 1;
+    for batch in batches {
+        for (_, frame_id, _) in &batch.metadata {
+            if *frame_id != next {
+                return false;
+            }
+            next += 1;
+        }
+        if batch.final_max_frame != next - 1 {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -10383,13 +10504,6 @@ pub mod test {
 
         // Next write should start a new sequence at frame 1.
         commit_user_version(&conn, 1);
-        conn.pager
-            .load()
-            .wal
-            .as_ref()
-            .unwrap()
-            .finish_append_frames_commit()
-            .unwrap();
         let new_max = wal_shared.read().metadata.max_frame.load(Ordering::SeqCst);
         assert_eq!(new_max, 1, "first append after RESTART starts at frame 1");
     }

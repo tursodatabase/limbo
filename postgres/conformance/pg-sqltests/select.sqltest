@@ -1362,8 +1362,7 @@ expect {
     2
 }
 
-# ARRAY subqueries cannot yet read aggregates computed by an outer query.
-@compat-gap "syntax:array-subquery"
+# Each arm of a compound ARRAY subquery reads an aggregate the outer query computes.
 test array-subquery-compound-outer-aggregate {
     CREATE TABLE t(g INTEGER, x INTEGER);
     INSERT INTO t VALUES (1,10), (1,20), (2,7);
@@ -1375,9 +1374,6 @@ expect {
     1|{30,0}
     2|{7,0}
     {37,0}
-}
-@sqlstate 42803
-expect @tursopg error {
 }
 
 setup having_t {
@@ -1406,6 +1402,25 @@ test having-without-group-by-keeps-one-group-for-an-empty-table {
 }
 expect {
     0|
+}
+
+# HAVING makes the query an aggregate query, so HAVING can call an aggregate
+# when the result columns call none.
+@setup having_t
+test having-without-group-by-calls-an-aggregate-that-no-result-column-calls {
+    SELECT 1 FROM t HAVING count(*) > 0;
+    SELECT 1 FROM t HAVING sum(y) > 1000;
+}
+expect {
+    1
+}
+
+@setup having_t
+test having-aggregate-without-group-by-in-subqueries {
+    SELECT EXISTS (SELECT 1 FROM t HAVING count(*) > 0), (SELECT 1 FROM t HAVING count(*) > 0);
+}
+expect {
+    t|1
 }
 
 @compat-gap "syntax:having"
@@ -2516,6 +2531,7 @@ expect @tursopg error {
     type "time" is not supported
 }
 
+@compat-gap "syntax:RANGE offset over numeric"
 test window-range-offset-over-bigint-and-numeric {
     CREATE TABLE range_offsets(b bigint, n numeric(10, 2));
     INSERT INTO range_offsets VALUES (1, 1), (2, 2.5), (4, 4);
@@ -2530,6 +2546,10 @@ expect {
     1.00|2
     2.50|2
     4.00|1
+}
+@sqlstate 42000
+expect @tursopg error {
+    frame ending offset must be a non-negative number
 }
 
 @compat-gap "syntax:window-range-offset"
@@ -3254,6 +3274,19 @@ test error-distinct-order-by-aggregate-outside-the-select-list {
 }
 @sqlstate 42P10
 expect error {}
+
+# In PostgreSQL an aggregate in ORDER BY makes the query an aggregate query.
+# tursopg does not compute an aggregate that only ORDER BY calls.
+@setup distinct_rows
+@compat-gap "syntax:order-by"
+test order-by-aggregate-makes-an-aggregate-query {
+    SELECT 1 FROM distinct_rows ORDER BY max(a);
+}
+expect {
+    1
+}
+@sqlstate 42803
+expect @tursopg error {}
 
 @setup distinct_rows
 test error-distinct-in-a-subquery-order-by-column-outside-the-select-list {

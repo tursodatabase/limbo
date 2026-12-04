@@ -34,10 +34,11 @@ use crate::translate::expr::expr_type::{
     base_value_type, decode_type, first_and_third_arguments, iif_values, query_column_type,
     value_type, BuiltinType, ExprType,
 };
-use crate::translate::expr::{takes_input_of_type, walk_expr, WalkControl};
+use crate::translate::expr::{
+    bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
+};
 use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
-use crate::translate::planner::ROWID_STRS;
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
 use crate::types::Conversion;
@@ -54,104 +55,8 @@ use crate::{bail_parse_error, turso_assert, turso_assert_eq, Result};
 use crate::{Connection, Value, MAIN_DB_ID};
 
 use crate::ast;
-use crate::ast::ColumnDefinition;
+use crate::ast::{ColumnDefinition, TableInternalId};
 use turso_ext::VTabKind;
-
-/// Validate a CHECK constraint expression at CREATE TABLE / ALTER TABLE ADD COLUMN time.
-/// Rejects non-existent columns, non-existent functions, aggregates, window functions,
-/// bind parameters, and subqueries.
-pub(crate) fn validate_check_expr(
-    expr: &ast::Expr,
-    table_name: &str,
-    column_names: &[&str],
-    resolver: &CatalogContext,
-) -> Result<()> {
-    let normalized_table = normalize_ident(table_name);
-    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-        match e {
-            ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                let n = normalize_ident(name.as_str());
-                if !column_names.iter().any(|c| normalize_ident(c) == n)
-                    && !ROWID_STRS.iter().any(|r| r.eq_ignore_ascii_case(&n))
-                {
-                    bail_parse_error!("no such column: {}", name.as_str());
-                }
-            }
-            ast::Expr::Qualified(tbl, col) => {
-                if normalize_ident(tbl.as_str()) != normalized_table {
-                    bail_parse_error!("no such column: {}.{}", tbl.as_str(), col.as_str());
-                }
-                let cn = normalize_ident(col.as_str());
-                if !column_names.iter().any(|c| normalize_ident(c) == cn)
-                    && !ROWID_STRS.iter().any(|r| r.eq_ignore_ascii_case(&cn))
-                {
-                    bail_parse_error!("no such column: {}", col.as_str());
-                }
-            }
-            ast::Expr::DoublyQualified(db, tbl, col) => {
-                bail_parse_error!(
-                    "no such column: {}.{}.{}",
-                    db.as_str(),
-                    tbl.as_str(),
-                    col.as_str()
-                );
-            }
-            ast::Expr::FunctionCall {
-                name,
-                args,
-                filter_over,
-                order_by,
-                distinctness: _distinctness,
-                within_group: _within_group,
-            } => {
-                super::expr::validate_function_tail(
-                    name.as_str(),
-                    args.len(),
-                    filter_over,
-                    !order_by.is_empty(),
-                    resolver,
-                )?;
-                if filter_over.over_clause.is_some() {
-                    bail_parse_error!("misuse of window function {}()", name.as_str());
-                }
-                if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
-                    if func.is_aggregate() {
-                        bail_parse_error!("misuse of aggregate function {}()", name.as_str());
-                    }
-                    if matches!(func, Func::Window(..)) {
-                        bail_parse_error!("misuse of window function {}()", name.as_str());
-                    }
-                } else {
-                    bail_parse_error!("no such function: {}", name.as_str());
-                }
-            }
-            ast::Expr::FunctionCallStar { name, filter_over } => {
-                if filter_over.over_clause.is_some() {
-                    bail_parse_error!("misuse of window function {}()", name.as_str());
-                }
-                if let Some(func) = resolver.resolve_function(name.as_str(), 0)? {
-                    if func.is_aggregate() {
-                        bail_parse_error!("misuse of aggregate function {}()", name.as_str());
-                    }
-                    if matches!(func, Func::Window(..)) {
-                        bail_parse_error!("misuse of window function {}()", name.as_str());
-                    }
-                } else {
-                    bail_parse_error!("no such function: {}", name.as_str());
-                }
-            }
-            ast::Expr::Variable(_) => {
-                bail_parse_error!("parameters prohibited in CHECK constraints");
-            }
-            ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
-                bail_parse_error!("subqueries prohibited in CHECK constraints");
-            }
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(())
-}
 
 pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
     let expr = translate_ident_to_string_literal(expr).unwrap_or_else(|| Box::new(expr.clone()));
@@ -251,7 +156,8 @@ impl CheckExprType {
     }
 }
 
-/// Resolve the type of an expression node in a CHECK constraint.
+/// Resolve the type of an expression node in a CHECK constraint, whose
+/// names are bound to the columns of the table.
 /// Returns an error if the type cannot be determined — the user must use CAST.
 fn resolve_check_expr_type(
     expr: &ast::Expr,
@@ -260,31 +166,16 @@ fn resolve_check_expr_type(
 ) -> Result<CheckExprType> {
     use ast::{Literal, Operator, UnaryOperator};
     match expr {
-        ast::Expr::Id(name) | ast::Expr::Name(name) => {
-            let n = normalize_ident(name.as_str());
-            // rowid/oid/_rowid_ are INTEGER
-            if ROWID_STRS.iter().any(|r| r.eq_ignore_ascii_case(&n)) {
-                return Ok(CheckExprType::Integer);
-            }
-            for col in columns {
-                if normalize_ident(col.col_name.as_str()) == n {
-                    return resolve_column_type(col, resolver);
-                }
-            }
-            bail_parse_error!("no such column: {}", name.as_str());
-        }
-        ast::Expr::Qualified(_tbl, col) => {
-            let cn = normalize_ident(col.as_str());
-            if ROWID_STRS.iter().any(|r| r.eq_ignore_ascii_case(&cn)) {
-                return Ok(CheckExprType::Integer);
-            }
-            for c in columns {
-                if normalize_ident(c.col_name.as_str()) == cn {
-                    return resolve_column_type(c, resolver);
-                }
-            }
-            bail_parse_error!("no such column: {}", col.as_str());
-        }
+        ast::Expr::Column {
+            column,
+            database: _database,
+            table: _table,
+            is_rowid_alias: _is_rowid_alias,
+        } => resolve_column_type(columns[*column], resolver),
+        ast::Expr::RowId {
+            database: _database,
+            table: _table,
+        } => Ok(CheckExprType::Integer),
         ast::Expr::Literal(lit) => match lit {
             Literal::Numeric(s) => {
                 if s.contains('.') || s.contains('e') || s.contains('E') {
@@ -730,6 +621,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Literal(_)
         | ast::Expr::Variable(_)
         | ast::Expr::Register { .. }
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Default
@@ -763,9 +655,11 @@ fn can_compare(lty: &CheckExprType, rty: &CheckExprType, resolver: &CatalogConte
 fn validate(
     body: &ast::CreateTableBody,
     table_name: &str,
-    resolver: &CatalogContext,
+    namespace: NamespaceRef,
+    binder: &Resolver,
     is_nested: bool,
 ) -> Result<()> {
+    let resolver = &binder.catalog;
     if let ast::CreateTableBody::ColumnsAndConstraints {
         options,
         columns,
@@ -777,18 +671,11 @@ fn validate(
                 "too many columns on {table_name}"
             )));
         }
-        let column_names: Vec<&str> = columns.iter().map(|c| c.col_name.as_str()).collect();
         for i in 0..columns.len() {
             let col_i = &columns[i];
             for constraint in &col_i.constraints {
                 match &constraint.constraint {
-                    ast::ColumnConstraint::Check { expr, .. } => {
-                        validate_check_expr(expr, table_name, &column_names, resolver)?;
-                    }
                     ast::ColumnConstraint::Default(expr) => validate_default_expr(expr, col_i)?,
-                    ast::ColumnConstraint::Generated { expr, .. } => {
-                        validate_generated_function_calls(expr, resolver)?;
-                    }
                     ast::ColumnConstraint::Collate { collation_name } => {
                         let collation = resolver.resolve_collation(collation_name.as_str())?;
                         if collation.is_custom() {
@@ -810,38 +697,54 @@ fn validate(
                 }
             }
         }
-        for constraint in constraints {
-            if let ast::TableConstraint::Check { ref expr, .. } = constraint.constraint {
-                validate_check_expr(expr, table_name, &column_names, resolver)?;
-            }
-        }
-
         let is_strict = options.contains_strict();
 
         for c in columns {
             check_column_type(c, table_name, is_strict, resolver.schema())?;
         }
 
+        let mut table = create_table(table_name, body, 0, resolver.dialect.supports_namespaces())?;
+        // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
+        // first and the generated columns after them.
+        let self_table = Table::BTree(Arc::new(table.clone()));
+        let bind = |expr: &ast::Expr, kind| {
+            let mut expr = expr.clone();
+            bind_self_reference(
+                &mut expr,
+                &self_table,
+                TableInternalId::SELF_TABLE,
+                namespace,
+                kind,
+                binder,
+            )?;
+            Ok::<_, LimboError>(expr)
+        };
         // In STRICT tables, validate that CHECK constraint comparisons have
         // compatible types. This catches type mismatches at CREATE TABLE time
         // rather than producing wrong results at INSERT/UPDATE time.
-        if is_strict {
-            let col_refs: Vec<&ast::ColumnDefinition> = columns.iter().collect();
-            for col in columns {
-                for constraint in &col.constraints {
-                    if let ast::ColumnConstraint::Check { expr, .. } = &constraint.constraint {
-                        validate_check_types_in_expr(expr, &col_refs, resolver)?;
-                    }
-                }
-            }
-            for constraint in constraints {
-                if let ast::TableConstraint::Check { ref expr, .. } = constraint.constraint {
-                    validate_check_types_in_expr(expr, &col_refs, resolver)?;
-                }
+        let col_refs: Vec<&ast::ColumnDefinition> = columns.iter().collect();
+        let column_constraints = columns.iter().flat_map(|c| &c.constraints);
+        let column_checks = column_constraints
+            .clone()
+            .filter_map(|c| match &c.constraint {
+                ast::ColumnConstraint::Check { expr, .. } => Some(expr),
+                _ => None,
+            });
+        let table_checks = constraints.iter().filter_map(|c| match &c.constraint {
+            ast::TableConstraint::Check { expr, .. } => Some(expr),
+            _ => None,
+        });
+        for expr in column_checks.chain(table_checks) {
+            let expr = bind(expr, SelfReference::Check)?;
+            if is_strict && resolver.dialect.core_checks_check_constraint_types() {
+                validate_check_types_in_expr(&expr, &col_refs, resolver)?;
             }
         }
-
-        let mut table = create_table(table_name, body, 0, resolver.dialect.supports_namespaces())?;
+        for constraint in column_constraints {
+            if let ast::ColumnConstraint::Generated { expr, .. } = &constraint.constraint {
+                bind(expr, SelfReference::GeneratedColumn)?;
+            }
+        }
         // Rules for new tables only: VACUUM creates the tables the database
         // already has as nested statements, and those may break these rules.
         if !is_nested {
@@ -962,7 +865,7 @@ pub(crate) fn check_column_type(
         Some(ast::TypeSize::MaxSize(_)) => 1,
         None => 0,
     };
-    if provided != expected {
+    if provided != expected && !(provided == 0 && td.params_optional) {
         bail_parse_error!(
             "type \"{}\" requires {} parameter(s), got {}",
             type_name,
@@ -970,22 +873,6 @@ pub(crate) fn check_column_type(
             provided
         );
     }
-    Ok(())
-}
-
-/// Rejects a function call in a generated column expression whose argument
-/// count the function does not take. `validate_generated_expr` does not check
-/// counts because it also runs when the schema loads.
-pub(crate) fn validate_generated_function_calls(
-    expr: &ast::Expr,
-    resolver: &CatalogContext,
-) -> Result<()> {
-    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-        if let ast::Expr::FunctionCall { name, args, .. } = e {
-            resolver.resolve_function(name.as_str(), args.len())?;
-        }
-        Ok(WalkControl::Continue)
-    })?;
     Ok(())
 }
 
@@ -1009,8 +896,6 @@ fn derive_ctas_schema(
         select,
         resolver,
         program,
-        &[],
-        None,
         QueryDestination::ResultRows,
         connection,
     )?;
@@ -1040,7 +925,10 @@ fn derive_ctas_schema(
     // Collect names first, then make them unique as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
-        .map(|col| col.name_or_expr(table_refs))
+        .map(|col| {
+            col.output_column_name(table_refs)
+                .map_or_else(|| col.expr.to_string(), String::from)
+        })
         .collect();
     crate::translate::plan::make_column_names_unique(&mut names);
 
@@ -1054,6 +942,8 @@ fn derive_ctas_schema(
             .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
             .unwrap_or_else(|| col.declared_type(table_refs, resolver));
 
+        let ty = registered_type_to_declare(&plan, column_index, resolver, connection)
+            .unwrap_or_else(|| ty.to_string());
         let quoted = quote_identifier(name);
         if ty.is_empty() {
             sql_parts.push(quoted);
@@ -1065,7 +955,7 @@ fn derive_ctas_schema(
             None
         } else {
             Some(ast::Type {
-                name: ty.to_string(),
+                name: ty,
                 size: None,
                 array_dimensions: 0,
             })
@@ -1083,6 +973,29 @@ fn derive_ctas_schema(
         schema_sql: format!("CREATE TABLE {table_name_in_sql}({})", sql_parts.join(",")),
     };
     Ok((info, col_defs))
+}
+
+/// The name of the registered type to declare for result column `column`
+/// when the dialect keeps the type of a column in CREATE TABLE AS. A type that
+/// changes the stored value is not kept: [check_ctas_column_types] asks the
+/// dialect about it.
+fn registered_type_to_declare(
+    plan: &Plan,
+    column: usize,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Option<String> {
+    if !connection.dialect().ctas_declares_registered_types() {
+        return None;
+    }
+    match query_column_type(plan, column, resolver) {
+        ExprType::Custom { type_def, .. }
+            if type_def.is_builtin && !type_def.is_domain && !type_def.changes_stored_value() =>
+        {
+            Some(type_def.name.clone())
+        }
+        _ => None,
+    }
 }
 
 /// The new CTAS table types its columns with SQLite declared types, so the
@@ -1304,14 +1217,11 @@ pub fn translate_create_table(
     let normalized_tbl_name = normalize_ident(tbl_name.name.as_str());
     let mangled_tbl_name = resolver.mangle_name(namespace, &normalized_tbl_name);
 
-    // Gate array column types behind the experimental custom types flag.
     if !connection.experimental_custom_types_enabled() {
         if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = &body {
             for col in columns {
                 if col.col_type.as_ref().is_some_and(|t| t.is_array()) {
-                    bail_parse_error!(
-                        "Array column types require --experimental-custom-types flag"
-                    );
+                    bail_parse_error!("Array column types are not supported in SQLite mode");
                 }
             }
         }
@@ -1387,7 +1297,8 @@ pub fn translate_create_table(
     validate(
         &body,
         &normalized_tbl_name,
-        &resolver.catalog,
+        namespace,
+        resolver,
         connection.is_nested_stmt(),
     )?;
     let mut has_autoincrement = false;
@@ -1544,8 +1455,9 @@ pub fn translate_create_table(
             crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
                 expr,
                 &table,
+                namespace,
+                SelfReference::GeneratedColumn,
                 resolver,
-                crate::translate::collate::GENERATION_EXPRESSION_NOT_IMMUTABLE,
             )?;
         }
     }
@@ -1562,7 +1474,7 @@ pub fn translate_create_table(
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
     // checks, and that fails on a RAISE outside a trigger. The SELECT reads STORED
     // columns from the row, so only VIRTUAL columns are checked. ALTER TABLE ADD
-    // COLUMN does not compile it, so this check is not in `validate_generated_expr`.
+    // COLUMN does not compile it, so `bind_self_reference` does not do this check.
     if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = &body {
         for constraint in columns.iter().flat_map(|c| &c.constraints) {
             if let ast::ColumnConstraint::Generated { expr, typ, .. } = &constraint.constraint {
@@ -3754,7 +3666,9 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         is_type_of_conditions: _,
         casts_to_numbers_and_booleans: _,
         output: _,
+        representation: _,
         subscript: _,
+        params_optional: _,
         can_be_rowid_alias: _,
         array_element: _,
         sql: _,

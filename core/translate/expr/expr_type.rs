@@ -387,14 +387,14 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             env,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, env),
+        ast::Expr::AggregateOfEnclosingQuery { call, .. } => type_of(call, env),
         ast::Expr::SubqueryResult {
             subquery_id,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs: 1,
-                    ..
-                },
+            query_type: ast::SubqueryType::RowValue {
+                num_regs: 1,
+                column,
+                ..
+            },
             ..
         } => {
             let Some(resolver) = env.resolver() else {
@@ -403,7 +403,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             let Some(subquery) = resolver.row_value_subqueries.get(*subquery_id) else {
                 return ExprType::Unknown;
             };
-            match subquery.column(*result_reg_start) {
+            match subquery.column(*column) {
                 Some(column) => column.expr_type.clone(),
                 None => ExprType::Unknown,
             }
@@ -460,7 +460,8 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             type_name: None, ..
         } => affinity_type(expr, env),
         ast::Expr::Id(name) | ast::Expr::Name(name) => env.name_type(name.as_str()),
-        // Not bound or planned yet: subqueries and `DEFAULT`.
+        // A name or a subquery that is not bound yet, and `DEFAULT`, which is
+        // not bound.
         ast::Expr::Qualified(..)
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Subquery(_)
@@ -1367,7 +1368,11 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             ast::Expr::Literal(ast::Literal::String(text)) => {
                 OperandType::StringLiteral(super::sanitize_string(text))
             }
-            _ => OperandType::Untyped,
+            // Only a string literal itself takes its type from where it is
+            // used. A CASE, a subquery, a column of a VALUES list or an array
+            // whose values are string literals holds their text, and
+            // PostgreSQL resolves such an expression to text too.
+            _ => engine(EngineType::Text),
         },
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
@@ -1762,9 +1767,7 @@ mod tests {
             (cast(int(1), ty("BLOB")), builtin(BuiltinType::Blob)),
             (cast(int(1), ty("cents")), custom("cents", &[])),
             (cast(int(1), numeric(10, 2)), custom("numeric", &[10, 2])),
-            // numeric needs a precision and a scale, so without them this is
-            // SQLite's NUMERIC.
-            (cast(int(1), ty("numeric")), builtin(BuiltinType::Numeric)),
+            (cast(int(1), ty("numeric")), custom("numeric", &[])),
             (
                 cast(int(1), array_of("cents", 1)),
                 ExprType::array(custom("cents", &[]), 1),
@@ -1925,7 +1928,6 @@ mod tests {
                 binary(cents(1), Operator::BitwiseAnd, int(1)),
                 ExprType::Unknown,
             ),
-            (neg(cast(int(1), numeric(10, 2))), custom("numeric", &[])),
             (
                 neg(cast(int(1), ty("smallint"))),
                 builtin(BuiltinType::Integer),
@@ -2139,12 +2141,75 @@ mod tests {
         }
     }
 
+    /// A numeric type that has the parameters, the order and the operators of
+    /// the PostgreSQL numeric.
+    #[derive(Debug)]
+    struct TestNumeric;
+
+    impl crate::types::Type for TestNumeric {
+        fn name(&self) -> &str {
+            "numeric"
+        }
+
+        fn params(&self) -> Vec<ast::TypeParam> {
+            ["precision", "scale"]
+                .map(|name| ast::TypeParam {
+                    name: name.to_string(),
+                    ty: Some("integer".to_string()),
+                })
+                .to_vec()
+        }
+
+        fn base(&self) -> &str {
+            "blob"
+        }
+
+        fn params_optional(&self) -> bool {
+            true
+        }
+
+        fn range_offsets(&self) -> crate::schema::RangeOffsets {
+            crate::schema::RangeOffsets::Numeric
+        }
+
+        fn ordering(&self) -> Option<crate::type_ordering::TypeOrdering> {
+            Some(crate::type_ordering::TypeOrdering::numeric())
+        }
+
+        fn operator_signatures(&self) -> Vec<crate::schema::OperatorSignature> {
+            use crate::schema::{OperatorArg, OperatorSignature};
+            let mut signatures: Vec<OperatorSignature> = ["+", "-", "*", "/", "%"]
+                .into_iter()
+                .flat_map(|op| {
+                    [
+                        [OperatorArg::Value, OperatorArg::Value],
+                        [OperatorArg::Value, OperatorArg::Exact],
+                        [OperatorArg::Exact, OperatorArg::Value],
+                    ]
+                    .map(|args| OperatorSignature {
+                        op,
+                        args: args.to_vec(),
+                        func: Some("pg_numeric_add".to_string()),
+                        result: Some("numeric"),
+                    })
+                })
+                .collect();
+            signatures.push(OperatorSignature {
+                op: "-",
+                args: vec![OperatorArg::Value],
+                func: Some("pg_numeric_neg".to_string()),
+                result: Some("numeric"),
+            });
+            signatures
+        }
+    }
+
     /// The built-in types numeric and smallint, and the user type `cents`.
     fn test_schema() -> Schema {
         let mut schema = SchemaBuilder::new()
             .unwrap()
             .custom_types(true)
-            .type_def("numeric", Arc::new(builtin_type("numeric")))
+            .type_def("numeric", Arc::new(TypeDef::builtin(&TestNumeric).unwrap()))
             .type_def("smallint", Arc::new(builtin_type("smallint")))
             .build();
         let sql = "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100";

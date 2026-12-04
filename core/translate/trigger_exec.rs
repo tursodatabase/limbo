@@ -466,18 +466,19 @@ fn execute_trigger_commands(
 
     impl Drop for TriggerCompilationGuard {
         fn drop(&mut self) {
-            self.connection.end_trigger_compilation();
+            self.connection.compiling_triggers.pop();
         }
     }
 
-    if connection.trigger_is_compiling(trigger) {
+    if connection.compiling_triggers.contains(trigger) {
         // Do not recursively compile the same trigger
+        tracing::debug!("Trigger is already compiling: {}", trigger.name);
         return Ok(false);
     }
     let Some(depth) = program.nested_subprogram_depth() else {
         return Ok(true);
     };
-    connection.start_trigger_compilation(trigger.clone());
+    connection.compiling_triggers.push(trigger.clone());
     let _trigger_compilation_guard = TriggerCompilationGuard {
         connection: connection.clone(),
     };
@@ -1168,8 +1169,17 @@ where
             }
 
             for col in columns {
-                if let ast::ResultColumn::Expr(expr, _) = col {
+                if let ast::ResultColumn::Expr(expr, alias) = col {
+                    let written_name = expr::column_reference_name(expr).cloned();
                     rewrite_expression_tree(expr, rewrite_expr)?;
+                    // A FROM subquery names its column by the name of a column
+                    // reference as written, also after the rewrite replaced it.
+                    if let Some(name) = written_name {
+                        let has_alias = alias.as_ref().is_some_and(ast::As::is_explicit);
+                        if !has_alias && expr::column_reference_name(expr).is_none() {
+                            *alias = Some(ast::As::ReplacedColumnName(name));
+                        }
+                    }
                 }
             }
 

@@ -1,4 +1,6 @@
-use crate::{alloc::TryReserveError, turso_assert_eq, turso_assert_greater_than};
+use crate::{
+    alloc::TryReserveError, turso_assert_eq, turso_assert_greater_than, turso_debug_assert,
+};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use smallvec::SmallVec;
@@ -497,9 +499,23 @@ struct WhereTermsInfo {
     terms: Vec<WhereTermInfo>,
     /// For each table, the union of the table masks of the terms that read it.
     table_connections: Vec<TableMask>,
-    /// The positions of the unconsumed terms that do more work than one simple
-    /// condition.
-    terms_with_extra_work: Vec<usize>,
+    /// The unconsumed terms that do more work than one simple condition.
+    terms_with_extra_work: Vec<ExtraWorkTerm>,
+}
+
+/// What [ready_where_work] reads about a `WHERE` term that does more work
+/// than one simple condition. The search reads it for each join order that it
+/// tries, so it is kept here, and not read from the larger [WhereTerm] and
+/// [WhereTermInfo] each time.
+struct ExtraWorkTerm {
+    /// The position of the term in the `WHERE` clause.
+    term_idx: usize,
+    /// The [WhereTermInfo::extra_steps] of the term.
+    extra_steps: usize,
+    /// The table whose outer join the term belongs to, if any.
+    outer_table: Option<TableInternalId>,
+    /// The [WhereTermInfo::table_mask] of the term.
+    table_mask: TableMask,
 }
 
 impl JoinN {
@@ -536,8 +552,25 @@ struct JoinSearch<'a, 'p, 'w> {
     schema: &'a Schema,
 }
 
+/// The inputs of a join of the tables of `lhs_mask` with a right table that do
+/// not depend on the plan of these tables.
+#[derive(Clone, Copy)]
+struct JoinStep<'a> {
+    /// The tables of the LHS.
+    lhs_mask: &'a TableMask,
+    /// The terms that [ready_where_work] gives for these tables and the right
+    /// table.
+    ready_where: &'a [(usize, usize)],
+}
+
 /// Join n-1 tables with the n'th table, which is the last table of `join_order`.
 /// Returns None if the plan is worse than the provided cost upper bound or if no valid access method is found.
+/// Also returns None for a plan below the upper bound that does not cost less than
+/// `replace_cost`: the caller drops such a plan, so it is not made.
+///
+/// `step` holds the inputs that do not depend on the plan of the LHS. They are
+/// the same for each plan of the same tables, so the callers make them once for
+/// all these plans.
 ///
 /// Hash-joins:
 /// - We only consider hash join once there is a non-empty LHS.
@@ -549,9 +582,11 @@ struct JoinSearch<'a, 'p, 'w> {
 fn join_lhs_and_rhs(
     search: &JoinSearch,
     lhs: Option<&JoinN>,
+    step: JoinStep,
     join_order: &[JoinOrderMember],
     access_methods_arena: &mut Vec<AccessMethod>,
     cost_upper_bound: Cost,
+    replace_cost: Cost,
 ) -> Result<Option<JoinN>> {
     let JoinSearch {
         joined_tables,
@@ -570,6 +605,10 @@ fn join_lhs_and_rhs(
         table_references,
         schema,
     } = *search;
+    let JoinStep {
+        lhs_mask,
+        ready_where,
+    } = step;
     // The input cardinality for this join is the output cardinality of the previous join.
     // For example, in a 2-way join, if the left table has 1000 rows, and the right table will return 2 rows for each of the left table's rows,
     // then the output cardinality of the join will be 2000.
@@ -582,32 +621,23 @@ fn join_lhs_and_rhs(
         .get(rhs_table_number)
         .copied()
         .unwrap_or_else(|| RowCountEstimate::hardcoded_fallback(params));
-    let lhs_mask = match lhs {
-        Some(lhs) => lhs.table_numbers().try_collect()?,
-        None => TableMask::default(),
-    };
-    let mut joined_mask = lhs_mask.try_clone()?;
-    joined_mask.set(rhs_table_number)?;
-    let ready_where = ready_where_work(
-        where_clause,
-        where_terms,
-        &joined_mask,
-        rhs_table_number,
-        rhs_table_reference.internal_id,
-    );
+    turso_debug_assert!(lhs.map_or(lhs_mask.is_empty(), |lhs| {
+        lhs.data.len() == lhs_mask.count()
+            && lhs.table_numbers().all(|table_no| lhs_mask.get(table_no))
+    }));
 
     turso_assert_eq!(
         join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
-    let Some(method) = find_best_access_method_for_join_order(
+    let Some(mut best_access_method) = find_best_access_method_for_join_order(
         rhs_table_reference,
         rhs_constraints,
-        &lhs_mask,
+        lhs_mask,
         join_order,
         planning_context,
         where_clause,
-        &ready_where,
+        ready_where,
         available_indexes,
         table_references,
         subqueries,
@@ -624,10 +654,9 @@ fn join_lhs_and_rhs(
 
     let lhs_cost = lhs.map_or(Cost(0.0), |l| l.cost);
     // If we have a previous table, consider hash join as an alternative
-    let mut best_access_method = method;
     add_where_cost(
         &mut best_access_method,
-        &ready_where,
+        ready_where,
         input_cardinality,
         params,
     );
@@ -642,7 +671,7 @@ fn join_lhs_and_rhs(
     };
 
     let has_join_constraint = lhs.is_some()
-        && tables_are_connected(&lhs_mask, rhs_table_number, &where_terms.table_connections);
+        && tables_are_connected(lhs_mask, rhs_table_number, &where_terms.table_connections);
     if lhs.is_some() && !has_join_constraint {
         let rhs_self_constraint_selectivity =
             build_self_constraint_selectivity(rhs_constraints, rhs_table_number);
@@ -684,34 +713,47 @@ fn join_lhs_and_rhs(
                 ..
             }
         );
+        let log_hash_join_checks = tracing::enabled!(tracing::Level::DEBUG);
         // The probe table must NOT be the build table of any earlier hash join,
         // otherwise we would need to re-probe a table that is already being
         // produced by a hash build.
+        // With a selective seek, no hash join is possible, and only the debug
+        // log reads this value. Thus the access methods of the LHS are read
+        // only when a hash join is possible or the log is on.
         let arena = &access_methods_arena;
-        let probe_table_is_prior_build = lhs.data.iter().any(|(_, am_idx)| {
-            arena.get(*am_idx).is_some_and(|am| {
-                if let AccessMethodParams::HashJoin {
-                    build_table_idx, ..
-                } = &am.params
-                {
-                    *build_table_idx == rhs_table_idx
-                } else {
-                    false
-                }
-            })
-        });
+        let probe_table_is_prior_build = (!rhs_has_selective_seek || log_hash_join_checks)
+            && lhs.data.iter().any(|(_, am_idx)| {
+                arena.get(*am_idx).is_some_and(|am| {
+                    if let AccessMethodParams::HashJoin {
+                        build_table_idx, ..
+                    } = &am.params
+                    {
+                        *build_table_idx == rhs_table_idx
+                    } else {
+                        false
+                    }
+                })
+            });
         // Without these two conditions, allow_hash_join below is false for
         // every build table, and the checks of the build table only give
         // values to the debug log.
         let hash_join_is_possible = !rhs_has_selective_seek && !probe_table_is_prior_build;
-        let log_hash_join_checks = tracing::enabled!(tracing::Level::DEBUG);
 
-        for build_table_idx in &lhs_mask {
+        for build_table_idx in lhs_mask {
             if !hash_join_is_possible && !log_hash_join_checks {
                 break;
             }
             if build_table_idx != last_lhs_table_idx {
                 continue;
+            }
+            // A hash join needs an equality term of the build table and the
+            // probe table, and such a term reads both tables. Without a term
+            // that reads both, try_hash_join_access_method finds no join keys,
+            // and the checks below only give values to the debug log.
+            if !log_hash_join_checks
+                && !where_terms.table_connections[build_table_idx].get(rhs_table_idx)
+            {
+                break;
             }
             let build_table = &joined_tables[build_table_idx];
             let build_has_rowid = build_table.btree().is_some_and(|btree| btree.has_rowid);
@@ -938,7 +980,7 @@ fn join_lhs_and_rhs(
                     rhs_table_idx,
                     lhs_constraints,
                     rhs_constraints,
-                    &lhs_mask,
+                    lhs_mask,
                     where_clause,
                     where_terms
                         .terms
@@ -996,7 +1038,7 @@ fn join_lhs_and_rhs(
                                 where_terms,
                                 table_references,
                                 subqueries,
-                                &lhs_mask,
+                                lhs_mask,
                             )?;
 
                         hash_join_allowed = build_is_eligible
@@ -1092,7 +1134,7 @@ fn join_lhs_and_rhs(
                     }
                     add_where_cost(
                         &mut hash_join_method,
-                        &ready_where,
+                        ready_where,
                         input_cardinality,
                         params,
                     );
@@ -1135,7 +1177,7 @@ fn join_lhs_and_rhs(
                     where_covered: candidate.where_covered,
                 },
             };
-            add_where_cost(&mut index_method, &ready_where, input_cardinality, params);
+            add_where_cost(&mut index_method, ready_where, input_cardinality, params);
             if index_method.cost < best_access_method.cost {
                 best_access_method = index_method;
             }
@@ -1145,6 +1187,13 @@ fn join_lhs_and_rhs(
     let cost = lhs_cost + best_access_method.cost;
 
     if cost > cost_upper_bound {
+        return Ok(None);
+    }
+    // The caller keeps a plan below the upper bound only if it costs less than
+    // `replace_cost`. Thus the output cardinality and the plan are not made for
+    // the other plans below the bound. A plan at the bound can still be the best
+    // ordered plan of the caller.
+    if cost < cost_upper_bound && cost >= replace_cost {
         return Ok(None);
     }
     // ============================================================================
@@ -1167,7 +1216,7 @@ fn join_lhs_and_rhs(
         input_cardinality,
         &best_access_method,
         rhs_constraints,
-        &lhs_mask,
+        lhs_mask,
         rhs_self_mask,
         &joined_tables[rhs_table_number],
         where_clause,
@@ -1455,8 +1504,22 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // the search does not use is never written.
     access_methods_arena.reserve(4 << num_tables);
 
+    // The member of each table in a join order does not depend on where the
+    // table is in the order. The search builds many join orders, so it copies
+    // the members from here, and does not read them from the joined tables
+    // each time. In this order, they are also the naive left-to-right plan.
+    let members: Vec<JoinOrderMember> = joined_tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| JoinOrderMember {
+            table_id: t.internal_id,
+            original_idx: i,
+            is_outer: t.join_info.as_ref().is_some_and(|j| j.is_outer()),
+        })
+        .collect();
+
     // Compute naive left-to-right plan to use as pruning threshold
-    let naive_plan = compute_naive_left_deep_plan(&search, access_methods_arena)?;
+    let naive_plan = compute_naive_left_deep_plan(&search, &members, access_methods_arena)?;
 
     // Keep track of both 1. the best plan overall (not considering sorting), and 2. the best ordered plan (which might not be the same).
     // We assign Some Cost (tm) to any required sort operation, so the best ordered plan may end up being
@@ -1529,12 +1592,18 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
             is_outer: false,
         };
         turso_assert_eq!(join_order.len(), 1);
+        let ready_where = ready_where_work(&where_terms, &mask, i, table_ref.internal_id);
         let rel = join_lhs_and_rhs(
             &search,
             None,
+            JoinStep {
+                lhs_mask: &TableMask::default(),
+                ready_where: &ready_where,
+            },
             &join_order,
             access_methods_arena,
             cost_upper_bound,
+            Cost(f64::INFINITY),
         )?;
         if let Some(rel) = rel {
             best_plan_memo.entry(mask).or_default().insert(i, rel);
@@ -1632,64 +1701,75 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                 let Some(lhs_variants) = best_plan_memo.get(&lhs_mask) else {
                     continue;
                 };
+                // The terms that become ready are the same for each plan of the
+                // LHS, so they are found once for all these plans.
+                let ready_where = ready_where_work(
+                    &where_terms,
+                    &mask,
+                    rhs_idx,
+                    joined_tables[rhs_idx].internal_id,
+                );
+                let step = JoinStep {
+                    lhs_mask: &lhs_mask,
+                    ready_where: &ready_where,
+                };
 
                 // Stable iteration keeps tie-breaks consistent across runs.
                 let lhs_keys: TableMask = lhs_variants.keys().copied().try_collect()?;
                 for lhs_key in &lhs_keys {
                     let lhs = &lhs_variants[&lhs_key];
                     // Build a JoinOrder out of the table bitmask under consideration.
-                    for table_no in lhs.table_numbers() {
-                        join_order.push(JoinOrderMember {
-                            table_id: joined_tables[table_no].internal_id,
-                            original_idx: table_no,
-                            is_outer: joined_tables[table_no]
-                                .join_info
-                                .as_ref()
-                                .is_some_and(|j| j.is_outer()),
-                        });
-                    }
-                    join_order.push(JoinOrderMember {
-                        table_id: joined_tables[rhs_idx].internal_id,
-                        original_idx: rhs_idx,
-                        is_outer: joined_tables[rhs_idx]
-                            .join_info
-                            .as_ref()
-                            .is_some_and(|j| j.is_outer()),
-                    });
+                    join_order.extend(lhs.table_numbers().map(|table_no| members[table_no]));
+                    join_order.push(members[rhs_idx]);
                     turso_assert_eq!(join_order.len(), subset_size);
 
-                    // Calculate the best way to join LHS with RHS.
+                    // Calculate the best way to join LHS with RHS. A plan below
+                    // the upper bound replaces the plan for this subset and last
+                    // table only if it costs less.
+                    let replace_cost = best_for_mask_by_last
+                        .get(&rhs_idx)
+                        .map_or(Cost(f64::INFINITY), |existing| existing.cost);
                     let arena_len = access_methods_arena.len();
                     let rel = join_lhs_and_rhs(
                         &search,
                         Some(lhs),
+                        step,
                         &join_order,
                         access_methods_arena,
                         cost_upper_bound,
-                    )?;
+                        replace_cost,
+                    );
                     join_order.clear();
 
-                    let Some(rel) = rel else {
-                        access_methods_arena.truncate(arena_len);
-                        continue;
+                    // One match on the result, and not `?` and then `let Some`:
+                    // for each of these, the compiler copies the whole result,
+                    // also when it holds no plan, which is the common case.
+                    let rel = match rel {
+                        Ok(Some(rel)) => rel,
+                        Ok(None) => {
+                            access_methods_arena.truncate(arena_len);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     };
-
-                    let satisfies_order_target =
-                        if let Some(order_target) = planning_context.maybe_order_target {
-                            plan_satisfies_order_target(
-                                &rel,
-                                access_methods_arena,
-                                joined_tables,
-                                constraints,
-                                order_target,
-                                schema,
-                            )
-                        } else {
-                            false
-                        };
 
                     // If this plan is worse than our overall best, it might still be the best ordered plan.
                     if rel.cost >= cost_upper_bound {
+                        // Only this branch reads the order check, so it is
+                        // not done for the plans below the bound.
+                        let satisfies_order_target =
+                            if let Some(order_target) = planning_context.maybe_order_target {
+                                plan_satisfies_order_target(
+                                    &rel,
+                                    access_methods_arena,
+                                    joined_tables,
+                                    constraints,
+                                    order_target,
+                                    schema,
+                                )
+                            } else {
+                                false
+                            };
                         // But if it isn't, skip.
                         if !satisfies_order_target {
                             access_methods_arena.truncate(arena_len);
@@ -1706,6 +1786,10 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                         continue;
                     }
 
+                    // join_lhs_and_rhs does not make a plan below the upper bound
+                    // that costs `replace_cost` or more, because this test drops
+                    // such a plan. If this test changes, change that early return
+                    // too.
                     let should_replace = match best_for_mask_by_last.get(&rhs_idx) {
                         Some(existing) => rel.cost < existing.cost,
                         None => true,
@@ -1867,12 +1951,23 @@ fn compute_greedy_join_order(
     });
     remaining.clear(first_idx);
 
+    let no_tables = TableMask::default();
     let mut current_plan: Option<JoinN> = join_lhs_and_rhs(
         search,
         None,
+        JoinStep {
+            lhs_mask: &no_tables,
+            ready_where: &ready_where_after_join(
+                where_terms,
+                &no_tables,
+                first_idx,
+                first_table.internal_id,
+            )?,
+        },
         &join_order,
         access_methods_arena,
         Cost(f64::MAX),
+        Cost(f64::INFINITY),
     )?;
 
     if current_plan.is_none() {
@@ -1915,9 +2010,19 @@ fn compute_greedy_join_order(
             if let Some(plan) = join_lhs_and_rhs(
                 search,
                 current_plan.as_ref(),
+                JoinStep {
+                    lhs_mask: &current_mask,
+                    ready_where: &ready_where_after_join(
+                        where_terms,
+                        &current_mask,
+                        idx,
+                        table.internal_id,
+                    )?,
+                },
                 &join_order,
                 access_methods_arena,
                 Cost(f64::MAX),
+                Cost(f64::INFINITY),
             )? {
                 if best.as_ref().is_none_or(|(_, b)| plan.cost < b.cost) {
                     best = Some((idx, plan));
@@ -2256,29 +2361,31 @@ fn get_best_seek_score(
 /// permutations if they exceed this cost during enumeration.
 fn compute_naive_left_deep_plan(
     search: &JoinSearch,
+    join_order: &[JoinOrderMember],
     access_methods_arena: &mut Vec<AccessMethod>,
 ) -> Result<Option<JoinN>> {
     let joined_tables = search.joined_tables;
     let n = joined_tables.len();
     turso_assert_greater_than!(n, 0);
 
-    let join_order = joined_tables
-        .iter()
-        .enumerate()
-        .map(|(i, t)| JoinOrderMember {
-            table_id: t.internal_id,
-            original_idx: i,
-            is_outer: t.join_info.as_ref().is_some_and(|j| j.is_outer()),
-        })
-        .collect::<Vec<_>>();
-
     // Start with first table
+    let mut lhs_mask = TableMask::default();
     let mut best_plan = join_lhs_and_rhs(
         search,
         None,
+        JoinStep {
+            lhs_mask: &lhs_mask,
+            ready_where: &ready_where_after_join(
+                search.where_terms,
+                &lhs_mask,
+                0,
+                joined_tables[0].internal_id,
+            )?,
+        },
         &join_order[..1],
         access_methods_arena,
         Cost(f64::MAX),
+        Cost(f64::INFINITY),
     )?;
     if best_plan.is_none() {
         return Ok(None);
@@ -2286,12 +2393,23 @@ fn compute_naive_left_deep_plan(
 
     // Add remaining tables one at a time from left to right
     for i in 1..n {
+        lhs_mask.set(i - 1)?;
         best_plan = join_lhs_and_rhs(
             search,
             best_plan.as_ref(),
+            JoinStep {
+                lhs_mask: &lhs_mask,
+                ready_where: &ready_where_after_join(
+                    search.where_terms,
+                    &lhs_mask,
+                    i,
+                    joined_tables[i].internal_id,
+                )?,
+            },
             &join_order[..=i],
             access_methods_arena,
             Cost(f64::MAX),
+            Cost(f64::INFINITY),
         )?;
         if best_plan.is_none() {
             return Ok(None);
@@ -2316,8 +2434,15 @@ impl WhereTermsInfo {
             .zip(&terms)
             .enumerate()
             .filter(|(_, (term, info))| !term.consumed && info.extra_steps > 0)
-            .map(|(term_idx, _)| term_idx)
-            .collect();
+            .map(|(term_idx, (term, info))| {
+                Ok(ExtraWorkTerm {
+                    term_idx,
+                    extra_steps: info.extra_steps,
+                    outer_table: term.origin.join_origin().and_then(JoinOrigin::outer_table),
+                    table_mask: info.table_mask.try_clone()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             terms,
             table_connections,
@@ -2359,9 +2484,26 @@ fn build_where_term_info(
         .collect()
 }
 
+/// The terms that [ready_where_work] gives when the table `rhs_table_number`
+/// joins the tables of `lhs_mask`.
+fn ready_where_after_join(
+    where_terms: &WhereTermsInfo,
+    lhs_mask: &TableMask,
+    rhs_table_number: usize,
+    rhs_table_id: TableInternalId,
+) -> Result<SmallVec<[(usize, usize); 4]>> {
+    let mut joined_mask = lhs_mask.try_clone()?;
+    joined_mask.set(rhs_table_number)?;
+    Ok(ready_where_work(
+        where_terms,
+        &joined_mask,
+        rhs_table_number,
+        rhs_table_id,
+    ))
+}
+
 /// Return the extra `WHERE` work that can run after this table.
 fn ready_where_work(
-    where_clause: &[WhereTerm],
     where_terms: &WhereTermsInfo,
     joined_mask: &TableMask,
     rhs_table_number: usize,
@@ -2370,20 +2512,15 @@ fn ready_where_work(
     where_terms
         .terms_with_extra_work
         .iter()
-        .filter_map(|&term_idx| {
-            let info = &where_terms.terms[term_idx];
-            let outer_table = where_clause[term_idx]
-                .origin
-                .join_origin()
-                .and_then(JoinOrigin::outer_table);
-            let ready = match outer_table {
+        .filter_map(|term| {
+            let ready = match term.outer_table {
                 Some(table_id) => table_id == rhs_table_id,
                 None => {
-                    info.table_mask.get(rhs_table_number)
-                        && joined_mask.contains_all_set_bits_of(&info.table_mask)
+                    term.table_mask.get(rhs_table_number)
+                        && joined_mask.contains_all_set_bits_of(&term.table_mask)
                 }
             };
-            ready.then_some((term_idx, info.extra_steps))
+            ready.then_some((term.term_idx, term.extra_steps))
         })
         .collect()
 }
@@ -2650,12 +2787,10 @@ mod tests {
 
         let mut joined_mask = TableMask::default();
         joined_mask.set(0)?;
-        assert!(
-            ready_where_work(&two_table_where, &where_terms, &joined_mask, 0, first_id).is_empty()
-        );
+        assert!(ready_where_work(&where_terms, &joined_mask, 0, first_id).is_empty());
 
         joined_mask.set(1)?;
-        let ready = ready_where_work(&two_table_where, &where_terms, &joined_mask, 1, second_id);
+        let ready = ready_where_work(&where_terms, &joined_mask, 1, second_id);
         assert_eq!(ready.as_slice(), &[(0, where_terms.terms[0].extra_steps)]);
         let mut term = WhereTerm::from(Expr::Binary(
             Box::new(check(first_id)),
@@ -2674,12 +2809,10 @@ mod tests {
 
         let mut joined_mask = TableMask::default();
         joined_mask.set(0)?;
-        assert!(
-            ready_where_work(&outer_join_where, &where_terms, &joined_mask, 0, first_id).is_empty()
-        );
+        assert!(ready_where_work(&where_terms, &joined_mask, 0, first_id).is_empty());
 
         joined_mask.set(1)?;
-        let ready = ready_where_work(&outer_join_where, &where_terms, &joined_mask, 1, second_id);
+        let ready = ready_where_work(&where_terms, &joined_mask, 1, second_id);
         assert_eq!(ready.as_slice(), &[(0, where_terms.terms[0].extra_steps)]);
         Ok(())
     }
@@ -3229,6 +3362,7 @@ mod tests {
             name: Ident::new("sqlite_autoindex_test_table_1".to_string()),
             table_name: "test_table".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "id",
                 0,
@@ -3327,6 +3461,7 @@ mod tests {
             name: Ident::new("index1".to_string()),
             table_name: "table1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "id",
                 0,
@@ -3470,6 +3605,7 @@ mod tests {
                 let index = Arc::new(Index {
                     name: Ident::new(index_name),
                     where_clause: None,
+                    prefilter: None,
                     table_name: table_name.to_string(),
                     columns: crate::alloc::vec![IndexColumn::new(
                         "id",
@@ -3494,6 +3630,7 @@ mod tests {
             name: Ident::new("orders_customer_id_idx".to_string()),
             table_name: "orders".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "customer_id",
                 1,
@@ -3511,6 +3648,7 @@ mod tests {
             name: Ident::new("order_items_order_id_idx".to_string()),
             table_name: "order_items".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "order_id",
                 1,
@@ -4026,6 +4164,7 @@ mod tests {
             name: Ident::new("idx_xy".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![
                 IndexColumn::new("x", 0, crate::translate::collate::CollationSeq::BINARY),
                 IndexColumn::new("y", 1, crate::translate::collate::CollationSeq::BINARY),
@@ -4131,6 +4270,7 @@ mod tests {
             name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![
                 IndexColumn::new("c1", 0, crate::translate::collate::CollationSeq::BINARY),
                 IndexColumn::new("c2", 1, crate::translate::collate::CollationSeq::BINARY),
@@ -4255,6 +4395,7 @@ mod tests {
             name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: IndexColumn::new_many(vec!["c1", "c2", "c3"]),
             root_page: 2,
             ephemeral: false,
@@ -4441,6 +4582,7 @@ mod tests {
             name: Ident::new(name.to_string()),
             table_name: table_name.to_string(),
             where_clause: None,
+            prefilter: None,
             columns: columns
                 .iter()
                 .map(|(name, pos_in_table)| {
@@ -4600,6 +4742,7 @@ mod tests {
             name: Ident::new("idx_t2_a".to_string()),
             table_name: "t2".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "a",
                 0,

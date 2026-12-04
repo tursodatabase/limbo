@@ -1899,6 +1899,43 @@ fn drop_type_removes_the_rows_of_its_labels_and_the_name_can_be_used_again() {
     );
 }
 
+/// ALTER TYPE changes rows of `pg_enum` where they are: a label that is
+/// added before another moves the later labels, and a label gets a new name.
+/// Each label keeps its oid, and no row is lost or doubled.
+#[turso_macros::test(mvcc)]
+fn alter_type_changes_the_rows_of_pg_enum_and_keeps_their_oids(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')")
+        .unwrap();
+    let sad = label_oid(&conn, "sad").unwrap();
+    let ok = label_oid(&conn, "ok").unwrap();
+
+    conn.execute("ALTER TYPE mood ADD VALUE 'meh' BEFORE 'sad'")
+        .unwrap();
+    conn.execute("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'")
+        .unwrap();
+
+    let meh = label_oid(&conn, "meh").unwrap();
+    assert_eq!(label_oid(&conn, "ok"), None);
+    assert_eq!(label_oid(&conn, "fine"), Some(ok));
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT oid FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder"
+        ),
+        [meh, sad, ok]
+    );
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT enumsortorder::int4 FROM pg_enum WHERE enumtypid = 'mood'::regtype \
+             ORDER BY enumsortorder"
+        ),
+        [1, 2, 3]
+    );
+    assert_eq!(super::descriptions::integrity_check(&conn), ["ok"]);
+}
+
 #[test]
 fn the_rows_of_pg_enum_and_their_oids_survive_a_reopen() {
     let db = TempDatabase::builder().build();

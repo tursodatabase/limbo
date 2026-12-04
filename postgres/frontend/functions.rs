@@ -19,14 +19,16 @@ use turso_core::{
     exec_temporal_encode, Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric,
     OpenOptions, Register, Result, Value, WallClockInstant,
 };
+pub(crate) use turso_pg_catalog::{float4_text, float8_text, float_numeric_text};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_ESCAPE_SEQUENCE,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
-    SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STATEMENT_TOO_COMPLEX,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNTRANSLATABLE_CHARACTER,
+    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_DATETIME_FIELD_OVERFLOW,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_DATETIME_FORMAT,
+    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
+    SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_UNTRANSLATABLE_CHARACTER,
 };
 
 /// Registers one native scalar function per name. Each body is a Rust
@@ -58,6 +60,8 @@ macro_rules! scalar_functions {
 pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
     let options = crate::pg_type::register_integer_operator_functions(options);
+    let options = crate::pg_type::register_float_operator_functions(options);
+    let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     options
         .extension_function(
@@ -429,6 +433,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "jsonb_field_text"(FunctionArity::Exact(2), true) => {
             exec_jsonb_field_text(args[0].get_value(), args[1].get_value())?
         },
+        "jsonb_delete"(FunctionArity::Exact(2), true) => exec_jsonb_delete(&args[0], &args[1])?,
         "jsonb_contains"(FunctionArity::Exact(2), true) => {
             exec_jsonb_contains(args[0].get_value(), args[1].get_value())?
         },
@@ -601,6 +606,7 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     type Output = O;
 
     fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<O> {
+        crate::function_choice::reject_stored_numeric(self.name, args)?;
         Ok(IOResult::Done((self.step)(context, args)?))
     }
 }
@@ -1138,6 +1144,125 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
         let key = key.expect("every member of an object has a key");
         rows.push([Value::build_text(key), Value::build_text(value.to_string())]);
     })
+}
+
+/// What `jsonb - x` deletes from a jsonb value.
+enum JsonDeletion {
+    /// The fields of an object with these names, or the string elements of
+    /// an array that are equal to one of them.
+    Keys(Vec<String>),
+    /// The element at this index of an array. A negative index counts from
+    /// the end.
+    Index(i32),
+}
+
+/// PostgreSQL's `jsonb - text`, `jsonb - integer` and `jsonb - text[]`, which
+/// are also its function jsonb_delete(): the jsonb value `json` without what
+/// `name` names (see `JsonDeletion`). A text array names each of its
+/// elements, and a NULL element names nothing. Only the top level counts.
+/// The dialect chooses the operator, and core gives this function the value
+/// of the right operand, whose kind chooses what is deleted.
+///
+/// A scalar fails with 22023, and an integer on an object too. An empty
+/// object or array gives the value unchanged.
+fn exec_jsonb_delete(json: &Register, name: &Register) -> Result<Option<Jsonb>> {
+    let json = match json.get_value() {
+        Value::Null => return Ok(None),
+        Value::Text(json) => json.as_str(),
+        // The operator gives the function a jsonb value, which reads as text.
+        other => {
+            return Err(undefined_function(
+                "jsonb_delete",
+                &[pg_type_name(other), "text"],
+            ));
+        }
+    };
+    let Some(deletion) = json_deletion(name.get_value())? else {
+        return Ok(None);
+    };
+    let mut document = read_json_document(json)?;
+    match (&mut document, deletion) {
+        (JsonNode::Null | JsonNode::Bool(_) | JsonNode::Number(_) | JsonNode::String(_), _) => {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "cannot delete from scalar",
+                None,
+            ));
+        }
+        (JsonNode::Object(_), JsonDeletion::Index(_)) => {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "cannot delete from object using integer index",
+                None,
+            ));
+        }
+        (JsonNode::Object(fields), JsonDeletion::Keys(keys)) => {
+            fields.retain(|(field_name, _)| !keys.contains(field_name))
+        }
+        (JsonNode::Array(elements), JsonDeletion::Keys(keys)) => elements.retain(
+            |element| !matches!(element, JsonNode::String(string) if keys.contains(string)),
+        ),
+        (JsonNode::Array(elements), JsonDeletion::Index(index)) => {
+            let count = elements.len() as i64;
+            let index = i64::from(index);
+            // An index before the first element deletes nothing, as one past
+            // the last does.
+            let index = if index < 0 { count + index } else { index };
+            if (0..count).contains(&index) {
+                elements.remove(index as usize);
+            }
+        }
+    }
+    let mut text = String::new();
+    write_jsonb_text(&document, &mut text);
+    Ok(Some(Jsonb(text)))
+}
+
+/// What the right operand `name` of `jsonb - name` deletes, or None for NULL.
+/// Its kind chooses, as its type does in PostgreSQL: a text is a key, an
+/// integer an index, and a text array a list of keys.
+fn json_deletion(name: &Value) -> Result<Option<JsonDeletion>> {
+    Ok(Some(match name {
+        Value::Null => return Ok(None),
+        Value::Text(name) => JsonDeletion::Keys(vec![name.as_str().to_string()]),
+        Value::Numeric(Numeric::Integer(index)) => match i32::try_from(*index) {
+            Ok(index) => JsonDeletion::Index(index),
+            // PostgreSQL has `jsonb - integer` and no `jsonb - bigint`.
+            Err(_) => return Err(undefined_operator("jsonb", "-", "bigint")),
+        },
+        Value::Numeric(Numeric::Float(_)) => {
+            return Err(undefined_operator("jsonb", "-", "numeric"));
+        }
+        Value::Blob(_) => {
+            let Some(elements) = turso_core::array_values_from_any(name) else {
+                return Err(undefined_operator("jsonb", "-", "bytea"));
+            };
+            let mut keys = Vec::with_capacity(elements.len());
+            for element in elements {
+                match element {
+                    Value::Null => {}
+                    Value::Text(key) => keys.push(key.as_str().to_string()),
+                    // An element that is an array: the array has more than one
+                    // dimension.
+                    Value::Blob(_) => {
+                        return Err(sqlstate_error(
+                            SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+                            "wrong number of array subscripts",
+                            None,
+                        ));
+                    }
+                    other => {
+                        return Err(undefined_operator(
+                            "jsonb",
+                            "-",
+                            &format!("{}[]", pg_type_name(&other)),
+                        ));
+                    }
+                }
+            }
+            JsonDeletion::Keys(keys)
+        }
+    }))
 }
 
 /// PostgreSQL's `json -> key` and `jsonb -> key`: the JSON text of the field
@@ -1891,6 +2016,8 @@ enum JsonElement {
     Boolean,
     /// A JSON number, or a JSON string for Infinity and -Infinity.
     Number,
+    /// Like Number, for a float4, whose digits are those of a float4.
+    Float4,
     /// The value as it is, since it is already JSON.
     Json,
     /// The value as jsonb writes it: `{"a": 1, "b": 2}`.
@@ -1918,9 +2045,9 @@ impl JsonElement {
     fn of_type(name: &str) -> Self {
         match name {
             "boolean" => Self::Boolean,
-            "integer" | "smallint" | "bigint" | "int2" | "int4" | "int8" | "real" | "numeric" => {
-                Self::Number
-            }
+            "integer" | "smallint" | "bigint" | "int2" | "int4" | "int8" | "real" | "float8"
+            | "numeric" => Self::Number,
+            "float4" => Self::Float4,
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
             // A cast to bytea is a cast to blob, so a blob is a bytea.
@@ -2016,10 +2143,22 @@ fn write_json_element(
         // A numeric value is read as its text, such as `1.50`, and written as
         // numeric writes it, which is also a JSON number. NaN and the
         // infinities are not numbers, so they are strings.
-        (JsonElement::Number, Value::Text(text)) => {
+        (JsonElement::Number | JsonElement::Float4, Value::Text(text)) => {
             match turso_core::format_numeric_text(text.as_str()) {
                 Ok(number) => json.push_str(&number),
                 Err(_) => write_json_string(text.as_str(), json),
+            }
+        }
+        (JsonElement::Number, Value::Blob(stored)) => {
+            let text = turso_core::stored_numeric_text(stored)?;
+            return write_json_element(connection, &Value::build_text(text), kind, json);
+        }
+        (JsonElement::Float4, Value::Numeric(Numeric::Float(number))) => {
+            let text = float4_text(f64::from(*number) as f32);
+            if number.is_finite() {
+                json.push_str(&text);
+            } else {
+                write_json_string(&text, json);
             }
         }
         (JsonElement::Text, Value::Numeric(number)) => {
@@ -2115,26 +2254,6 @@ fn write_jsonb_text(node: &JsonNode, out: &mut String) {
 
 fn write_json_string(text: &str, json: &mut String) {
     json.push_str(&serde_json::to_string(text).expect("a string serializes"));
-}
-
-/// A float8 in PostgreSQL's text form: the shortest digits that read back as
-/// the same number, in scientific notation when the exponent is below -4 or
-/// 15 or more, as in `1e+20` and `1e-05`.
-pub(crate) fn float8_text(value: f64) -> String {
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    let scientific = format!("{value:e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("scientific notation has an exponent");
-    let exponent: i32 = exponent.parse().expect("the exponent is a number");
-    if (-4..15).contains(&exponent) {
-        format!("{value}")
-    } else {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{mantissa}e{sign}{:02}", exponent.abs())
-    }
 }
 
 /// The nesting limit of the walk below, the same as core's jsonb parser. Past
@@ -2516,6 +2635,13 @@ fn exec_to_char(value: &Value, format: &str) -> Result<Option<String>> {
         },
         _ => return Err(to_char_not_supported()),
     };
+    if num.is_nan() {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "to_char does not support NaN",
+            None,
+        ));
+    }
     Ok(Some(pg_to_char_numeric(num, format)))
 }
 
@@ -2697,8 +2823,6 @@ fn hand_written_input_error(
 ) -> Option<Option<InputError>> {
     let trimmed = input.trim();
     Some(match typname {
-        "float4" => float_input_error(input, "real", true),
-        "float8" => float_input_error(input, "double precision", false),
         "numeric" => match trimmed.parse::<f64>() {
             Ok(v) if v.is_nan() || v.is_infinite() => Some((
                 format!("invalid input syntax for type numeric: \"{input}\""),
@@ -2785,48 +2909,8 @@ fn hand_written_input_error(
                 ))
             }
         }
-        "macaddr" => {
-            let parts: Vec<&str> = trimmed.split(':').collect();
-            if parts.len() == 6
-                && parts
-                    .iter()
-                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
-            {
-                None
-            } else {
-                Some((
-                    format!("invalid input syntax for type macaddr: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            }
-        }
         _ => return None,
     })
-}
-
-/// The error of text that is not a float8 or float4, or is too large for it.
-/// `inf` and `infinity` are valid, with or without a sign, in any case.
-fn float_input_error(input: &str, type_name: &str, single: bool) -> Option<(String, String)> {
-    let trimmed = input.trim();
-    let is_infinity_word = matches!(
-        trimmed
-            .trim_start_matches(['+', '-'])
-            .to_ascii_lowercase()
-            .as_str(),
-        "inf" | "infinity"
-    );
-    match trimmed.parse::<f64>() {
-        Ok(_) if is_infinity_word => None,
-        Ok(v) if v.is_infinite() || (single && (v as f32).is_infinite()) => Some((
-            format!("value \"{input}\" is out of range for type {type_name}"),
-            "22003".to_string(),
-        )),
-        Ok(_) => None,
-        Err(_) => Some((
-            format!("invalid input syntax for type {type_name}: \"{input}\""),
-            "22P02".to_string(),
-        )),
-    }
 }
 
 /// The value of a PostgreSQL boolean literal such as 'yes', 'off' or 'tr',
@@ -3059,14 +3143,15 @@ mod tests {
     }
 
     #[test]
-    fn array_to_json_writes_infinite_floats_as_strings() {
+    fn array_to_json_writes_nonfinite_floats_as_strings() {
         let record = turso_core::types::ImmutableRecord::from_values(
             &[
                 Value::from_f64(f64::INFINITY),
                 Value::from_f64(f64::NEG_INFINITY),
+                Value::from_f64(f64::NAN),
                 Value::from_f64(1.5),
             ],
-            3,
+            4,
         )
         .unwrap();
         let layout = JsonArrayLayout {
@@ -3091,24 +3176,6 @@ mod tests {
             &mut json,
         )
         .unwrap();
-        assert_eq!(json, r#"["Infinity","-Infinity",1.5]"#);
-    }
-
-    #[test]
-    fn float8_text_is_postgres_float8_output() {
-        for (value, text) in [
-            (1.0, "1"),
-            (-0.0, "-0"),
-            (0.1 + 0.2, "0.30000000000000004"),
-            (1e-4, "0.0001"),
-            (1.5e-5, "1.5e-05"),
-            (123456789012345.0, "123456789012345"),
-            (1e15, "1e+15"),
-            (1e20, "1e+20"),
-            (-1.25e300, "-1.25e+300"),
-            (f64::MAX, "1.7976931348623157e+308"),
-        ] {
-            assert_eq!(float8_text(value), text, "{value:e}");
-        }
+        assert_eq!(json, r#"["Infinity","-Infinity","NaN",1.5]"#);
     }
 }

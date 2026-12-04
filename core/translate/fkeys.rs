@@ -1505,7 +1505,7 @@ fn decode_fk_key_registers(
     for (i, pcol) in parent_cols.iter().enumerate() {
         if let Some((_, col)) = parent_bt.get_column(pcol) {
             let reg = key_start + i;
-            super::expr::emit_user_facing_column_value(
+            super::expr::emit_column_expression_form(
                 program, reg, reg, col, true, // custom types require STRICT tables
                 resolver,
             )?;

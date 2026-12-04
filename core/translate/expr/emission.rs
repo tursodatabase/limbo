@@ -126,20 +126,20 @@ pub fn emit_function_call(
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
-    resolver: &Resolver<'_>,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
+    // plan_subqueries_from_returning bound the names, so they are not bound
+    // here again.
+    crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
+        |rc| match rc {
+            ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
+            ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
+        },
+    ));
 
     for rc in returning.iter_mut() {
         match rc {
             ast::ResultColumn::Expr(expr, alias) => {
-                bind_and_rewrite_expr(
-                    expr,
-                    Some(table_references),
-                    &BindScope::default(),
-                    resolver,
-                )?;
-
                 let vec_size = expr_vector_size(expr)?;
                 if vec_size != 1 {
                     crate::bail_parse_error!(
@@ -159,13 +159,14 @@ pub fn process_returning_clause(
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
-                    None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
                 };
 
                 result_columns.push(ResultSetColumn {
                     expr: expr.as_ref().clone(),
                     alias,
                     implicit_column_name,
+                    written_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
                 });
@@ -191,13 +192,14 @@ pub fn process_returning_clause(
                         expr: column_expr,
                         alias: column.name.clone(),
                         implicit_column_name: None,
+                        written_name: None,
                         contains_aggregates: false,
                         values_condition_type: None,
                     });
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                crate::bail_parse_error!("RETURNING may not use \"TABLE.*\" wildcards");
+                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
             }
         }
     }
@@ -424,7 +426,7 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
         // user-facing value in a fresh register so RETURNING shows decoded
         // results — this is a no-op for regular columns.
         let decoded_reg = program.alloc_register();
-        emit_user_facing_column_value(
+        emit_column_expression_form(
             program,
             raw_reg,
             decoded_reg,

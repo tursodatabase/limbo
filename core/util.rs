@@ -4,6 +4,7 @@ use crate::namespace::NamespaceId;
 use crate::numeric::StrToF64;
 use crate::schema::CheckConstraint;
 use crate::security::policy::RowPolicy;
+use crate::translate::collate::can_have_collation;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::plan::{BitSet, JoinedTable};
@@ -651,6 +652,12 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                     && exprs_match(rhs1, rhs2, operands_can_swap))
                     || (operands_can_swap
                         && op1.is_commutative()
+                        // `=` and `<>` compare with the collation of the left
+                        // operand first, so a swap can change the result when
+                        // both operands can have a collation.
+                        && !(matches!(op1, ast::Operator::Equals | ast::Operator::NotEquals)
+                            && can_have_collation(lhs1)
+                            && can_have_collation(rhs1))
                         && exprs_match(lhs1, rhs2, operands_can_swap)
                         && exprs_match(rhs1, lhs2, operands_can_swap)))
         }
@@ -714,12 +721,30 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                 filter_over: filter2,
             },
         ) => {
+            let sorted_columns_match =
+                |columns1: &[ast::SortedColumn], columns2: &[ast::SortedColumn]| {
+                    columns1.len() == columns2.len()
+                        && columns1.iter().zip(columns2).all(|(c1, c2)| {
+                            c1.order == c2.order
+                                && c1.nulls == c2.nulls
+                                && exprs_match(&c1.expr, &c2.expr, operands_can_swap)
+                        })
+                };
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
                 && distinct1 == distinct2
-                && args1 == args2
-                && order1 == order2
-                && within1 == within2
-                && filter1 == filter2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a, b)| exprs_match(a, b, operands_can_swap))
+                && sorted_columns_match(order1, order2)
+                && sorted_columns_match(within1, within2)
+                && match (&filter1.filter_clause, &filter2.filter_clause) {
+                    (Some(expr1), Some(expr2)) => exprs_match(expr1, expr2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && filter1.over_clause == filter2.over_clause
         }
         (
             Expr::FunctionCallStar {
@@ -802,6 +827,31 @@ fn exprs_match(expr1: &Expr, expr2: &Expr, operands_can_swap: bool) -> bool {
                 column: col_2,
             },
         ) => tbl_1 == tbl_2 && col_1 == col_2 && db1 == db2 && r1 == r2,
+        // Planning gives the registers of a subquery to the copies of its
+        // expression that it walks. A copy that it does not walk, such as the
+        // call in an AggregateOfEnclosingQuery, is still the same subquery.
+        (
+            Expr::SubqueryResult {
+                subquery_id: id1,
+                lhs: lhs1,
+                not_in: not_in1,
+                ..
+            },
+            Expr::SubqueryResult {
+                subquery_id: id2,
+                lhs: lhs2,
+                not_in: not_in2,
+                ..
+            },
+        ) => {
+            id1 == id2
+                && not_in1 == not_in2
+                && match (lhs1, lhs2) {
+                    (Some(lhs1), Some(lhs2)) => exprs_match(lhs1, lhs2, operands_can_swap),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         // fall back to naive equality check
         _ => expr1 == expr2,
     }
@@ -1433,15 +1483,13 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
 }
 
 /// Extract column name from an expression (e.g., for SELECT clauses).
-/// SQLite's parser keeps no node for parentheses, so `(x)` is named x.
-pub fn extract_column_name_from_expr(expr: impl AsRef<ast::Expr>) -> Option<String> {
-    let expr = expr.as_ref();
-    match crate::translate::expr::unwrap_parens(expr).unwrap_or(expr) {
-        ast::Expr::Id(name) => Some(name.as_str().to_string()),
-        ast::Expr::DoublyQualified(_, _, name) | ast::Expr::Qualified(_, name) => {
-            Some(normalize_ident(name.as_str()))
-        }
-        _ => None,
+/// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
+/// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
+pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+    let name = crate::translate::expr::column_reference_name(expr)?;
+    match crate::translate::expr::skip_parens_and_collate(expr) {
+        ast::Expr::Id(_) => Some(name.as_str().to_string()),
+        _ => Some(normalize_ident(name.as_str())),
     }
 }
 
@@ -2096,14 +2144,26 @@ pub fn validate_select_for_views(
         match expr {
             ast::Expr::FunctionCall {
                 name,
+                args,
                 order_by,
                 filter_over,
                 ..
             } if !order_by.is_empty() && filter_over.over_clause.is_some() => {
-                crate::bail_parse_error!(
-                    "ORDER BY may not be used with non-aggregate {}()",
-                    name.as_str()
-                );
+                // SQLite gives this message for each function. The error
+                // has its own kind when the function is not an aggregate.
+                return match crate::translate::expr::validate_function_tail(
+                    name.as_str(),
+                    args.len(),
+                    filter_over,
+                    true,
+                    &resolver.catalog,
+                ) {
+                    Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
+                    _ => Err(LimboError::ParseError(format!(
+                        "ORDER BY may not be used with non-aggregate {}()",
+                        name.as_str()
+                    ))),
+                };
             }
             ast::Expr::Subquery(subquery) | ast::Expr::Exists(subquery) => {
                 visit_select(

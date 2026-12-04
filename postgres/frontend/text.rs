@@ -81,7 +81,9 @@ pub fn value_text<'a>(
             Cow::Owned(regtype_text(connection, *i))
         }
         Value::Numeric(Numeric::Integer(i)) => Cow::Owned(pgwire_text::encode_integer(*i)),
-        Value::Numeric(Numeric::Float(f)) => Cow::Owned(pgwire_text::format_f64(f64::from(*f))),
+        Value::Numeric(Numeric::Float(f)) => {
+            Cow::Owned(crate::functions::float8_text(f64::from(*f)))
+        }
         Value::Text(text) => {
             let text = text.as_str();
             // A timestamptz stored without an offset is in UTC. The `+00`

@@ -1919,16 +1919,16 @@ fn test_postgres_window_avg_partition(db: TempDatabase) {
     }
 }
 
-// PostgreSQL rejects `1e308::float8 * 10` as an overflow, so its results
-// below come from the same rows written with 'Infinity'::float8. NaN is
-// returned as NULL.
+// PostgreSQL rejects `1e308::float8 * 10` as an overflow, so the rows are
+// written with 'Infinity'::float8. A frame with both positive and negative
+// infinity produces NaN.
 #[turso_macros::test(mvcc)]
 fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (n int, x float8)").unwrap();
     conn.execute(
-        "INSERT INTO t VALUES (1, 1e308::float8 * 10), (2, 1), (3, 2), (4, 4), \
-         (5, -1e308::float8 * 10), (6, 1e308::float8 * 10), (7, 8)",
+        "INSERT INTO t VALUES (1, 'Infinity'::float8), (2, 1), (3, 2), (4, 4), \
+         (5, '-Infinity'::float8), (6, 'Infinity'::float8), (7, 8)",
     )
     .unwrap();
 
@@ -1952,7 +1952,7 @@ fn test_postgres_window_sum_avg_are_finite_after_infinite_values_leave_frame(db:
             "3|3.0|1.5",
             "4|6.0|3.0",
             "5|-Inf|-Inf",
-            "6||",
+            "6|NaN|NaN",
             "7|Inf|Inf",
         ]
     );
@@ -2162,15 +2162,18 @@ fn test_postgres_network_types(db: TempDatabase) {
     };
     assert_eq!(cidr.as_str(), "192.168.100.128/25");
 
-    let Value::Text(macaddr) = row.get_value(2) else {
-        panic!("expected text for macaddr");
+    let Value::Blob(macaddr) = row.get_value(2) else {
+        panic!("expected bytes for macaddr");
     };
-    assert_eq!(macaddr.as_str(), "08:00:2b:01:02:03");
+    assert_eq!(macaddr.as_slice(), [0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]);
 
-    let Value::Text(macaddr8) = row.get_value(3) else {
-        panic!("expected text for macaddr8");
+    let Value::Blob(macaddr8) = row.get_value(3) else {
+        panic!("expected bytes for macaddr8");
     };
-    assert_eq!(macaddr8.as_str(), "08:00:2b:01:02:03:04:05");
+    assert_eq!(
+        macaddr8.as_slice(),
+        [0x08, 0x00, 0x2b, 0x01, 0x02, 0x03, 0x04, 0x05]
+    );
 }
 
 // =====================================================================
@@ -4036,7 +4039,7 @@ fn test_pg_input_error_info_float_overflow(db: TempDatabase) {
     let row = rows.row().unwrap();
     assert_eq!(
         row.get_value(0).to_string(),
-        "value \"1e400\" is out of range for type real"
+        "\"1e400\" is out of range for type real"
     );
     assert_eq!(row.get_value(1).to_string(), "22003");
     drop(rows);
@@ -4052,7 +4055,7 @@ fn test_pg_input_error_info_float_overflow(db: TempDatabase) {
     let row = rows.row().unwrap();
     assert_eq!(
         row.get_value(0).to_string(),
-        "value \"1e4000\" is out of range for type double precision"
+        "\"1e4000\" is out of range for type double precision"
     );
     assert_eq!(row.get_value(1).to_string(), "22003");
     drop(rows);

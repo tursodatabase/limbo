@@ -627,7 +627,7 @@ fn translate_other_statement(
         }
         ast::Stmt::AlterType { type_name, body } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
         }
@@ -764,7 +764,7 @@ fn translate_other_statement(
             body,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_create_type(
                 &type_name,
@@ -784,7 +784,7 @@ fn translate_other_statement(
             constraints,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_create_domain(
                 &domain_name,
@@ -803,7 +803,7 @@ fn translate_other_statement(
             type_name,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_drop_type(
                 &type_name, if_exists, false, resolver, connection, program,
@@ -814,7 +814,7 @@ fn translate_other_statement(
             domain_name,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_drop_type(
                 &domain_name,

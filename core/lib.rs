@@ -159,8 +159,8 @@ pub use dialect::{
     TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
-    io_error, CompletionError, ConstraintKind, ConstraintViolation, DialectError, LimboError,
-    SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
+    LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
@@ -184,7 +184,10 @@ pub use io::{
 };
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 pub use numeric::{
-    decimal::{format_numeric_text, Decimal},
+    decimal::{
+        fit_stored_numeric, format_numeric_text, numeric_arithmetic, numeric_function,
+        stored_numeric_from_text, stored_numeric_text, Decimal, NumericFunction, NumericOperator,
+    },
     double::Double,
     Numeric,
 };

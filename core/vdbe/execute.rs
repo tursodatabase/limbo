@@ -2704,6 +2704,7 @@ pub fn op_type_check(
             }
             match col.strict_type(&table_reference.name)? {
                 StrictType::Stores(expected_type) => {
+                    apply_affinity_char(reg, col.affinity());
                     if let Err(value_type) = convert_to_strict_type(reg, expected_type) {
                         return Err(datatype_violation(format!(
                             "cannot store {} value in {} column {}.{}",
@@ -2998,7 +2999,11 @@ fn convert_to_strict_type(
     reg: &mut Register,
     storage_class: StorageClass,
 ) -> Result<(), ValueType> {
-    apply_affinity_char(reg, storage_class.affinity());
+    // A value that is of the kind already is left as it is. REAL affinity
+    // would turn -0.0 into 0.0, which is for a REAL column when its record is made.
+    if reg.get_value().value_type() != storage_class.value_type() {
+        apply_affinity_char(reg, storage_class.affinity());
+    }
     let actual = reg.get_value().value_type();
     if actual == storage_class.value_type() {
         Ok(())
@@ -6124,9 +6129,9 @@ fn finish_subprogram(
     }
 
     // Only end trigger execution for normal completion. Error paths
-    // already called end_trigger_execution() via abort() in the subprogram.
+    // already called `executing_triggers.pop()` via abort() in the subprogram.
     if is_trigger && !subprogram_aborted {
-        connection.end_trigger_execution();
+        connection.executing_triggers.pop();
     }
 
     // Restore last_insert_rowid after trigger execution, per SQLite semantics:
@@ -6220,7 +6225,7 @@ pub fn op_program(
                 // and save last_insert_rowid so it can be restored after the trigger finishes.
                 let (is_trigger, saved_last_insert_rowid, saved_last_changes_value) =
                     if let Some(ref trigger) = statement.get_trigger() {
-                        connection.start_trigger_execution(trigger.clone());
+                        connection.executing_triggers.push(trigger.clone());
                         (
                             true,
                             Some(connection.last_insert_rowid()),
@@ -6259,7 +6264,7 @@ pub fn op_program(
             } => {
                 let mut raise_ignore = false;
                 // Track whether the subprogram aborted with an error. When abort()
-                // runs inside the subprogram, it already calls end_trigger_execution(),
+                // runs inside the subprogram, it already calls `executing_triggers.pop()`,
                 // so we must not call it again after the loop.
                 let mut subprogram_aborted = false;
                 loop {
@@ -11248,7 +11253,7 @@ pub fn op_function(
                                 if_not_exists,
                                 idx_name,
                                 columns,
-                                where_clause,
+                                mut where_clause,
                                 using,
                                 with_clause,
                             } => {
@@ -11256,6 +11261,14 @@ pub fn op_function(
 
                                 if rename_from != table_name {
                                     break 'sql None;
+                                }
+
+                                // Like SQLite, rename the table in column
+                                // references such as `t.b` in the WHERE of a
+                                // partial index. Else the index no longer binds.
+                                // Index expressions cannot have such references.
+                                if let Some(expr) = where_clause.as_deref_mut() {
+                                    rewrite_check_expr_table_refs(expr, &rename_from, &rename_to);
                                 }
 
                                 Some(
@@ -17212,6 +17225,10 @@ pub fn op_rename_table(
             indexes.iter_mut().for_each(|index| {
                 let index = Arc::make_mut(index);
                 normalized_to.clone_into(&mut index.table_name);
+                // Keep the partial index WHERE the same as its stored SQL.
+                if let Some(expr) = index.where_clause.as_deref_mut() {
+                    rewrite_check_expr_table_refs(expr, &normalized_from, &normalized_to);
+                }
                 if let Some(name) = crate::util::renamed_automatic_index_name(
                     index.name.as_str(),
                     &mangled_from,

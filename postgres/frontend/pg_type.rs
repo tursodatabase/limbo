@@ -6,21 +6,34 @@
 mod boolean;
 mod bytea;
 mod bytea_functions;
+mod float;
+mod float_operators;
 mod integer;
 mod integer_operators;
 mod json;
+mod macaddr;
 mod name;
+mod numeric;
+mod numeric_operators;
 mod oid;
 mod oid_alias;
+mod operator_function;
 mod regclass;
 mod regtype;
 mod uuid;
 mod vector;
 
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
+pub(crate) use float::convert_float;
+pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
+pub use numeric::NumericType;
+pub(crate) use numeric_operators::{
+    numeric_function_name, register_numeric_operator_functions, NUMERIC_AVG, NUMERIC_SUM,
+};
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
@@ -181,7 +194,7 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 25] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 26] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
     (19, "name", "S", false, 64, false, "c", "p", 1003, ",", Support::Registered(&name::Name), InformationSchemaFacts::None),
@@ -198,12 +211,11 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 25] = built_in_types! {
     (114, "json", "U", false, -1, false, "i", "x", 199, ",", Support::Registered(&json::Json), InformationSchemaFacts::None),
     // FIXME(registered-types): cidr: the frontend uses the type that core registers, which does not check its text. A cidr type registered in the frontend, with its INPUT, replaces this.
     (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", Support::NotRegistered(FormatName::Plain("cidr")), InformationSchemaFacts::None),
-    // FIXME(registered-types): float4 is stored as the REAL of the engine, so it keeps the digits of a float8. A float4 type registered in the frontend, with its INPUT, replaces this.
-    (700, "float4", "N", false, 4, true, "i", "p", 1021, ",", Support::NotRegistered(FormatName::Plain("real")), InformationSchemaFacts::Float { precision: 24 }),
-    // FIXME(registered-types): float8 is the REAL of the engine and has no registered type, so it cannot store NaN. A float8 type registered in the frontend, with its INPUT, replaces this.
-    (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", Support::NotRegistered(FormatName::Plain("double precision")), InformationSchemaFacts::Float { precision: 53 }),
-    // FIXME(registered-types): macaddr: the frontend uses the type that core registers, which does not check its text. A macaddr type registered in the frontend, with its INPUT, replaces this.
-    (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", Support::NotRegistered(FormatName::Plain("macaddr")), InformationSchemaFacts::None),
+    (700, "float4", "N", false, 4, true, "i", "p", 1021, ",", Support::Registered(&float::Float4), InformationSchemaFacts::Float { precision: 24 }),
+    // FIXME(pg-catalog): A function of a float4 or float8 has no registered result type, so its result is written as a plain REAL. Result types from pg_proc give it the type.
+    (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", Support::Registered(&float::Float8), InformationSchemaFacts::Float { precision: 53 }),
+    (774, "macaddr8", "U", false, 8, false, "i", "p", 775, ",", Support::Registered(&macaddr::MacAddress::Eight), InformationSchemaFacts::None),
+    (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", Support::Registered(&macaddr::MacAddress::Six), InformationSchemaFacts::None),
     // FIXME(registered-types): inet: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A inet type registered in the frontend, with its INPUT, replaces this.
     (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", Support::NotRegistered(FormatName::Plain("inet")), InformationSchemaFacts::None),
     // FIXME(registered-types): varchar with a length is the type that core registers, and without a length it is the TEXT of the engine. A varchar type registered in the frontend, with its INPUT, replaces this.
@@ -214,8 +226,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 25] = built_in_types! {
     (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp without time zone")), InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): timestamptz: the frontend uses the type that core registers, which reads text in its ENCODE and has no INPUT. A timestamptz type registered in the frontend, with its INPUT, replaces this. It has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
     (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", Support::NotRegistered(FormatName::Plain("timestamp with time zone")), InformationSchemaFacts::Timestamp),
-    // FIXME(registered-types): numeric with a precision is the type that core registers, and without one it is the REAL of the engine, which does not keep all its digits. A numeric type registered in the frontend, with its INPUT, replaces this.
-    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::NotRegistered(FormatName::Numeric), InformationSchemaFacts::Numeric),
+    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),

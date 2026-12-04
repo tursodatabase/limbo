@@ -1351,3 +1351,80 @@ fn table_level_pk_and_unique_order_survives_to_sql() {
         assert_eq!(restored.unique_sets, table.unique_sets, "{sql}");
     }
 }
+
+/// One schema per kind of schema expression. In each, "nope" matches no
+/// column, so SQLite reads it as a string literal.
+const DQS_SCHEMAS: [&str; 4] = [
+    "CREATE TABLE t(a TEXT, v TEXT AS (\"nope\") VIRTUAL, s TEXT AS (a || \"nope\") STORED)",
+    "CREATE TABLE t(a TEXT CHECK (a <> \"nope\"))",
+    "CREATE TABLE t(a TEXT); CREATE INDEX ie ON t(a || \"nope\")",
+    "CREATE TABLE t(a TEXT); CREATE INDEX ip ON t(a) WHERE a <> \"nope\"",
+];
+
+type Rows = std::result::Result<Vec<Vec<rusqlite::types::Value>>, String>;
+
+/// SQLite reads its own stored schema with DQS on, so Turso must open a
+/// file whose schema expressions hold a double-quoted string.
+#[test]
+fn schema_expression_double_quoted_string_in_sqlite_file() {
+    let queries = [
+        "INSERT INTO t(a) VALUES ('x')",
+        "INSERT INTO t(a) VALUES ('nope')",
+        "SELECT * FROM t ORDER BY a",
+        "SELECT a FROM t WHERE a <> 'nope' ORDER BY a",
+        "PRAGMA integrity_check",
+    ];
+    for schema in DQS_SCHEMAS {
+        let dir = tempfile::tempdir().unwrap();
+        let (sqlite_path, turso_path) = (dir.path().join("s.db"), dir.path().join("t.db"));
+        rusqlite::Connection::open(&sqlite_path)
+            .unwrap()
+            .execute_batch(schema)
+            .unwrap();
+        std::fs::copy(&sqlite_path, &turso_path).unwrap();
+        let sqlite = rusqlite::Connection::open(&sqlite_path).unwrap();
+        let db = crate::common::TempDatabase::new_with_existent(&turso_path);
+        let conn = db.connect_limbo();
+        for sql in queries {
+            let expected: Rows = sqlite
+                .prepare(sql)
+                .and_then(|mut stmt| {
+                    let n = stmt.column_count();
+                    stmt.query_map([], |row| (0..n).map(|i| row.get(i)).collect())?
+                        .collect()
+                })
+                .map_err(|e| e.to_string());
+            let actual: Rows =
+                crate::common::limbo_exec_rows_fallible(&db, &conn, sql).map_err(|e| e.to_string());
+            // Only the CHECK constraint may reject a row, in both engines.
+            let check_fails = schema.contains("CHECK") && sql.contains("'nope')");
+            assert_eq!(
+                expected.is_ok(),
+                !check_fails,
+                "sqlite: {schema}: {sql}: {expected:?}"
+            );
+            if check_fails {
+                assert!(actual.is_err(), "{schema}: {sql}: {actual:?}");
+            } else {
+                assert_eq!(actual, expected, "{schema}: {sql}");
+            }
+        }
+    }
+}
+
+/// The dqs_dml setting does not cover schema expressions: like SQLite with
+/// DQS off for DML only, they still read "nope" as a string.
+#[test]
+fn schema_expression_double_quoted_string_with_dqs_dml_off() {
+    for schema in DQS_SCHEMAS {
+        let db = crate::common::TempDatabase::new_empty();
+        let conn = db.connect_limbo();
+        conn.set_dqs_dml(false);
+        conn.execute(schema).unwrap();
+        conn.execute("INSERT INTO t(a) VALUES ('x')").unwrap();
+        let rows: Vec<(String,)> = crate::common::ExecRows::exec_rows(&conn, "SELECT a FROM t");
+        assert_eq!(rows, vec![("x".to_string(),)], "{schema}");
+        let err = conn.execute("SELECT \"nope\"").unwrap_err();
+        assert!(err.to_string().contains("no such column: nope"), "{err}");
+    }
+}

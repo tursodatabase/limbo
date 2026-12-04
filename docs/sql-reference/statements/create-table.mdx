@@ -402,20 +402,6 @@ CREATE TABLE bad (
 ) STRICT;
 ```
 
-<Info>
-**Turso Extension**: STRICT tables also support custom types defined with [CREATE TYPE](/docs/sql-reference/statements/create-type) and [array types](/docs/sql-reference/data-types#array-types). Custom types extend the type system with user-defined encoding, decoding, validation, and operator overloading. Array columns are declared by appending `[]` to a base type.
-</Info>
-
-```sql
-CREATE TABLE events (
-    id uuid PRIMARY KEY,
-    name varchar(100) NOT NULL,
-    event_date date,
-    is_active boolean DEFAULT 1,
-    tags TEXT[]
-) STRICT;
-```
-
 ## Unsupported Features
 
 The following CREATE TABLE features are not yet supported:
@@ -514,5 +500,4 @@ CREATE TABLE IF NOT EXISTS sessions (
 - [DROP TABLE](/docs/sql-reference/statements/drop-table) for removing tables
 - [Data Types](/docs/sql-reference/data-types) for type affinity and STRICT table types
 - [CREATE INDEX](/docs/sql-reference/statements/create-index) for indexing table columns
-- [CREATE TYPE](/docs/sql-reference/statements/create-type) for custom types in STRICT tables
 - [INSERT](/docs/sql-reference/statements/insert) for adding rows to a table

@@ -523,7 +523,7 @@ test json-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-66: jsonb_agg
@@ -535,7 +535,7 @@ test jsonb-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-68: row_to_json / to_json(row)
@@ -580,7 +580,7 @@ test json-object-agg {
 expect {
     { "abc" : 10, "Abd" : null }
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-72: coalesce(json_agg(...), '[]')
@@ -674,15 +674,11 @@ expect {
 expect @tursopg error {}
 
 # B-82: integer division truncates
-@compat-gap "type:numeric"
 test integer-division-truncates {
     SELECT 5 / 2, -7 / 2, 7 % 3, 5 / 2.0;
 }
 expect {
     2|-3|1|2.5000000000000000
-}
-expect @tursopg {
-    2|-3|1|2.5
 }
 
 # B-83: ^ is power
@@ -705,15 +701,11 @@ expect {
 }
 
 # B-85: float output
-@compat-gap "type:float8"
 test float-output {
     SELECT 0.1::float8 + 0.2::float8, 1::float8 / 3, 1e300::float8 * 10;
 }
 expect {
     0.30000000000000004|0.3333333333333333|1e+301
-}
-expect @tursopg {
-    0.30000000000000004|0.3333333333333333|1e301
 }
 
 # B-86: default NULL ordering ASC (nulls last)
@@ -751,19 +743,14 @@ expect {
 
 # B-90: count/sum/avg output
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:numeric"
 test count-sum-avg-output {
     SELECT count(*), sum(n), avg(n) FROM t;
 }
 expect {
     4|45|15.0000000000000000
 }
-expect @tursopg {
-    4|45|15.0
-}
 
 # B-91: sum(numeric) keeps scale
-@compat-gap "type:numeric"
 test sum-numeric-keeps-scale {
     CREATE TABLE v (x numeric);
     INSERT INTO v VALUES (1.10), (2.20);
@@ -771,9 +758,6 @@ test sum-numeric-keeps-scale {
 }
 expect {
     3.30
-}
-expect @tursopg {
-    3.3000000000000003
 }
 
 # B-92: date_trunc / extract
@@ -972,7 +956,7 @@ test jsonb-set-operators {
 expect {
     {"a": 2}|{"a": 1, "b": 2}|{"b": 2}
 }
-@sqlstate 42883
+@sqlstate 42601
 expect @tursopg error {}
 
 # B-123: jsonb_typeof / jsonb_array_length
@@ -1169,20 +1153,6 @@ expect {
 }
 expect @tursopg {
     {"a": 1}{"b": 2}
-}
-
-# B-129: jsonb - removes a key
-# B-122 also uses -.
-@compat-gap "operator:jsonb - text"
-test jsonb-removes-a-key {
-    SELECT '{"a":1,"b":2}'::jsonb - 'a';
-}
-expect {
-    {"b": 2}
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: jsonb - text
 }
 
 # B-130: 16 nested scalar subqueries
