@@ -14,13 +14,12 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ResultAliases, ScalarFuncContext,
-        SortTermMatching, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        generated_expr_with_names, BTreeTable, GeneratedType, Schema, Sequence, Table, UniqueSet,
-        AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, GeneratedType, Schema, Sequence, Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -274,6 +273,15 @@ impl Dialect for PostgresDialect {
         // pg_proc yet, and is left to the SQLite functions.
         if crate::procs::is_native(name) {
             return Ok(None);
+        }
+        // FIXME(pg-catalog): pg_proc has trunc(numeric, integer), but the
+        // trunc() of SQLite takes one argument. choose_function runs a call
+        // with a numeric first argument as the function of the frontend, so
+        // the SQLite argument count does not decide here, and the translator
+        // checks it for a call that the engine runs. A lookup of the argument
+        // types in pg_proc replaces this.
+        if crate::pg_type::numeric_function_takes(&name.to_ascii_lowercase(), arg_count) {
+            return turso_core::Func::resolve_function(name, arg_count);
         }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
@@ -556,8 +564,8 @@ impl Dialect for PostgresDialect {
         out.push_str(&crate::text::encode_bytea(blob, true));
     }
 
-    fn sort_term_matching(&self) -> SortTermMatching {
-        SortTermMatching::Sql92
+    fn distinct_order_by_must_be_result_column(&self) -> bool {
+        true
     }
 
     fn constraint_errors_show_values(&self) -> bool {
@@ -3473,10 +3481,7 @@ impl SnapshotRows for PgAttrdefTable {
                 }
                 let default = match (&col.default, col.generated_type()) {
                     (Some(default_expr), _) => default_expr.as_ref().clone(),
-                    (None, GeneratedType::Stored { expr, .. }) => {
-                        generated_expr_with_names(expr, btree.columns())
-                            .expect("stored generated column expression resolves its columns")
-                    }
+                    (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
                     (None, _) => continue,
                 };
                 // A default with a form the printer does not know is shown

@@ -90,15 +90,9 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             );
             match (actual.generated_type(), expected.generated_type()) {
                 (
-                    GeneratedType::Virtual {
-                        original_sql: actual,
-                        ..
-                    },
-                    GeneratedType::Virtual {
-                        original_sql: expected,
-                        ..
-                    },
-                ) => assert_eq!(actual, expected, "{sql}"),
+                    GeneratedType::Virtual { expr: actual, .. },
+                    GeneratedType::Virtual { expr: expected, .. },
+                ) => assert_eq!(actual.to_string(), expected.to_string(), "{sql}"),
                 (GeneratedType::NotGenerated, GeneratedType::NotGenerated) => {}
                 _ => panic!("generated column types differ: {sql}"),
             }

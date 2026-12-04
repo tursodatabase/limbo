@@ -23,10 +23,7 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::Ident;
-use crate::schema::{
-    render_gencol_expr_sql_with_new_names, ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL,
-    SCHEMA_TABLE_NAME,
-};
+use crate::schema::{ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -10677,7 +10674,7 @@ pub fn op_function(
     );
     let start_reg = &(*start_reg as usize);
     let dest = &(*dest as usize);
-    let arg_count = func.arg_count;
+    let arg_count = func.arg_count as usize;
 
     match &func.func {
         #[cfg(feature = "json")]
@@ -10994,6 +10991,7 @@ pub fn op_function(
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
                 collation: &func.collation,
+                pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
             };
             let value = connection.dialect_ref().call_scalar(
                 &context,
@@ -11067,6 +11065,7 @@ pub fn op_function(
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
                 collation: &func.collation,
+                pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
             };
             let value = return_if_io!(
                 state,
@@ -15558,7 +15557,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     }
                     // The schema already holds every stored type.
                     schema.populate_types_views_then_indices(
-                        dialect.as_ref(),
+                        &dialect,
                         &syms,
                         &[],
                         unbuilt,
@@ -17584,7 +17583,6 @@ pub fn op_drop_column(
         });
         btree.drop_foreign_keys_of_column(&column_name);
 
-        btree.shift_generated_column_indices_after_drop(*column_index)?;
         Ok(())
     })??;
 
@@ -17603,10 +17601,11 @@ pub fn op_drop_column(
         Ok(())
     })?;
 
-    // Shift left pos_in_table in all indexes, and self-table placeholders in generated column
-    // expressions, to account for the dropped column. For example, if the dropped column had index
-    // 2, then anything that was indexed on column 3 or higher should be decremented by 1.
-    conn.with_database_schema_mut(*db, |schema| -> Result<()> {
+    // Shift left pos_in_table in all indexes to account for the dropped column. For example, if
+    // the dropped column had index 2, then anything that was indexed on column 3 or higher should
+    // be decremented by 1. The expressions of an index are as written, and
+    // rebind_table_expressions below binds them again.
+    conn.with_database_schema_mut(*db, |schema| {
         for index in schema.indices_of_table_mut(*namespace, &normalized_table_name) {
             let index = Arc::make_mut(index);
             for index_column in index.columns.iter_mut() {
@@ -17615,22 +17614,17 @@ pub fn op_drop_column(
                 {
                     index_column.pos_in_table -= 1;
                 }
-                if let Some(ref mut expr) = index_column.expr {
-                    crate::translate::expr::walk_expr_mut(expr, &mut |e| {
-                        if let ast::Expr::Column {
-                            table, column: c, ..
-                        } = e
-                        {
-                            if table.is_self_table() && *c > *column_index {
-                                *c -= 1;
-                            }
-                        }
-                        Ok(crate::translate::expr::WalkControl::Continue)
-                    })?;
-                }
             }
         }
-        Ok(())
+    })?;
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(*db, |schema| {
+        schema.rebind_table_expressions(
+            *namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+        )
     })??;
 
     conn.with_schema(*db, |schema| -> crate::Result<()> {
@@ -17771,6 +17765,15 @@ pub fn op_add_column(
         btree.prepare_generated_columns()?;
         Ok(())
     })??;
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(data.db, |schema| {
+        schema.rebind_table_expressions(
+            data.namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+        )
+    })??;
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -17908,21 +17911,14 @@ pub fn op_alter_column(
             }
         }
 
+        let old_col_normalized = normalize_ident(&old_column_name);
+        for column in btree.columns_mut().iter_mut() {
+            if let Some(expr) = column.generated_expr_mut() {
+                rename_identifiers(expr, &old_col_normalized, &new_name);
+            }
+        }
         if *rename {
             btree.columns_mut()[*column_index].name = Some(new_name.clone());
-
-            // Refresh the cached sql in generated columns
-            let column_count = btree.columns().len();
-            for i in 0..column_count {
-                let cols_view = btree.columns();
-                if let Some(new_sql) = cols_view[i]
-                    .generated_expr()
-                    .map(|expr| render_gencol_expr_sql_with_new_names(expr, cols_view))
-                    .transpose()?
-                {
-                    btree.columns_mut()[i].set_generated_original_sql(new_sql)
-                }
-            }
         } else {
             btree.columns_mut()[*column_index] = new_column.clone();
         }
@@ -17969,7 +17965,6 @@ pub fn op_alter_column(
         btree.rename_column_in_keys(&old_column_name, &new_name);
 
         // Update CHECK constraint expressions to reference the new column name
-        let old_col_normalized = normalize_ident(&old_column_name);
         for check in &mut btree.check_constraints {
             rename_identifiers(&mut check.expr, &old_col_normalized, &new_name);
             // The captured source text no longer matches the rewritten
@@ -18055,6 +18050,15 @@ pub fn op_alter_column(
             }
         }
         Ok(())
+    })??;
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(*db, |schema| {
+        schema.rebind_table_expressions(
+            *namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+        )
     })??;
 
     if *rename {

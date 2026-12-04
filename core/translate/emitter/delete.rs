@@ -652,14 +652,15 @@ fn emit_delete_insns<'a>(
             program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
         let num_regs = index.columns.len() + 1;
         let start_reg = program.alloc_registers(num_regs);
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
+        for reg_offset in 0..index.columns.len() {
             emit_index_column_value_old_image(
                 program,
                 &t_ctx.resolver,
                 table_references,
                 main_table_cursor_id,
                 internal_id,
-                column_index,
+                index,
+                reg_offset,
                 start_reg + reg_offset,
             )?;
         }
@@ -801,14 +802,15 @@ fn emit_delete_row_common(
             });
             let num_regs = index.columns.len() + 1;
             let start_reg = program.alloc_registers(num_regs);
-            for (reg_offset, column_index) in index.columns.iter().enumerate() {
+            for reg_offset in 0..index.columns.len() {
                 emit_index_column_value_old_image(
                     program,
                     &t_ctx.resolver,
                     table_references,
                     main_table_cursor_id,
                     internal_id,
-                    column_index,
+                    &index,
+                    reg_offset,
                     start_reg + reg_offset,
                 )?;
             }

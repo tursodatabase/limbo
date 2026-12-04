@@ -17,8 +17,8 @@ use crate::turso_debug_assert;
 use crate::{
     error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
     schema::{
-        self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, IndexColumn,
-        ResolvedFkRef, Table, SQLITE_SEQUENCE_TABLE_NAME,
+        self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, ResolvedFkRef,
+        Table, SQLITE_SEQUENCE_TABLE_NAME,
     },
     sync::Arc,
     translate::{
@@ -367,12 +367,15 @@ pub fn translate_insert(
         inserting_multiple_rows,
     } = bind_insert(
         program,
+        connection,
         resolver,
+        cte_scope.as_ref(),
         &table,
         &columns,
         &mut body,
         on_conflict.unwrap_or(ResolveType::Abort),
         namespace,
+        tbl_name.alias.as_ref(),
     )?;
 
     let is_mvcc = connection.mv_store_for_db(database_id).is_some();
@@ -1531,10 +1534,9 @@ fn emit_partial_index_check(
     insertion: &Insertion,
     table: &Arc<BTreeTable>,
 ) -> Result<Option<BranchOffset>> {
-    let Some(where_clause) = &index.where_clause else {
+    let Some(expr) = index.bound_where_clause() else {
         return Ok(None);
     };
-    let expr = where_clause.as_ref().clone();
     let columns: Vec<Column> = insertion
         .col_mappings
         .iter()
@@ -1552,11 +1554,10 @@ fn emit_partial_index_check(
         })
         .collect();
     let reg = program.alloc_register();
-    crate::translate::expr::emit_dml_expr_index_value(
+    crate::translate::expr::emit_dml_partial_index_where(
         program,
         resolver,
         expr,
-        crate::translate::expr::SelfReference::PartialIndexWhere,
         &columns,
         &column_regs,
         insertion.key_register(),
@@ -1603,13 +1604,14 @@ fn emit_commit_phase(
         let idx_start_reg = program.alloc_registers(num_cols + 1);
 
         // Build [key cols..., rowid] from insertion registers
-        for (i, idx_col) in index.columns.iter().enumerate() {
+        for i in 0..index.columns.len() {
             emit_index_column_value_for_insert(
                 program,
                 resolver,
                 insertion,
                 ctx.table,
-                idx_col,
+                index,
+                i,
                 idx_start_reg + i,
             )?;
         }
@@ -2347,15 +2349,19 @@ pub(crate) fn column_default_expr(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert(
     program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
     resolver: &Resolver,
+    ctes: Option<&CteScope>,
     table: &Table,
     columns: &[ast::Name],
     body: &mut InsertBody,
     on_conflict: ResolveType,
     namespace: NamespaceRef,
+    alias: Option<&ast::Name>,
 ) -> Result<BoundInsertResult> {
     let mut values: Vec<Box<Expr>> = vec![];
     let mut upsert: Option<Box<Upsert>> = None;
@@ -2413,27 +2419,16 @@ fn bind_insert(
                         if has_subquery {
                             inserting_multiple_rows = true;
                         } else {
+                            // No tables are in scope, so a double-quoted name is a
+                            // string when DQS is on and any other name is an error.
+                            let mut no_tables = TableReferences::new(vec![], vec![]);
                             for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                match expr.as_mut() {
-                                    Expr::Id(name) => {
-                                        if name.quoted_with('"') && resolver.dqs_dml.is_enabled() {
-                                            *expr = Expr::Literal(ast::Literal::String(
-                                                name.as_literal(),
-                                            ))
-                                            .into();
-                                        } else {
-                                            crate::bail_parse_error!("no such column: {name}");
-                                        }
-                                    }
-                                    Expr::Qualified(first_name, second_name) => {
-                                        // an INSERT INTO ... VALUES (...) cannot reference columns
-                                        crate::bail_parse_error!(
-                                            "no such column: {first_name}.{second_name}"
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                                bind_and_rewrite_expr(expr, None, &BindScope::default(), resolver)?;
+                                bind_and_rewrite_expr(
+                                    expr,
+                                    Some(&mut no_tables),
+                                    &BindScope::default(),
+                                    resolver,
+                                )?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2451,9 +2446,16 @@ fn bind_insert(
         let next = upsert_opt.next.take();
         upsert_actions.push((
             // resolve the constrained target for UPSERT in the chain
-            resolver.with_schema(namespace.database_id, |s| {
-                resolve_upsert_target(s, namespace.id, table, &upsert_opt)
-            })?,
+            resolve_upsert_target(
+                program,
+                connection,
+                resolver,
+                ctes,
+                namespace,
+                table,
+                alias,
+                &upsert_opt,
+            )?,
             program.allocate_label(),
             upsert_opt,
         ));
@@ -3359,13 +3361,14 @@ fn emit_index_uniqueness_check(
 
     // build unpacked key [idx_start_reg .. idx_start_reg+num_cols-1], and rowid in last reg,
     // copy each index column from the table's column registers into these scratch regs
-    for (i, idx_col) in index.columns.iter().enumerate() {
+    for i in 0..index.columns.len() {
         emit_index_column_value_for_insert(
             program,
             resolver,
             insertion,
             ctx.table,
-            idx_col,
+            index,
+            i,
             idx_start_reg + i,
         )?;
     }
@@ -3639,12 +3642,15 @@ fn translate_virtual_table_insert(
         ..
     } = bind_insert(
         program,
+        connection,
         resolver,
+        ctes,
         &table,
         &columns,
         &mut body,
         on_conflict.unwrap_or(ResolveType::Abort),
         namespace,
+        None,
     )?;
     let (table_references, result_columns, mut returning_subqueries) = plan_insert_returning(
         program,
@@ -4136,11 +4142,12 @@ fn emit_index_column_value_for_insert(
     resolver: &Resolver,
     insertion: &Insertion,
     table: &Arc<BTreeTable>,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
         let columns: Vec<Column> = insertion
             .col_mappings
             .iter()
@@ -4161,7 +4168,6 @@ fn emit_index_column_value_for_insert(
             program,
             resolver,
             expr,
-            crate::translate::expr::SelfReference::IndexExpression,
             &columns,
             &column_regs,
             insertion.key_register(),
@@ -4461,14 +4467,15 @@ fn emit_replace_delete_conflicting_row(
         let num_regs = index.columns.len() + 1;
         let start_reg = program.alloc_registers(num_regs);
 
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
+        for reg_offset in 0..index.columns.len() {
             emit_index_column_value_old_image(
                 program,
                 resolver,
                 table_references,
                 main_cursor_id,
                 table_internal_id,
-                column_index,
+                &index,
+                reg_offset,
                 start_reg + reg_offset,
             )?;
         }

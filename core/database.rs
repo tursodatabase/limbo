@@ -1934,7 +1934,7 @@ impl Database {
                         &mut state.make_from_btree_state,
                         pager,
                         &syms,
-                        dialect.as_ref(),
+                        &dialect,
                         conn.experimental_custom_types_enabled(),
                     );
 

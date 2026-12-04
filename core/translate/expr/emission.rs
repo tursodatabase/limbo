@@ -86,11 +86,7 @@ fn emit_current_time_function(
 ) -> Result<usize> {
     emit_function_call(
         program,
-        FuncCtx {
-            func: Func::Scalar(func),
-            arg_count: 0,
-            collation: CollationSeq::BINARY,
-        },
+        FuncCtx::new(Func::Scalar(func), 0),
         &[],
         target_register,
     )?;

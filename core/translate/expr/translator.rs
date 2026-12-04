@@ -1237,6 +1237,7 @@ fn translate_function_call_expr(
         filter_over,
         order_by: _,
         within_group: _,
+        schema_expr,
     } = expr
     else {
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
@@ -1258,8 +1259,9 @@ fn translate_function_call_expr(
         CollationSeq::BINARY
     };
     let func_ctx = FuncCtx {
+        pure_call: schema_expr.0,
         func,
-        arg_count: args_count,
+        arg_count: crate::vdbe::insn::to_u32(args_count),
         collation,
     };
     // Most functions evaluate their arguments into consecutive registers and
@@ -1324,7 +1326,7 @@ fn translate_function_call_expr(
             // Use shared function call helper
             let arg_registers: Vec<usize> = (regs..regs + total_count).collect();
             let func_ctx = FuncCtx {
-                arg_count: total_count,
+                arg_count: crate::vdbe::insn::to_u32(total_count),
                 ..func_ctx
             };
             emit_function_call(program, func_ctx, &arg_registers, target_register)?;
@@ -1881,7 +1883,6 @@ fn translate_function_call_expr(
                             "likelihood() function must have exactly 2 arguments",
                         );
                     }
-
                     translate_expr(
                         program,
                         referenced_tables,
@@ -2161,7 +2162,12 @@ fn translate_function_call_star_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let ast::Expr::FunctionCallStar { name, filter_over } = expr else {
+    let ast::Expr::FunctionCallStar {
+        name,
+        filter_over,
+        schema_expr,
+    } = expr
+    else {
         unreachable!("translate_function_call_star_expr expects Expr::FunctionCallStar");
     };
     // Handle func(*) syntax as a function call with 0 arguments
@@ -2246,6 +2252,7 @@ fn translate_function_call_star_expr(
         filter_over: filter_over.clone(),
         order_by: vec![],
         within_group: vec![],
+        schema_expr: *schema_expr,
     };
     translate_expr(
         program,

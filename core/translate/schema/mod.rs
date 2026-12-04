@@ -307,6 +307,7 @@ fn resolve_check_expr_type(
             order_by: _order_by,
             within_group: _within_group,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
                 resolve_func_return_type(&func, name.as_str(), args, columns, resolver)
@@ -322,6 +323,7 @@ fn resolve_check_expr_type(
         ast::Expr::FunctionCallStar {
             name,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => {
             if let Some(func) = resolver.resolve_function(name.as_str(), 0)? {
                 resolve_func_return_type(&func, name.as_str(), &[], columns, resolver)
@@ -599,6 +601,7 @@ fn validate_check_types_in_expr(
             order_by: _order_by,
             within_group: _within_group,
             filter_over: _filter_over,
+            schema_expr: _schema_expr,
         } => {
             for arg in args {
                 validate_check_types_in_expr(arg, columns, resolver)?;
@@ -2663,6 +2666,7 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                 distinctness: _distinctness,
                 order_by: _order_by,
                 within_group: _within_group,
+                schema_expr: _schema_expr,
             } => {
                 if filter_over.over_clause.is_some() {
                     bail_parse_error!("window functions prohibited in {kind} expressions");
@@ -2689,6 +2693,7 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => {
                 bail_parse_error!(
                     "aggregate functions prohibited in {kind} expressions: {}",

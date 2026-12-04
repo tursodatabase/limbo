@@ -43,7 +43,8 @@ pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
 pub use numeric::NumericType;
 pub(crate) use numeric_operators::{
-    numeric_function_name, register_numeric_operator_functions, NUMERIC_AVG, NUMERIC_SUM,
+    numeric_function_name, numeric_function_takes, register_numeric_operator_functions,
+    NUMERIC_AVG, NUMERIC_SUM,
 };
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};

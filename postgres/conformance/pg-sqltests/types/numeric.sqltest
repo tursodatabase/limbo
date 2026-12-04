@@ -182,3 +182,12 @@ test median-of-a-numeric-is-refused {
 expect error {
     not supported
 }
+
+# trunc(numeric, integer) has a row in pg_proc that the trunc() of SQLite,
+# which takes one argument, does not have.
+test trunc-of-a-numeric-to-a-number-of-digits {
+    SELECT trunc(1.55, 1), trunc(-1.55, 1), trunc(123.456, -1), trunc(1.55), round(1.55, 1);
+}
+expect {
+    1.5|-1.5|120|1|1.6
+}

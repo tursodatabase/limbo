@@ -2140,6 +2140,7 @@ impl<'a> Parser<'a> {
                             filter_clause: None,
                             over_clause: None,
                         },
+                        schema_expr: Default::default(),
                     }));
                 }
             }
@@ -2178,6 +2179,7 @@ impl<'a> Parser<'a> {
                         return Ok(Box::new(Expr::FunctionCallStar {
                             name: Name::from_bytes(name),
                             filter_over,
+                            schema_expr: Default::default(),
                         }));
                     }
                     _ => {
@@ -2202,6 +2204,7 @@ impl<'a> Parser<'a> {
                             order_by,
                             within_group,
                             filter_over,
+                            schema_expr: Default::default(),
                         }));
                     }
                 }
@@ -2683,6 +2686,7 @@ impl<'a> Parser<'a> {
                     filter_clause: None,
                     over_clause: None,
                 },
+                schema_expr: Default::default(),
             }))
         } else {
             // Desugar expr[index] into array_element(expr, index)
@@ -2697,6 +2701,7 @@ impl<'a> Parser<'a> {
                     filter_clause: None,
                     over_clause: None,
                 },
+                schema_expr: Default::default(),
             }))
         }
     }
@@ -4883,6 +4888,7 @@ impl<'a> Parser<'a> {
                                 filter_clause: None,
                                 over_clause: None,
                             },
+                            schema_expr: Default::default(),
                         }),
                     })
                 } else {
@@ -7372,6 +7378,7 @@ mod tests {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7411,6 +7418,7 @@ mod tests {
                                             "window_name".to_owned(),
                                         ))),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7453,6 +7461,7 @@ mod tests {
                                             frame_clause: None,
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7495,6 +7504,7 @@ mod tests {
                                             frame_clause: None,
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7543,6 +7553,7 @@ mod tests {
                                             frame_clause: None,
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7590,6 +7601,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7637,6 +7649,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7684,6 +7697,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7731,6 +7745,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7778,6 +7793,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7825,6 +7841,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7872,6 +7889,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7921,6 +7939,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -7970,6 +7989,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -8017,6 +8037,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -8064,6 +8085,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -8111,6 +8133,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -8158,6 +8181,7 @@ mod tests {
                                             }),
                                         })),
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 None,
                             )],
@@ -11063,6 +11087,7 @@ mod tests {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 }),
                                 Some(As::Elided(Name::exact("s".to_owned()))),
                             )],
