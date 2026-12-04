@@ -70,3 +70,25 @@ expect {
 expect @tursopg error {
     no schema has been selected to create in
 }
+
+# tursopg refuses REFERENCES in ALTER TABLE ADD COLUMN with 0A000, as the
+# integration test gap_e_122 also records. This target's engine name is
+# longer than PostgreSQL's 63-byte identifier limit, so once ADD COLUMN
+# REFERENCES is supported, the test checks that the foreign key keeps the
+# whole name.
+
+@compat-gap "syntax:foreign-key"
+test alter-table-add-column-fk-to-long-relation-name {
+    CREATE SCHEMA s;
+    CREATE TABLE s.a_table_name_that_exceeds_sixty_three_bytes_when_mangled (id int PRIMARY KEY);
+    CREATE TABLE c (x int);
+    ALTER TABLE c ADD COLUMN pid int REFERENCES s.a_table_name_that_exceeds_sixty_three_bytes_when_mangled (id);
+    SELECT confrelid::regclass::text FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    s.a_table_name_that_exceeds_sixty_three_bytes_when_mangled
+}
+@sqlstate 0A000
+expect @tursopg error {
+    column constraint REFERENCES in ALTER TABLE is not supported
+}
