@@ -108,7 +108,14 @@ impl BuiltInType {
                 .array_element()
                 .and_then(crate::catalog::pg_type_oid)
                 .unwrap_or(0),
-            Support::NotRegistered(_) => 0,
+            Support::NotRegistered(_) | Support::Pseudo(_) => 0,
+        }
+    }
+
+    pub(crate) fn typtype(&self) -> &'static str {
+        match self.support {
+            Support::Pseudo(_) => "p",
+            Support::Registered(_) | Support::NotRegistered(_) => "b",
         }
     }
 }
@@ -159,6 +166,9 @@ pub(crate) enum Support {
     /// that PostgreSQL prints for it, which the type would give itself if it
     /// were registered.
     NotRegistered(FormatName),
+    /// A pseudo-type, which is the type of an expression or of a function
+    /// result and never the type of a column.
+    Pseudo(FormatName),
 }
 
 macro_rules! built_in_types {
@@ -194,7 +204,7 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 26] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 27] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
     (19, "name", "S", false, 64, false, "c", "p", 1003, ",", Support::Registered(&name::Name), InformationSchemaFacts::None),
@@ -229,6 +239,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 26] = built_in_types! {
     (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
+    (2278, "void", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("void")), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),
     (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", Support::Registered(&json::Jsonb), InformationSchemaFacts::None),
 };
@@ -239,13 +250,13 @@ impl BuiltInType {
     fn format_name(&self, typmod: i64) -> String {
         match self.support {
             Support::Registered(registered) => registered.format_name().render(typmod),
-            Support::NotRegistered(name) => name.render(typmod),
+            Support::NotRegistered(name) | Support::Pseudo(name) => name.render(typmod),
         }
     }
 }
 
 /// FIXME(pg-catalog): These types have no row in `BUILT_IN_TYPES`, because tursopg does not have them, but `format_type` prints their names: an oid can reach it as a number. An entry goes away when its type gets a row.
-const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 5] = [
+const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 4] = [
     // FIXME(pg-catalog): "char" is not a type that tursopg has.
     (18, FormatName::Plain("\"char\"")),
     // FIXME(pg-catalog): bpchar is stored as varchar, so `char(n)` has no row of its own. `format_type(1042, -1)` gives `bpchar` in PostgreSQL, where this gives `character`, which is what a regtype prints.
@@ -254,8 +265,6 @@ const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 5] = [
     (1083, FormatName::Plain("time without time zone")),
     // FIXME(pg-catalog): interval is refused as the type of a column.
     (1186, FormatName::Plain("interval")),
-    // FIXME(pg-catalog): void is the type of a function result only.
-    (2278, FormatName::Plain("void")),
 ];
 
 /// The name that `format_type` prints for the type with the oid `oid` and the
@@ -293,7 +302,7 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
         .iter()
         .try_fold(builder, |builder, ty| match ty.support {
             Support::Registered(registered) => builder.builtin_type(registered),
-            Support::NotRegistered(_) => Ok(builder),
+            Support::NotRegistered(_) | Support::Pseudo(_) => Ok(builder),
         })
 }
 
@@ -304,7 +313,7 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
 pub fn type_input(oid: i64) -> Option<TextInput> {
     match built_in_type(oid)?.support {
         Support::Registered(registered) => registered.input(),
-        Support::NotRegistered(_) => None,
+        Support::NotRegistered(_) | Support::Pseudo(_) => None,
     }
 }
 

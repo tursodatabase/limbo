@@ -2720,6 +2720,7 @@ impl SnapshotRows for PgIndexesTable {
 struct PgTypeInfo {
     oid: i64,
     name: String,
+    typtype: &'static str,
     typcategory: &'static str,
     typispreferred: bool,
     typlen: i64,
@@ -2736,6 +2737,7 @@ impl PgTypeInfo {
         Self {
             oid: ty.oid,
             name: ty.name.to_string(),
+            typtype: ty.typtype(),
             typcategory: ty.category,
             typispreferred: ty.is_preferred,
             typlen: ty.len,
@@ -2754,6 +2756,7 @@ impl PgTypeInfo {
         Self {
             oid: element.array_oid,
             name: format!("_{}", element.name),
+            typtype: "b",
             typcategory: "A",
             typispreferred: false,
             typlen: -1,
@@ -2998,7 +3001,7 @@ fn make_type_row(t: &PgTypeInfo) -> Vec<Value> {
         Value::from_i64(10),                                          // typowner
         Value::from_i64(t.typlen),                                    // typlen
         Value::from_i64(i64::from(t.typbyval)),                       // typbyval
-        Value::build_text("b"),                                       // typtype
+        Value::build_text(t.typtype),                                 // typtype
         Value::build_text(t.typcategory),                             // typcategory
         Value::from_i64(i64::from(t.typispreferred)),                 // typispreferred
         Value::from_i64(1),                                           // typisdefined
