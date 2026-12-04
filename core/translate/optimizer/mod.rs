@@ -68,7 +68,7 @@ use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
-use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
+use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, TableRows};
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
     CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
@@ -3204,7 +3204,7 @@ fn plan_unmatched_right_rows(
             schema,
             &schema.analyze_stats,
             1.0,
-            base_row_count,
+            TableRows::new(base_row_count, params),
             params,
             // This read is planned once, so there is no work to share.
             None,
