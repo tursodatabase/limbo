@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod acl;
 mod auth_functions;
 mod auth_members;
