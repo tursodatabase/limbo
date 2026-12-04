@@ -1996,23 +1996,6 @@ impl Schema {
         self.namespace_mut(namespace).tables.get_mut(&name)
     }
 
-    /// The table named `name` and its indexes, to change together.
-    pub fn table_with_indices_mut(
-        &mut self,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Option<(&mut Arc<Table>, impl Iterator<Item = &mut Arc<Index>>)> {
-        let name = self.normalize_table_lookup_name(name);
-        let objects = self.namespace_mut(namespace);
-        let table = objects.tables.get_mut(&name)?;
-        let indexes = objects
-            .indexes
-            .get_mut(&name)
-            .map(|v| v.iter_mut())
-            .unwrap_or_default();
-        Some((table, indexes))
-    }
-
     /// Puts `table` in the namespace under `name`, replacing a table of
     /// that name.
     pub fn insert_table(&mut self, namespace: NamespaceId, name: String, table: Arc<Table>) {
@@ -2122,19 +2105,6 @@ impl Schema {
             .indexes
             .get(table_name)
             .map(|v| v.iter())
-            .unwrap_or_default()
-    }
-
-    pub fn indices_of_table_mut(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: &str,
-    ) -> impl Iterator<Item = &mut Arc<Index>> {
-        let name = normalize_ident(table_name);
-        self.namespace_mut(namespace)
-            .indexes
-            .get_mut(&name)
-            .map(|v| v.iter_mut())
             .unwrap_or_default()
     }
 
@@ -4370,35 +4340,52 @@ impl Schema {
         self.bind_schema_expressions(dialect, syms, None)
     }
 
-    /// Binds again the generated columns, CHECK constraints and index
-    /// expressions of one table, after ALTER TABLE changed the table's columns.
-    pub fn rebind_table_expressions(
+    /// Changes the B-tree table `table_name` and its indexes with `change`,
+    /// then binds again their generated columns, CHECK constraints and index
+    /// expressions. ALTER TABLE changes the columns of a table only through
+    /// this method, so a statement never sees a schema expression of the
+    /// table that is not bound, or that is bound to the old columns. RENAME
+    /// TO does not use it: a bound expression names its table as SELF_TABLE,
+    /// so a new table name does not change it.
+    pub fn alter_table<T>(
         &mut self,
         namespace: NamespaceId,
         table_name: &str,
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
-    ) -> Result<()> {
+        change: impl FnOnce(&mut BTreeTable, &mut [Arc<Index>]) -> Result<T>,
+    ) -> Result<T> {
         let table_name = self.normalize_table_lookup_name(table_name);
-        if let Some((table, indexes)) = self.table_with_indices_mut(namespace, &table_name) {
-            if let Table::BTree(btree) = Arc::make_mut(table) {
-                let btree = Arc::make_mut(btree);
-                for check in &mut btree.check_constraints {
-                    check.bound = None;
-                }
-                for column in &mut btree.columns {
-                    if let GeneratedType::Virtual { bound, .. }
-                    | GeneratedType::Stored { bound, .. } = &mut column.generated_type
-                    {
-                        *bound = None;
-                    }
-                }
-            }
-            for index in indexes {
-                Arc::make_mut(index).bound = None;
+        let objects = self.namespace_mut(namespace);
+        let table = objects
+            .tables
+            .get_mut(&table_name)
+            .expect("table being altered should be in schema");
+        let Table::BTree(btree) = Arc::make_mut(table) else {
+            panic!("only btree tables can be altered");
+        };
+        let btree = Arc::make_mut(btree);
+        let indexes = objects
+            .indexes
+            .get_mut(&table_name)
+            .map(|v| v.make_contiguous())
+            .unwrap_or_default();
+        let result = change(btree, indexes)?;
+        for check in &mut btree.check_constraints {
+            check.bound = None;
+        }
+        for column in &mut btree.columns {
+            if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
+                &mut column.generated_type
+            {
+                *bound = None;
             }
         }
-        self.bind_schema_expressions(dialect, syms, Some((namespace, &table_name)))
+        for index in indexes {
+            Arc::make_mut(index).bound = None;
+        }
+        self.bind_schema_expressions(dialect, syms, Some((namespace, &table_name)))?;
+        Ok(result)
     }
 
     /// Binds each generated column, CHECK constraint, index expression and
@@ -7146,30 +7133,44 @@ impl BTreeTable {
         });
     }
 
-    /// Binds each generated column that is not bound yet, for a statement
-    /// that uses the table before the schema has it, as ALTER TABLE does.
-    pub fn bind_generated_columns(
+    /// Binds each generated column and CHECK constraint that is not bound yet,
+    /// for a statement that uses a copy of the table that the schema does not
+    /// have, as ALTER TABLE does. The schema binds its own tables in
+    /// [Schema::bind_schema_expressions].
+    pub fn bind_expressions(
         &mut self,
         namespace: crate::namespace::NamespaceRef,
         resolver: &crate::translate::emitter::Resolver,
     ) -> Result<()> {
+        let bind = |expr: &ast::Expr, table: &Table, kind: SelfReference| {
+            let mut expr = expr.clone();
+            crate::translate::expr::bind_self_reference(
+                &mut expr,
+                table,
+                ast::TableInternalId::SELF_TABLE,
+                namespace,
+                kind,
+                resolver,
+            )
+            .map(|()| expr)
+        };
         let self_table = Table::BTree(Arc::new(self.clone()));
         for column in &mut self.columns {
             if let GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound } =
                 &mut column.generated_type
             {
                 if bound.is_none() {
-                    let mut bound_expr = expr.clone();
-                    crate::translate::expr::bind_self_reference(
-                        &mut bound_expr,
+                    *bound = Some(Box::new(bind(
+                        expr,
                         &self_table,
-                        ast::TableInternalId::SELF_TABLE,
-                        namespace,
                         SelfReference::GeneratedColumn,
-                        resolver,
-                    )?;
-                    *bound = Some(bound_expr);
+                    )?));
                 }
+            }
+        }
+        for check in &mut self.check_constraints {
+            if check.bound.is_none() {
+                check.bound = Some(bind(&check.expr, &self_table, SelfReference::Check)?);
             }
         }
         Ok(())

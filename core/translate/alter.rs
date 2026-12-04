@@ -1,4 +1,4 @@
-use crate::alloc::TursoIteratorExt;
+use crate::alloc::{TursoFromIterator, TursoIteratorExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
@@ -364,21 +364,7 @@ fn emit_column_constraints_validation(
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let has_notnull = column.notnull();
-    let mut check_constraints: Vec<CheckConstraint> = constraints
-        .iter()
-        .filter_map(|c| {
-            if let ast::ColumnConstraint::Check { expr, source } = &c.constraint {
-                Some(CheckConstraint::new(
-                    c.name.as_ref(),
-                    expr,
-                    source.as_deref(),
-                    column.name.as_deref(),
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut check_constraints = column_checks(column, constraints);
     if table.is_strict {
         let (_, domain_checks) = resolver.with_schema(database_id, |schema| {
             schema.column_domain_constraints(column)
@@ -410,7 +396,7 @@ fn emit_column_constraints_validation(
 
     let mut resolved_table = table.clone();
     resolved_table.prepare_generated_columns()?;
-    resolved_table.bind_generated_columns(namespace, resolver)?;
+    resolved_table.bind_expressions(namespace, resolver)?;
     let new_column_name = column
         .name
         .as_deref()
@@ -536,19 +522,8 @@ fn emit_column_constraints_validation(
             }],
             vec![],
         );
-        // The constraints are not in the schema yet, so this statement binds them.
-        for check in &mut check_constraints {
-            let mut expr = check.expr.clone();
-            bind_self_reference(
-                &mut expr,
-                &table_references.joined_tables()[0].table,
-                TableInternalId::SELF_TABLE,
-                namespace,
-                SelfReference::Check,
-                resolver,
-            )?;
-            check.bound = Some(expr);
-        }
+        let check_constraints =
+            bind_column_checks(&resolved_table, check_constraints, namespace, resolver)?;
         let mut check_resolver = resolver.fork();
         let skip_row_label = program.allocate_label();
         let check_halt_on_error = program.constraint_halt_on_error(ast::ResolveType::Abort);
@@ -596,15 +571,6 @@ fn emit_column_constraints_validation(
 
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
-}
-
-/// How ADD COLUMN checks a new virtual column of a STRICT table against the
-/// rows already in the table.
-enum VirtualColumnCheck {
-    /// The value must have this kind, as in a STRICT column of a plain type.
-    Kind(crate::types::ValueType),
-    /// The value must store as the column's custom or array type does.
-    Store,
 }
 
 pub fn translate_alter_table(
@@ -1723,20 +1689,15 @@ pub fn translate_alter_table(
                 let ty = column_type(column, table.is_strict, resolver.schema());
                 key_collation(column.text_collation(), &ty, resolver.schema())?;
                 table.prepare_generated_columns()?;
-                table.bind_generated_columns(namespace, resolver)?;
-                let self_table = Table::BTree(Arc::new(table.clone()));
-                for constraint in &definition.constraints {
-                    if let ast::ColumnConstraint::Check { expr, .. } = &constraint.constraint {
-                        bind_self_reference(
-                            &mut expr.as_ref().clone(),
-                            &self_table,
-                            TableInternalId::SELF_TABLE,
-                            namespace,
-                            SelfReference::Check,
-                            resolver,
-                        )?;
-                    }
-                }
+                table.bind_expressions(namespace, resolver)?;
+                // Bind the new CHECK constraints now, so that their errors come
+                // before the key and index errors below.
+                bind_column_checks(
+                    &table,
+                    column_checks(replacement_column, &definition.constraints),
+                    namespace,
+                    resolver,
+                )?;
                 Some(table)
             } else {
                 None
@@ -2053,6 +2014,53 @@ pub fn translate_alter_table(
     };
 
     Ok(())
+}
+
+/// The CHECK constraints in `constraints`, the definition of `column`.
+fn column_checks(
+    column: &Column,
+    constraints: &[ast::NamedColumnConstraint],
+) -> Vec<CheckConstraint> {
+    constraints
+        .iter()
+        .filter_map(|c| {
+            if let ast::ColumnConstraint::Check { expr, source } = &c.constraint {
+                Some(CheckConstraint::new(
+                    c.name.as_ref(),
+                    expr,
+                    source.as_deref(),
+                    column.name.as_deref(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Binds `checks`, the CHECK constraints of a column that ALTER TABLE adds or
+/// changes, to `table`. They are not in the schema yet, so this statement
+/// binds them with the binder of a table copy.
+fn bind_column_checks(
+    table: &BTreeTable,
+    checks: Vec<CheckConstraint>,
+    namespace: NamespaceRef,
+    resolver: &Resolver,
+) -> Result<crate::alloc::Vec<CheckConstraint>> {
+    let mut table = table.clone();
+    table.check_constraints.clear();
+    table.check_constraints.try_extend(checks)?;
+    table.bind_expressions(namespace, resolver)?;
+    Ok(table.check_constraints)
+}
+
+/// How ADD COLUMN checks a new virtual column of a STRICT table against the
+/// rows already in the table.
+enum VirtualColumnCheck {
+    /// The value must have this kind, as in a STRICT column of a plain type.
+    Kind(crate::types::ValueType),
+    /// The value must store as the column's custom or array type does.
+    Store,
 }
 
 /// Whether the dialect's cast on assignment changes the DEFAULT of `column`
