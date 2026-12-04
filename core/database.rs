@@ -1694,7 +1694,8 @@ impl Database {
 
     /// Run the open state machine and release the schema guard if it fails.
     /// Never touches the registry; both the registry-aware and raw entry
-    /// points funnel through here.
+    /// points funnel through here, after they validate `options`.
+    #[turso_macros::spec(requires: Self::validate_open_options(options).is_ok())]
     fn do_open_async_guarded(
         state: &mut OpenDbAsyncState,
         io: Arc<dyn IO>,
@@ -1703,13 +1704,6 @@ impl Database {
         flags: OpenFlags,
         options: &OpenOptions,
     ) -> IOResultOr<Arc<Database>> {
-        Self::validate_external_page_codec_options(options.db_opts, options.page_codec.is_some())?;
-        if options.encryption.is_some() && options.page_codec.is_some() {
-            return Err(LimboError::InvalidArgument(
-                "built-in encryption cannot be combined with an external page codec".to_string(),
-            )
-            .into());
-        }
         let result = Self::do_open_async_internal(state, io, path, db_file, flags, options);
         if result.is_err() {
             state.clear_open_resources();
