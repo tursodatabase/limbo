@@ -100,6 +100,56 @@ impl Decimal {
         add_signed(self, &product, product.sign.negated()).checked()
     }
 
+    /// The quotient truncated toward zero, with dscale 0.
+    pub(crate) fn div_trunc(&self, other: &Self) -> crate::Result<Self> {
+        if self.sign == Sign::NaN || other.sign == Sign::NaN {
+            return Ok(Self::special(Sign::NaN));
+        }
+        if self.sign.is_special() {
+            if other.sign.is_special() {
+                return Ok(Self::special(Sign::NaN));
+            }
+            return match other.signum() * self.signum() {
+                0 => Err(LimboError::DivisionByZero),
+                1 => Ok(Self::special(Sign::PositiveInfinity)),
+                _ => Ok(Self::special(Sign::NegativeInfinity)),
+            };
+        }
+        if other.sign.is_special() {
+            return Ok(Self::zero());
+        }
+        if other.is_zero() {
+            return Err(LimboError::DivisionByZero);
+        }
+        div_var(self, other, 0, false).checked()
+    }
+
+    /// The greatest common divisor, with the larger dscale of the two.
+    pub(crate) fn gcd(&self, other: &Self) -> crate::Result<Self> {
+        if self.sign.is_special() || other.sign.is_special() {
+            return Ok(Self::special(Sign::NaN));
+        }
+        gcd_var(self, other).checked()
+    }
+
+    /// The least common multiple, with the larger dscale of the two.
+    pub(crate) fn lcm(&self, other: &Self) -> crate::Result<Self> {
+        if self.sign.is_special() || other.sign.is_special() {
+            return Ok(Self::special(Sign::NaN));
+        }
+        let mut result = if self.digits.is_empty() || other.digits.is_empty() {
+            Self::zero()
+        } else {
+            let divisor = gcd_var(self, other);
+            let quotient = div_var(self, &divisor, 0, false);
+            let mut product = mul_var(other, &quotient, other.dscale);
+            product.sign = Sign::Positive;
+            product
+        };
+        result.dscale = self.dscale.max(other.dscale);
+        result.checked()
+    }
+
     /// The value with the opposite sign and the same dscale.
     pub(crate) fn neg(&self) -> Self {
         let mut negated = self.clone();
@@ -239,6 +289,36 @@ fn mul_var(left: &Decimal, right: &Decimal, rscale: i32) -> Decimal {
     product.round(rscale);
     product.strip();
     product
+}
+
+/// The greatest common divisor of two finite values, by Euclid's algorithm.
+fn gcd_var(first: &Decimal, second: &Decimal) -> Decimal {
+    let dscale = first.dscale.max(second.dscale);
+    let order = first.cmp_abs(second);
+    let (larger, smaller) = if order == Ordering::Less {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let mut result = if order == Ordering::Equal || smaller.digits.is_empty() {
+        larger.clone()
+    } else {
+        let mut dividend = larger.clone();
+        let mut divisor = smaller.clone();
+        loop {
+            let quotient = div_var(&dividend, &divisor, 0, false);
+            let product = mul_var(&divisor, &quotient, divisor.dscale);
+            let remainder = add_signed(&dividend, &product, product.sign.negated());
+            if remainder.digits.is_empty() {
+                break divisor;
+            }
+            dividend = divisor;
+            divisor = remainder;
+        }
+    };
+    result.sign = Sign::Positive;
+    result.dscale = dscale;
+    result
 }
 
 /// The scale of a quotient: enough for 16 significant digits, not less than
