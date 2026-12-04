@@ -958,6 +958,20 @@ pub trait Dialect: Send + Sync + 'static {
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
         ForeignKeyColumnCountCheck::WhenParsed
     }
+
+    /// The type that a foreign key casts a child key to before it compares
+    /// the key with the parent key, for a child key column of type `child`
+    /// and its parent key column of type `parent`. All the checks of the
+    /// foreign key and its actions compare the keys so. `None` compares the
+    /// stored keys with the affinity and the collation of the parent key, as
+    /// SQLite does.
+    fn foreign_key_comparison_cast(
+        &self,
+        _child: &TypeRef,
+        _parent: &TypeRef,
+    ) -> Option<ast::Type> {
+        None
+    }
 }
 
 /// The message of the default [Dialect::undefined_operator_error].
