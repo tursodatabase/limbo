@@ -7,7 +7,7 @@ use crate::catalog::{pg_type_category, pg_type_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
-use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
+use crate::pg_type::{NUMERIC_AVG, NUMERIC_SUM};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
@@ -24,14 +24,12 @@ enum NumericRow {
     CastToText,
     /// The function of the engine runs on a float8, and the numeric is cast to it.
     CastToFloat8,
-    /// A function of the frontend runs on the digits of the numeric.
-    OnDigits,
     /// `sum` and `avg` run as aggregates of the frontend, but not as window functions.
     Aggregate,
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 44] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -58,14 +56,6 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("concat_ws", NumericRow::CastToText),
     ("format", NumericRow::CastToText),
     ("quote_literal", NumericRow::CastToText),
-    ("abs", NumericRow::OnDigits),
-    ("sign", NumericRow::OnDigits),
-    ("ceil", NumericRow::OnDigits),
-    ("ceiling", NumericRow::OnDigits),
-    ("floor", NumericRow::OnDigits),
-    ("trunc", NumericRow::OnDigits),
-    ("round", NumericRow::OnDigits),
-    ("mod", NumericRow::OnDigits),
     ("sum", NumericRow::Aggregate),
     ("avg", NumericRow::Aggregate),
     ("sqrt", NumericRow::CastToFloat8),
@@ -76,7 +66,6 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("ln", NumericRow::CastToFloat8),
     ("log", NumericRow::CastToFloat8),
     ("log10", NumericRow::CastToFloat8),
-    ("div", NumericRow::CastToFloat8),
     ("sin", NumericRow::CastToFloat8),
     ("cos", NumericRow::CastToFloat8),
     ("tan", NumericRow::CastToFloat8),
@@ -134,6 +123,9 @@ pub(crate) fn choose_function(
     let args = args();
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
+    }
+    if crate::pg_type::is_arithmetic_function_name(&name) {
+        return crate::pg_type::choose_arithmetic_function(&name, &args);
     }
     check_arguments_that_never_cast(&name, &args)?;
     // `numeric(numeric, int4)` gives a numeric.
@@ -292,10 +284,6 @@ fn choose_numeric_call(
         },
         NumericRow::CastToText => cast_numbers_to_text(args, name),
         NumericRow::CastToFloat8 => cast_numeric_to_float8(args),
-        NumericRow::OnDigits => match choose_numeric_function(name, &args) {
-            FunctionChoice::LeftToTheEngine => return Err(refused_numeric(name)),
-            chosen => chosen,
-        },
         NumericRow::Aggregate => match choose_numeric_aggregate(name, &args) {
             FunctionChoice::LeftToTheEngine => return Err(refused_numeric(name)),
             _ if windowed => return Err(refused_numeric(name)),
@@ -415,22 +403,6 @@ fn cast_numeric_to_float8(args: Vec<OperandType>) -> FunctionChoice {
         function: None,
         cast_args,
         cast_result: None,
-    })
-}
-
-/// `abs`, `sign`, `ceil`, `floor`, `trunc`, `round` and `mod` of a numeric
-/// give a numeric, computed on its digits.
-fn choose_numeric_function(name: &str, args: &[OperandType]) -> FunctionChoice {
-    if !args.first().is_some_and(is_numeric) {
-        return FunctionChoice::LeftToTheEngine;
-    }
-    let Some(function) = numeric_function_name(name) else {
-        return FunctionChoice::LeftToTheEngine;
-    };
-    FunctionChoice::Chosen(ChosenFunction {
-        function: Some(function),
-        cast_args: vec![],
-        cast_result: Some(type_named("numeric")),
     })
 }
 

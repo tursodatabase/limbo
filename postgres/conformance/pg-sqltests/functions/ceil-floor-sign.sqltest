@@ -1,0 +1,178 @@
+# ceil, ceiling, floor and sign: the answers of PostgreSQL 18 for boundary and random arguments.
+
+@database :memory:
+
+test ceil-floor-sign-values-1 {
+    SELECT ceil('-32768'::int2) , ceil('-2'::int2) , ceil('1'::int2) , ceil('7'::int2) , ceil('32767'::int2) , ceil('-65536'::int4);
+}
+expect {
+    -32768|-2|1|7|32767|-65536
+}
+
+test ceil-floor-sign-values-2 {
+    SELECT ceil('-3'::int4) , ceil('0'::int4) , ceil('3'::int4) , ceil('12'::int4) , ceil('46341'::int4) , ceil('2147483646'::int4);
+}
+expect {
+    -3|0|3|12|46341|2147483646
+}
+
+test ceil-floor-sign-values-3 {
+    SELECT ceil('-9223372036854775807'::int8) , ceil('-2147483648'::int8) , ceil('1'::int8) , ceil('6'::int8) , ceil('3037000500'::int8) , ceil('0'::float8);
+}
+expect {
+    -9.223372036854776e+18|-2147483648|1|6|3037000500|0
+}
+
+test ceil-floor-sign-values-4 {
+    SELECT ceil('-0.5'::float8) , ceil('2.5'::float8) , ceil('0.49999999999999994'::float8) , ceil('1e16'::float8) , ceil('5e-324'::float8) , ceil('-Infinity'::float8);
+}
+expect {
+    -0|3|1|1e+16|1|-Infinity
+}
+
+test ceil-floor-sign-values-5 {
+    SELECT ceil('1e-10'::float8) , ceil('-0'::float4) , ceil('1.5'::float4) , ceil('-2.5'::float4) , ceil('16777216'::float4) , ceil('1e-45'::float4);
+}
+expect {
+    1|-0|2|-2|16777216|1
+}
+
+test ceil-floor-sign-values-6 {
+    SELECT ceil('-Infinity'::float4) , ceil('0'::numeric) , ceil('-0.5'::numeric) , ceil('-2.5'::numeric) , ceil('-1.50'::numeric) , ceil('99999999999999999999.999999'::numeric);
+}
+expect {
+    -Infinity|0|0|-2|-1|100000000000000000000
+}
+
+test ceil-floor-sign-values-7 {
+    SELECT ceil('NaN'::numeric) , ceil('1000000000000000000000000000'::numeric) , ceil('6'::numeric) , ceil('9999.9999'::numeric) , ceil('7.9'::numeric) , ceil(-5.5);
+}
+expect {
+    NaN|1000000000000000000000000000|6|10000|8|-5
+}
+
+test ceil-floor-sign-values-8 {
+    SELECT ceil(0.5) , ceiling('-256'::int2) , ceiling('0'::int2) , ceiling('3'::int2) , ceiling('32766'::int2) , ceiling('-2147483647'::int4);
+}
+expect {
+    1|-256|0|3|32766|-2147483647
+}
+
+test ceil-floor-sign-values-9 {
+    SELECT ceiling('-7'::int4) , ceiling('-1'::int4) , ceiling('2'::int4) , ceiling('7'::int4) , ceiling('100'::int4) , ceiling('65536'::int4);
+}
+expect {
+    -7|-1|2|7|100|65536
+}
+
+test ceil-floor-sign-values-10 {
+    SELECT ceiling('-9223372036854775808'::int8) , ceiling('-2147483649'::int8) , ceiling('0'::int8) , ceiling('3'::int8) , ceiling('2147483648'::int8) , ceiling('9223372036854775807'::int8);
+}
+expect {
+    -9.223372036854776e+18|-2147483649|0|3|2147483648|9.223372036854776e+18
+}
+
+test ceil-floor-sign-values-11 {
+    SELECT ceiling('0.5'::float8) , ceiling('-1.5'::float8) , ceiling('3.5'::float8) , ceiling('1e15'::float8) , ceiling('-1.7976931348623157e308'::float8) , ceiling('Infinity'::float8);
+}
+expect {
+    1|-1|4|1e+15|-1.7976931348623157e+308|Infinity
+}
+
+test ceil-floor-sign-values-12 {
+    SELECT ceiling('-123.456'::float8) , ceiling('0'::float4) , ceiling('-0.5'::float4) , ceiling('2.5'::float4) , ceiling('8388609'::float4) , ceiling('-3.4028235e38'::float4);
+}
+expect {
+    -123|0|-0|3|8388609|-3.4028234663852886e+38
+}
+
+test ceil-floor-sign-values-13 {
+    SELECT ceiling('Infinity'::float4) , ceiling('0.1'::float4) , ceiling('0.5'::numeric) , ceiling('2.5'::numeric) , ceiling('1.50'::numeric) , ceiling('-12345.6789'::numeric);
+}
+expect {
+    Infinity|1|1|3|2|-12345
+}
+
+test ceil-floor-sign-values-14 {
+    SELECT ceiling('1e-10'::numeric) , ceiling('-Infinity'::numeric) , ceiling('4.5'::numeric) , ceiling('0.0000000000000000000000000001'::numeric) , ceiling('10000'::numeric) , ceiling(5);
+}
+expect {
+    1|-Infinity|5|1|10000|5
+}
+
+test ceil-floor-sign-values-15 {
+    SELECT ceiling(NULL) , floor('-32767'::int2) , floor('-1'::int2) , floor('2'::int2) , floor('100'::int2) , floor('-2147483648'::int4);
+}
+expect {
+    |-32767|-1|2|100|-2147483648
+}
+
+test ceil-floor-sign-values-16 {
+    SELECT floor('-100'::int4) , floor('-2'::int4) , floor('1'::int4) , floor('5'::int4) , floor('18'::int4) , floor('65535'::int4);
+}
+expect {
+    -100|-2|1|5|18|65535
+}
+
+test ceil-floor-sign-values-17 {
+    SELECT floor('2147483647'::int4) , floor('-4294967296'::int8) , floor('-1'::int8) , floor('2'::int8) , floor('4294967296'::int8) , floor('9223372036854775806'::int8);
+}
+expect {
+    2147483647|-4294967296|-1|2|4294967296|9.223372036854776e+18
+}
+
+test ceil-floor-sign-values-18 {
+    SELECT floor('-0'::float8) , floor('1.5'::float8) , floor('-2.5'::float8) , floor('4503599627370497.5'::float8) , floor('1.7976931348623157e308'::float8) , floor('NaN'::float8);
+}
+expect {
+    -0|1|-3|4.503599627370498e+15|1.7976931348623157e+308|NaN
+}
+
+test ceil-floor-sign-values-19 {
+    SELECT floor('123.456'::float8) , floor('0.1'::float8) , floor('0.5'::float4) , floor('-1.5'::float4) , floor('3.5'::float4) , floor('3.4028235e38'::float4);
+}
+expect {
+    123|0|0|-2|3|3.4028234663852886e+38
+}
+
+test ceil-floor-sign-values-20 {
+    SELECT floor('NaN'::float4) , floor('123.456'::float4) , floor('-0'::numeric) , floor('1.5'::numeric) , floor('0.00'::numeric) , floor('12345.6789'::numeric);
+}
+expect {
+    NaN|123|0|1|0|12345
+}
+
+test ceil-floor-sign-values-21 {
+    SELECT floor('0.000001'::numeric) , floor('Infinity'::numeric) , floor('123456789012345678901234567890.123456789012345678901234567890'::numeric) , floor('18.0'::numeric) , floor('-9999.9999'::numeric) , floor('-7.9'::numeric);
+}
+expect {
+    0|Infinity|123456789012345678901234567890|18|-10000|-8
+}
+
+test ceil-floor-sign-values-22 {
+    SELECT floor('2.5') , sign('-32768'::int2) , sign('-2'::int2) , sign('1'::int2) , sign('7'::int2) , sign('32767'::int2);
+}
+expect {
+    2|-1|-1|1|1|1
+}
+
+test ceil-floor-sign-values-23 {
+    SELECT sign('-65536'::int4) , sign('-3'::int4) , sign('0'::int4) , sign('3'::int4) , sign('12'::int4) , sign('46341'::int4);
+}
+expect {
+    -1|-1|0|1|1|1
+}
+
+test ceil-floor-sign-values-24 {
+    SELECT sign('2147483646'::int4) , sign('-9223372036854775807'::int8) , sign('-2147483648'::int8) , sign('1'::int8) , sign('6'::int8) , sign('3037000500'::int8);
+}
+expect {
+    1|-1|-1|1|1|1
+}
+
+test ceil-floor-sign-values-25 {
+    SELECT sign('0'::float8) , sign('-0.5'::float8) , sign('2.5'::float8) , sign('0.49999999999999994'::float8) , sign('1e16'::float8) , sign('5e-324'::float8);
+}
+expect {
+    0|-1|1|1|1|1
+}

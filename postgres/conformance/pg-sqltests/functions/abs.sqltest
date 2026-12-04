@@ -1,0 +1,269 @@
+# abs of the number types: the answers of PostgreSQL 18 for boundary and random arguments.
+
+@database :memory:
+
+test abs-values-1 {
+    SELECT abs('-32767'::int2) , abs('-256'::int2) , abs('-2'::int2) , abs('-1'::int2) , abs('0'::int2) , abs('1'::int2);
+}
+expect {
+    32767|256|2|1|0|1
+}
+
+test abs-values-2 {
+    SELECT abs('2'::int2) , abs('3'::int2) , abs('7'::int2) , abs('100'::int2) , abs('32766'::int2) , abs('32767'::int2);
+}
+expect {
+    2|3|7|100|32766|32767
+}
+
+test abs-values-3 {
+    SELECT abs('-2147483647'::int4) , abs('-65536'::int4) , abs('-100'::int4) , abs('-7'::int4) , abs('-3'::int4) , abs('-2'::int4);
+}
+expect {
+    2147483647|65536|100|7|3|2
+}
+
+test abs-values-4 {
+    SELECT abs('-1'::int4) , abs('0'::int4) , abs('1'::int4) , abs('2'::int4) , abs('3'::int4) , abs('5'::int4);
+}
+expect {
+    1|0|1|2|3|5
+}
+
+test abs-values-5 {
+    SELECT abs('7'::int4) , abs('12'::int4) , abs('18'::int4) , abs('100'::int4) , abs('46341'::int4) , abs('65535'::int4);
+}
+expect {
+    7|12|18|100|46341|65535
+}
+
+test abs-values-6 {
+    SELECT abs('65536'::int4) , abs('2147483646'::int4) , abs('2147483647'::int4) , abs('-9223372036854775807'::int8) , abs('-4294967296'::int8) , abs('-2147483649'::int8);
+}
+expect {
+    65536|2147483646|2147483647|9223372036854775807|4294967296|2147483649
+}
+
+test abs-values-7 {
+    SELECT abs('-2147483648'::int8) , abs('-1'::int8) , abs('0'::int8) , abs('1'::int8) , abs('2'::int8) , abs('3'::int8);
+}
+expect {
+    2147483648|1|0|1|2|3
+}
+
+test abs-values-8 {
+    SELECT abs('6'::int8) , abs('4294967296'::int8) , abs('2147483648'::int8) , abs('3037000500'::int8) , abs('9223372036854775806'::int8) , abs('9223372036854775807'::int8);
+}
+expect {
+    6|4294967296|2147483648|3037000500|9223372036854775806|9223372036854775807
+}
+
+test abs-values-9 {
+    SELECT abs('0'::float8) , abs('-0'::float8) , abs('0.5'::float8) , abs('-0.5'::float8) , abs('1.5'::float8) , abs('-1.5'::float8);
+}
+expect {
+    0|0|0.5|0.5|1.5|1.5
+}
+
+test abs-values-10 {
+    SELECT abs('2.5'::float8) , abs('-2.5'::float8) , abs('3.5'::float8) , abs('0.49999999999999994'::float8) , abs('4503599627370497.5'::float8) , abs('1e15'::float8);
+}
+expect {
+    2.5|2.5|3.5|0.49999999999999994|4.503599627370498e+15|1e+15
+}
+
+test abs-values-11 {
+    SELECT abs('1e16'::float8) , abs('1.7976931348623157e308'::float8) , abs('-1.7976931348623157e308'::float8) , abs('5e-324'::float8) , abs('NaN'::float8) , abs('Infinity'::float8);
+}
+expect {
+    1e+16|1.7976931348623157e+308|1.7976931348623157e+308|5e-324|NaN|Infinity
+}
+
+test abs-values-12 {
+    SELECT abs('-Infinity'::float8) , abs('123.456'::float8) , abs('-123.456'::float8) , abs('1e-10'::float8) , abs('0.1'::float8) , abs('0'::float4);
+}
+expect {
+    Infinity|123.456|123.456|1e-10|0.1|0
+}
+
+test abs-values-13 {
+    SELECT abs('-0'::float4) , abs('0.5'::float4) , abs('-0.5'::float4) , abs('1.5'::float4) , abs('-1.5'::float4) , abs('2.5'::float4);
+}
+expect {
+    0|0.5|0.5|1.5|1.5|2.5
+}
+
+test abs-values-14 {
+    SELECT abs('-2.5'::float4) , abs('3.5'::float4) , abs('8388609'::float4) , abs('16777216'::float4) , abs('3.4028235e38'::float4) , abs('-3.4028235e38'::float4);
+}
+expect {
+    2.5|3.5|8.388609e+06|1.6777216e+07|3.4028235e+38|3.4028235e+38
+}
+
+test abs-values-15 {
+    SELECT abs('1e-45'::float4) , abs('NaN'::float4) , abs('Infinity'::float4) , abs('-Infinity'::float4) , abs('123.456'::float4) , abs('0.1'::float4);
+}
+expect {
+    1e-45|NaN|Infinity|Infinity|123.456|0.1
+}
+
+test abs-values-16 {
+    SELECT abs('0'::numeric) , abs('-0'::numeric) , abs('0.5'::numeric) , abs('-0.5'::numeric) , abs('1.5'::numeric) , abs('2.5'::numeric);
+}
+expect {
+    0|0|0.5|0.5|1.5|2.5
+}
+
+test abs-values-17 {
+    SELECT abs('-2.5'::numeric) , abs('0.00'::numeric) , abs('1.50'::numeric) , abs('-1.50'::numeric) , abs('12345.6789'::numeric) , abs('-12345.6789'::numeric);
+}
+expect {
+    2.5|0.00|1.50|1.50|12345.6789|12345.6789
+}
+
+test abs-values-18 {
+    SELECT abs('99999999999999999999.999999'::numeric) , abs('0.000001'::numeric) , abs('1e-10'::numeric) , abs('NaN'::numeric) , abs('Infinity'::numeric) , abs('-Infinity'::numeric);
+}
+expect {
+    99999999999999999999.999999|0.000001|0.0000000001|NaN|Infinity|Infinity
+}
+
+test abs-values-19 {
+    SELECT abs('1000000000000000000000000000'::numeric) , abs('123456789012345678901234567890.123456789012345678901234567890'::numeric) , abs('4.5'::numeric) , abs('6'::numeric) , abs('18.0'::numeric) , abs('0.0000000000000000000000000001'::numeric);
+}
+expect {
+    1000000000000000000000000000|123456789012345678901234567890.123456789012345678901234567890|4.5|6|18.0|0.0000000000000000000000000001
+}
+
+test abs-values-20 {
+    SELECT abs('9999.9999'::numeric) , abs('-9999.9999'::numeric) , abs('10000'::numeric) , abs('7.9'::numeric) , abs('-7.9'::numeric) , abs(-5);
+}
+expect {
+    9999.9999|9999.9999|10000|7.9|7.9|5
+}
+
+test abs-values-21 {
+    SELECT abs(2147483648) , abs(-9223372036854775807) , abs(5.5) , abs(-5.5) , abs('5') , abs('-5');
+}
+expect {
+    2147483648|9223372036854775807|5.5|5.5|5|5
+}
+
+test abs-values-22 {
+    SELECT abs('-2.5') , abs(NULL) , abs(-0.0) , abs(-1e0);
+}
+expect {
+    2.5||0.0|1
+}
+
+test abs-error-1 {
+    SELECT abs('-32768'::int2);
+}
+@sqlstate 22003
+expect error {
+    ^smallint\ out\ of\ range$
+}
+
+test abs-error-2 {
+    SELECT abs('-2147483648'::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test abs-error-3 {
+    SELECT abs('-9223372036854775808'::int8);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test abs-error-4 {
+    SELECT abs(-2147483648);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test abs-error-5 {
+    SELECT abs(-9223372036854775808);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test abs-error-6 {
+    SELECT abs('abc');
+}
+@sqlstate 22P02
+expect error {
+    ^invalid\ input\ syntax\ for\ type\ double\ precision:\ "abc"$
+}
+
+test abs-error-7 {
+    SELECT abs('1e400');
+}
+@sqlstate 22003
+expect error {
+    ^"1e400"\ is\ out\ of\ range\ for\ type\ double\ precision$
+}
+
+test abs-error-8 {
+    SELECT abs(1, 2);
+}
+@sqlstate 42883
+expect error {
+    ^function\ abs\(integer,\ integer\)\ does\ not\ exist$
+}
+
+test abs-error-9 {
+    SELECT abs();
+}
+@sqlstate 42883
+expect error {
+    ^function\ abs\(\)\ does\ not\ exist$
+}
+
+test abs-error-10 {
+    SELECT abs('x'::text);
+}
+@sqlstate 42883
+expect error {
+    ^function\ abs\(text\)\ does\ not\ exist$
+}
+
+test abs-error-11 {
+    SELECT abs(true);
+}
+@sqlstate 42883
+expect error {
+    ^function\ abs\(boolean\)\ does\ not\ exist$
+}
+
+test abs-error-12 {
+    SELECT abs(-32768::int2);
+}
+@sqlstate 22003
+expect error {
+    ^smallint\ out\ of\ range$
+}
+
+test abs-error-13 {
+    SELECT abs((-32768)::int2);
+}
+@sqlstate 22003
+expect error {
+    ^smallint\ out\ of\ range$
+}
+
+test abs-error-14 {
+    SELECT abs(-2147483648::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}

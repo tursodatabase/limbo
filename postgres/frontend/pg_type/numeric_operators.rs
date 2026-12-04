@@ -4,11 +4,10 @@
 
 use super::operator_function::{operator_arity, register_functions, Step};
 use std::sync::Arc;
-use turso_core::native_ext::{Aggregate, AggregateFunction, FunctionArity};
+use turso_core::native_ext::{Aggregate, AggregateFunction};
 use turso_core::types::IOResultOr;
 use turso_core::{
-    numeric_arithmetic, numeric_function, ExternalFunc, IOResult, NumericFunction, NumericOperator,
-    OpenOptions, Result, Value,
+    numeric_arithmetic, ExternalFunc, IOResult, NumericOperator, OpenOptions, Result, Value,
 };
 
 const FUNCTIONS: [(&str, NumericOperator); 6] = [
@@ -19,33 +18,6 @@ const FUNCTIONS: [(&str, NumericOperator); 6] = [
     ("pg_numeric_mod", NumericOperator::Remainder),
     ("pg_numeric_neg", NumericOperator::Negate),
 ];
-
-/// The functions of one numeric, such as `round(numeric, integer)`, named
-/// `pg_numeric_` and the name of the function they replace.
-const ROUNDING_FUNCTIONS: [(&str, NumericFunction); 7] = [
-    ("abs", NumericFunction::Absolute),
-    ("sign", NumericFunction::Sign),
-    ("ceil", NumericFunction::Ceiling),
-    ("ceiling", NumericFunction::Ceiling),
-    ("floor", NumericFunction::Floor),
-    ("trunc", NumericFunction::Truncate),
-    ("round", NumericFunction::Round),
-];
-
-/// The name of the function that runs the function `name` of PostgreSQL on a
-/// numeric, when there is one.
-pub(crate) fn numeric_function_name(name: &str) -> Option<String> {
-    let known = ROUNDING_FUNCTIONS.iter().any(|(known, _)| *known == name);
-    (known || name == "mod").then(|| format!("pg_numeric_{name}"))
-}
-
-/// Whether the function of the frontend that runs `name` on a numeric takes
-/// `arg_count` arguments.
-pub(crate) fn numeric_function_takes(name: &str, arg_count: usize) -> bool {
-    ROUNDING_FUNCTIONS
-        .iter()
-        .any(|(known, function)| *known == name && rounding_arity(*function).accepts(arg_count))
-}
 
 pub(crate) const NUMERIC_SUM: &str = "pg_numeric_sum";
 pub(crate) const NUMERIC_AVG: &str = "pg_numeric_avg";
@@ -110,17 +82,6 @@ impl Aggregate for NumericTotal {
 }
 
 pub(crate) fn register_numeric_operator_functions(options: OpenOptions) -> OpenOptions {
-    let rounding = ROUNDING_FUNCTIONS.into_iter().map(|(name, function)| {
-        let arity = rounding_arity(function);
-        let step: Step<Value> = Arc::new(move |args| match args {
-            [value] => numeric_function(function, value.get_value(), None),
-            [value, scale] => {
-                numeric_function(function, value.get_value(), Some(scale.get_value()))
-            }
-            _ => unreachable!("a rounding function takes one or two arguments"),
-        });
-        (format!("pg_numeric_{name}"), arity, step)
-    });
     let arithmetic = FUNCTIONS.into_iter().map(|(name, operator)| {
         let step: Step<Value> = Arc::new(move |args| match args {
             [operand] => numeric_arithmetic(operator, operand.get_value(), None),
@@ -135,7 +96,7 @@ pub(crate) fn register_numeric_operator_functions(options: OpenOptions) -> OpenO
             step,
         )
     });
-    let mut options = register_functions(options, rounding.chain(arithmetic));
+    let mut options = register_functions(options, arithmetic);
     for (name, average) in [(NUMERIC_SUM, false), (NUMERIC_AVG, true)] {
         let function =
             ExternalFunc::new_native_aggregate(name.to_string(), 1, NumericAggregate { average })
@@ -143,11 +104,4 @@ pub(crate) fn register_numeric_operator_functions(options: OpenOptions) -> OpenO
         options = options.extension_function(function);
     }
     options
-}
-
-fn rounding_arity(function: NumericFunction) -> FunctionArity {
-    match function {
-        NumericFunction::Truncate | NumericFunction::Round => FunctionArity::OneOf(&[1, 2]),
-        _ => FunctionArity::Exact(1),
-    }
 }

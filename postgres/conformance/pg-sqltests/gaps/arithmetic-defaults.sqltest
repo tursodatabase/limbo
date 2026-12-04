@@ -1,0 +1,21 @@
+# Known tursopg gaps against PostgreSQL: arithmetic functions in column defaults
+#
+# See errors.sqltest for how a gap test reads.
+
+@database :memory:
+
+# The default expression of a column is not given to the function choice, so
+# the row of the function is not known.
+@compat-gap "function:abs"
+test abs-in-a-column-default {
+    CREATE TABLE t (a int4 DEFAULT abs(-1), b numeric DEFAULT round(2.567, 1));
+    INSERT INTO t DEFAULT VALUES;
+    SELECT a, b FROM t;
+}
+expect {
+    1|2.6
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function abs was called without a choice of its row
+}

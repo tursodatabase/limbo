@@ -287,15 +287,6 @@ impl Dialect for PostgresDialect {
         if crate::procs::is_native(name) {
             return Ok(None);
         }
-        // FIXME(pg-catalog): pg_proc has trunc(numeric, integer), but the
-        // trunc() of SQLite takes one argument. choose_function runs a call
-        // with a numeric first argument as the function of the frontend, so
-        // the SQLite argument count does not decide here, and the translator
-        // checks it for a call that the engine runs. A lookup of the argument
-        // types in pg_proc replaces this.
-        if crate::pg_type::numeric_function_takes(&name.to_ascii_lowercase(), arg_count) {
-            return turso_core::Func::resolve_function(name, arg_count);
-        }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
 
@@ -339,6 +330,7 @@ impl Dialect for PostgresDialect {
 
     fn chooses_function_named(&self, name: &str) -> bool {
         crate::function_choice::is_network_function_name(name)
+            || crate::pg_type::is_arithmetic_function_name(&name.to_ascii_lowercase())
     }
 
     fn choose_function(

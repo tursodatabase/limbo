@@ -3,6 +3,7 @@
 //! built in, which are the custom types of a schema and the row types of its
 //! relations.
 
+mod arithmetic_functions;
 mod boolean;
 mod bpchar;
 mod bytea;
@@ -30,6 +31,9 @@ mod uuid;
 mod varchar;
 mod vector;
 
+pub(crate) use arithmetic_functions::{
+    choose_arithmetic_function, is_arithmetic_function_name, register_arithmetic_functions,
+};
 pub use bpchar::BpChar;
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub(crate) use datetime::{
@@ -51,10 +55,7 @@ pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
 pub(crate) use numeric::numeric_modifier_coercion;
 pub use numeric::NumericType;
-pub(crate) use numeric_operators::{
-    numeric_function_name, numeric_function_takes, register_numeric_operator_functions,
-    NUMERIC_AVG, NUMERIC_SUM,
-};
+pub(crate) use numeric_operators::{register_numeric_operator_functions, NUMERIC_AVG, NUMERIC_SUM};
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};

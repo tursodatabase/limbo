@@ -3513,15 +3513,12 @@ expect error {}
 expect @tursopg error {}
 
 # PostgreSQL finds no function abs with two arguments before it looks at
-# OVER. tursopg looks at OVER first, as SQLite does.
-@compat-gap "function:abs"
+# OVER.
 test over-on-a-non-aggregate-with-a-wrong-argument-count {
     SELECT abs(1, 2) OVER ();
 }
 @sqlstate 42883
 expect error {}
-@sqlstate 42809
-expect @tursopg error {}
 
 # The clock functions keep microseconds. Of 200 clock readings at least one
 # has more than three fraction digits (PostgreSQL leaves out trailing zeros).

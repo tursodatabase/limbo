@@ -1,0 +1,610 @@
+# gcd and lcm: the answers of PostgreSQL 18 for boundary and random arguments.
+
+@database :memory:
+
+test gcd-lcm-values-1 {
+    SELECT gcd('-2147483648'::int4, '-2147483647'::int4) , gcd('-2147483647'::int4, '-2147483648'::int4) , gcd('-2147483647'::int4, '2147483646'::int4) , gcd('-65536'::int4, '65535'::int4) , gcd('-100'::int4, '100'::int4) , gcd('-7'::int4, '12'::int4);
+}
+expect {
+    1|1|1|1|100|1
+}
+
+test gcd-lcm-values-2 {
+    SELECT gcd('-3'::int4, '5'::int4) , gcd('-2'::int4, '2'::int4) , gcd('-1'::int4, '0'::int4) , gcd('0'::int4, '-1'::int4) , gcd('1'::int4, '-3'::int4) , gcd('2'::int4, '-100'::int4);
+}
+expect {
+    1|2|1|1|1|2
+}
+
+test gcd-lcm-values-3 {
+    SELECT gcd('3'::int4, '-2147483647'::int4) , gcd('3'::int4, '2147483647'::int4) , gcd('5'::int4, '65536'::int4) , gcd('7'::int4, '46341'::int4) , gcd('12'::int4, '18'::int4) , gcd('18'::int4, '7'::int4);
+}
+expect {
+    1|1|1|1|6|1
+}
+
+test gcd-lcm-values-4 {
+    SELECT gcd('100'::int4, '3'::int4) , gcd('46341'::int4, '1'::int4) , gcd('65535'::int4, '-1'::int4) , gcd('65536'::int4, '-3'::int4) , gcd('2147483646'::int4, '-100'::int4) , gcd('2147483647'::int4, '-2147483647'::int4);
+}
+expect {
+    1|1|1|1|2|2147483647
+}
+
+test gcd-lcm-values-5 {
+    SELECT gcd('2147483647'::int4, '2147483647'::int4) , gcd('-9223372036854775807'::int8, '-1'::int8) , gcd('-4294967296'::int8, '3'::int8) , gcd('-2147483649'::int8, '3037000500'::int8) , gcd('-1'::int8, '-9223372036854775807'::int8) , gcd('0'::int8, '0'::int8);
+}
+expect {
+    2147483647|1|1|3|1|0
+}
+
+test gcd-lcm-values-6 {
+    SELECT gcd('1'::int8, '6'::int8) , gcd('2'::int8, '9223372036854775806'::int8) , gcd('6'::int8, '-4294967296'::int8) , gcd('4294967296'::int8, '0'::int8) , gcd('2147483648'::int8, '6'::int8) , gcd('3037000500'::int8, '9223372036854775806'::int8);
+}
+expect {
+    1|2|2|4294967296|2|6
+}
+
+test gcd-lcm-values-7 {
+    SELECT gcd('9223372036854775807'::int8, '-4294967296'::int8) , gcd('0'::numeric, '-2.5'::numeric) , gcd('0'::numeric, '10000'::numeric) , gcd('-0'::numeric, '-Infinity'::numeric) , gcd('0.5'::numeric, '1.50'::numeric) , gcd('0.5'::numeric, '-7.9'::numeric);
+}
+expect {
+    1|2.5|10000|NaN|0.50|0.1
+}
+
+test gcd-lcm-values-8 {
+    SELECT gcd('-0.5'::numeric, '123456789012345678901234567890.123456789012345678901234567890'::numeric) , gcd('1.5'::numeric, '12345.6789'::numeric) , gcd('2.5'::numeric, '-0'::numeric) , gcd('2.5'::numeric, '6'::numeric) , gcd('-2.5'::numeric, '99999999999999999999.999999'::numeric) , gcd('0.00'::numeric, '-0.5'::numeric);
+}
+expect {
+    0.000000000000000000000000000010|0.0003|2.5|0.5|0.000001|0.50
+}
+
+test gcd-lcm-values-9 {
+    SELECT gcd('0.00'::numeric, '0.0000000000000000000000000001'::numeric) , gcd('1.50'::numeric, '1e-10'::numeric) , gcd('-1.50'::numeric, '2.5'::numeric) , gcd('-1.50'::numeric, '-9999.9999'::numeric) , gcd('12345.6789'::numeric, 'Infinity'::numeric) , gcd('-12345.6789'::numeric, '0.00'::numeric);
+}
+expect {
+    0.0000000000000000000000000001|0.0000000001|0.50|0.0003|NaN|12345.6789
+}
+
+test gcd-lcm-values-10 {
+    SELECT gcd('-12345.6789'::numeric, '7.9'::numeric) , gcd('99999999999999999999.999999'::numeric, '1000000000000000000000000000'::numeric) , gcd('0.000001'::numeric, '-1.50'::numeric) , gcd('1e-10'::numeric, '0'::numeric) , gcd('1e-10'::numeric, '4.5'::numeric) , gcd('NaN'::numeric, '-12345.6789'::numeric);
+}
+expect {
+    0.0001|0.000001|0.000001|0.0000000001|0.0000000001|NaN
+}
+
+test gcd-lcm-values-11 {
+    SELECT gcd('Infinity'::numeric, '0.5'::numeric) , gcd('Infinity'::numeric, '18.0'::numeric) , gcd('-Infinity'::numeric, '0.000001'::numeric) , gcd('1000000000000000000000000000'::numeric, '1.5'::numeric) , gcd('1000000000000000000000000000'::numeric, '9999.9999'::numeric) , gcd('123456789012345678901234567890.123456789012345678901234567890'::numeric, 'NaN'::numeric);
+}
+expect {
+    NaN|NaN|NaN|0.5|0.0001|NaN
+}
+
+test gcd-lcm-values-12 {
+    SELECT gcd('4.5'::numeric, '-2.5'::numeric) , gcd('4.5'::numeric, '10000'::numeric) , gcd('6'::numeric, '-Infinity'::numeric) , gcd('18.0'::numeric, '1.50'::numeric) , gcd('18.0'::numeric, '-7.9'::numeric) , gcd('0.0000000000000000000000000001'::numeric, '123456789012345678901234567890.123456789012345678901234567890'::numeric);
+}
+expect {
+    0.5|0.5|NaN|1.50|0.1|0.000000000000000000000000000010
+}
+
+test gcd-lcm-values-13 {
+    SELECT gcd('9999.9999'::numeric, '12345.6789'::numeric) , gcd('-9999.9999'::numeric, '-0'::numeric) , gcd('-9999.9999'::numeric, '6'::numeric) , gcd('10000'::numeric, '99999999999999999999.999999'::numeric) , gcd('7.9'::numeric, '-0.5'::numeric) , gcd('7.9'::numeric, '0.0000000000000000000000000001'::numeric);
+}
+expect {
+    0.0009|9999.9999|0.0003|0.000001|0.1|0.0000000000000000000000000001
+}
+
+test gcd-lcm-values-14 {
+    SELECT gcd('-7.9'::numeric, '1e-10'::numeric) , gcd('-1'::int2, '-3'::int4) , gcd('5'::int4, '2'::int8) , gcd('2'::int8, '3'::int2) , gcd('-9223372036854775808'::int8, '-0.5'::numeric) , gcd(4, '6');
+}
+expect {
+    0.0000000001|1|1|1|0.5|2
+}
+
+test gcd-lcm-values-15 {
+    SELECT lcm('-2147483647'::int4, '2147483647'::int4) , lcm('-100'::int4, '-3'::int4) , lcm('-7'::int4, '-1'::int4) , lcm('-3'::int4, '0'::int4) , lcm('-2'::int4, '1'::int4) , lcm('-1'::int4, '1'::int4);
+}
+expect {
+    2147483647|300|7|0|2|1
+}
+
+test gcd-lcm-values-16 {
+    SELECT lcm('0'::int4, '-1'::int4) , lcm('1'::int4, '-2'::int4) , lcm('2'::int4, '-2'::int4) , lcm('3'::int4, '-1'::int4) , lcm('5'::int4, '0'::int4) , lcm('7'::int4, '2'::int4);
+}
+expect {
+    0|2|2|3|0|14
+}
+
+test gcd-lcm-values-17 {
+    SELECT lcm('12'::int4, '3'::int4) , lcm('18'::int4, '7'::int4) , lcm('100'::int4, '12'::int4) , lcm('46341'::int4, '46341'::int4) , lcm('65536'::int4, '-7'::int4) , lcm('2147483646'::int4, '2'::int4);
+}
+expect {
+    12|126|300|46341|458752|2147483646
+}
+
+test gcd-lcm-values-18 {
+    SELECT lcm('-4294967296'::int8, '1'::int8) , lcm('-2147483648'::int8, '-2147483648'::int8) , lcm('-1'::int8, '4294967296'::int8) , lcm('0'::int8, '9223372036854775807'::int8) , lcm('2'::int8, '0'::int8) , lcm('3'::int8, '3037000500'::int8);
+}
+expect {
+    4294967296|2147483648|4294967296|0|0|3037000500
+}
+
+test gcd-lcm-values-19 {
+    SELECT lcm('4294967296'::int8, '2'::int8) , lcm('3037000500'::int8, '-2147483648'::int8) , lcm('9223372036854775807'::int8, '0'::int8) , lcm('0'::numeric, '-Infinity'::numeric) , lcm('-0'::numeric, '1.50'::numeric) , lcm('-0'::numeric, '-7.9'::numeric);
+}
+expect {
+    4294967296|1630477228179456000|0|NaN|0.00|0.0
+}
+
+test gcd-lcm-values-20 {
+    SELECT lcm('0.5'::numeric, '123456789012345678901234567890.123456789012345678901234567890'::numeric) , lcm('-0.5'::numeric, '12345.6789'::numeric) , lcm('1.5'::numeric, '-0'::numeric) , lcm('1.5'::numeric, '6'::numeric) , lcm('2.5'::numeric, '99999999999999999999.999999'::numeric) , lcm('-2.5'::numeric, '-0.5'::numeric);
+}
+expect {
+    6172839450617283945061728394506172839450617283945061728394.500000000000000000000000000000|61728394.5000|0.0|6.0|249999999999999999999999997.500000|2.5
+}
+
+test gcd-lcm-values-21 {
+    SELECT lcm('-2.5'::numeric, '0.0000000000000000000000000001'::numeric) , lcm('0.00'::numeric, '1e-10'::numeric) , lcm('1.50'::numeric, '2.5'::numeric) , lcm('1.50'::numeric, '-9999.9999'::numeric) , lcm('-1.50'::numeric, 'Infinity'::numeric) , lcm('12345.6789'::numeric, '0.00'::numeric);
+}
+expect {
+    2.5000000000000000000000000000|0.0000000000|7.50|49999999.5000|NaN|0.0000
+}
+
+test gcd-lcm-values-22 {
+    SELECT lcm('12345.6789'::numeric, '7.9'::numeric) , lcm('-12345.6789'::numeric, '1000000000000000000000000000'::numeric) , lcm('99999999999999999999.999999'::numeric, '-1.50'::numeric) , lcm('0.000001'::numeric, '0'::numeric) , lcm('0.000001'::numeric, '4.5'::numeric) , lcm('1e-10'::numeric, '-12345.6789'::numeric);
+}
+expect {
+    975308633.1000|123456789000000000000000000000000000.0000|49999999999999999999999999.500000|0.000000|4.500000|12345.6789000000
+}
+
+test gcd-lcm-values-23 {
+    SELECT lcm('NaN'::numeric, '0.5'::numeric) , lcm('NaN'::numeric, '18.0'::numeric) , lcm('Infinity'::numeric, '0.000001'::numeric) , lcm('-Infinity'::numeric, '1.5'::numeric) , lcm('-Infinity'::numeric, '9999.9999'::numeric) , lcm('1000000000000000000000000000'::numeric, 'NaN'::numeric);
+}
+expect {
+    NaN|NaN|NaN|NaN|NaN|NaN
+}
+
+test gcd-lcm-values-24 {
+    SELECT lcm('123456789012345678901234567890.123456789012345678901234567890'::numeric, '-2.5'::numeric) , lcm('123456789012345678901234567890.123456789012345678901234567890'::numeric, '10000'::numeric) , lcm('4.5'::numeric, '-Infinity'::numeric) , lcm('6'::numeric, '1.50'::numeric) , lcm('6'::numeric, '-7.9'::numeric) , lcm('18.0'::numeric, '123456789012345678901234567890.123456789012345678901234567890'::numeric);
+}
+expect {
+    30864197253086419725308641972530864197253086419725308641972.500000000000000000000000000000|123456789012345678901234567890123456789012345678901234567890000.000000000000000000000000000000|NaN|6.00|474.0|24691357802469135780246913578024691357802469135780246913578.000000000000000000000000000000
+}
+
+test gcd-lcm-values-25 {
+    SELECT lcm('0.0000000000000000000000000001'::numeric, '12345.6789'::numeric) , lcm('9999.9999'::numeric, '-0'::numeric) , lcm('9999.9999'::numeric, '6'::numeric) , lcm('-9999.9999'::numeric, '99999999999999999999.999999'::numeric) , lcm('10000'::numeric, '-0.5'::numeric) , lcm('10000'::numeric, '0.0000000000000000000000000001'::numeric);
+}
+expect {
+    12345.6789000000000000000000000000|0.0000|199999998.0000|10101009999999999999999999898.989900|10000.0|10000.0000000000000000000000000000
+}
+
+test gcd-lcm-error-1 {
+    SELECT gcd('-2147483648'::int4, '-2147483648'::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test gcd-lcm-error-2 {
+    SELECT gcd('-2147483648'::int4, '0'::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test gcd-lcm-error-3 {
+    SELECT gcd('0'::int4, '-2147483648'::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test gcd-lcm-error-4 {
+    SELECT gcd('-9223372036854775808'::int8, '-9223372036854775808'::int8);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test gcd-lcm-error-5 {
+    SELECT gcd('-9223372036854775808'::int8, '0'::int8);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test gcd-lcm-error-6 {
+    SELECT gcd('0'::int8, '-9223372036854775808'::int8);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test gcd-lcm-error-7 {
+    SELECT gcd('0.5'::float8, '-100'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-8 {
+    SELECT gcd('-0.5'::float8, '12'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-9 {
+    SELECT gcd('4503599627370497.5'::float8, '-2147483648'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-10 {
+    SELECT gcd('-1'::int4, '0.5'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-11 {
+    SELECT gcd('-2147483648'::int4, '-123.456'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-12 {
+    SELECT gcd('7'::int4, '1.7976931348623157e308'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-13 {
+    SELECT gcd('3.5'::float4, '2.5'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(real,\ real\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-14 {
+    SELECT gcd('16777216'::float4, '0.5'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(real,\ real\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-15 {
+    SELECT gcd('1e-45'::float4, '0.5'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(real,\ real\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-16 {
+    SELECT gcd('1e15'::float8, '99999999999999999999.999999'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-17 {
+    SELECT gcd('-1.5'::float8, '4.5'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-18 {
+    SELECT gcd('1.7976931348623157e308'::float8, '18.0'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-19 {
+    SELECT gcd('1.50'::numeric, '-2.5'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-20 {
+    SELECT gcd('-7.9'::numeric, '1e15'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-21 {
+    SELECT gcd('-1.50'::numeric, '-1.7976931348623157e308'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-22 {
+    SELECT gcd(NULL, NULL);
+}
+@sqlstate 42725
+expect error {
+    ^function\ gcd\(unknown,\ unknown\)\ is\ not\ unique$
+}
+
+test gcd-lcm-error-23 {
+    SELECT gcd('4', '6');
+}
+@sqlstate 42725
+expect error {
+    ^function\ gcd\(unknown,\ unknown\)\ is\ not\ unique$
+}
+
+test gcd-lcm-error-24 {
+    SELECT gcd(4, 6, 8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(integer,\ integer,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-25 {
+    SELECT gcd(4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-26 {
+    SELECT gcd('a'::text, 1);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(text,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-27 {
+    SELECT gcd(1::int2, 2::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ gcd\(smallint,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-28 {
+    SELECT lcm('-2147483648'::int4, '-2147483648'::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test gcd-lcm-error-29 {
+    SELECT lcm('-2147483648'::int4, '-2147483647'::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test gcd-lcm-error-30 {
+    SELECT lcm('-2147483648'::int4, '-65536'::int4);
+}
+@sqlstate 22003
+expect error {
+    ^integer\ out\ of\ range$
+}
+
+test gcd-lcm-error-31 {
+    SELECT lcm('-9223372036854775808'::int8, '-9223372036854775808'::int8);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test gcd-lcm-error-32 {
+    SELECT lcm('-9223372036854775808'::int8, '-9223372036854775807'::int8);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test gcd-lcm-error-33 {
+    SELECT lcm('-9223372036854775808'::int8, '-4294967296'::int8);
+}
+@sqlstate 22003
+expect error {
+    ^bigint\ out\ of\ range$
+}
+
+test gcd-lcm-error-34 {
+    SELECT lcm('-2.5'::float8, '0'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-35 {
+    SELECT lcm('1e16'::float8, '18'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-36 {
+    SELECT lcm('-Infinity'::float8, '2147483647'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-37 {
+    SELECT lcm('2'::int4, '-1.7976931348623157e308'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-38 {
+    SELECT lcm('65535'::int4, '0.49999999999999994'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-39 {
+    SELECT lcm('7'::int4, '0.1'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-40 {
+    SELECT lcm('-2.5'::float4, '-0'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(real,\ real\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-41 {
+    SELECT lcm('8388609'::float4, '3.5'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(real,\ real\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-42 {
+    SELECT lcm('0'::float4, '1.5'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(real,\ real\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-43 {
+    SELECT lcm('NaN'::float8, '1000000000000000000000000000'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-44 {
+    SELECT lcm('-1.7976931348623157e308'::float8, 'Infinity'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-45 {
+    SELECT lcm('Infinity'::float8, '-0.5'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-46 {
+    SELECT lcm('1e-10'::numeric, '4503599627370497.5'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-47 {
+    SELECT lcm('7.9'::numeric, '1.5'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-48 {
+    SELECT lcm('-0.5'::numeric, '-Infinity'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-49 {
+    SELECT lcm(NULL, NULL);
+}
+@sqlstate 42725
+expect error {
+    ^function\ lcm\(unknown,\ unknown\)\ is\ not\ unique$
+}
+
+test gcd-lcm-error-50 {
+    SELECT lcm('4', '6');
+}
+@sqlstate 42725
+expect error {
+    ^function\ lcm\(unknown,\ unknown\)\ is\ not\ unique$
+}
+
+test gcd-lcm-error-51 {
+    SELECT lcm(4, 6, 8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(integer,\ integer,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-52 {
+    SELECT lcm(4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-53 {
+    SELECT lcm('a'::text, 1);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(text,\ integer\)\ does\ not\ exist$
+}
+
+test gcd-lcm-error-54 {
+    SELECT lcm(1::int2, 2::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ lcm\(smallint,\ double\ precision\)\ does\ not\ exist$
+}

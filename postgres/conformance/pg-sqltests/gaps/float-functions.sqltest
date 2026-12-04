@@ -4,19 +4,6 @@
 
 @database :memory:
 
-# Core's round rounds half away from zero. PostgreSQL rounds a float to the
-# nearest even number.
-@compat-gap "function:round"
-test round-of-a-float-rounds-half-to-even {
-    SELECT round(2.5::float8), round(3.5::float8), round(2.5::float4);
-}
-expect {
-    2|4|2
-}
-expect @tursopg {
-    3|4|3
-}
-
 # The result of abs has no registered type, so it is written as a plain REAL.
 test abs-of-an-infinity-is-written-as-postgres-writes-it {
     SELECT abs('-Infinity'::float8);

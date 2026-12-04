@@ -40,21 +40,47 @@ const NATIVE: &[u32] = &[
     699,  // host
     711,  // family
     730,  // text
+    753,  // trunc
     927,  // network_sub
     928,  // network_subeq
     929,  // network_sup
     930,  // network_supeq
+    940,  // mod
+    941,  // mod
+    947,  // mod
     1081, // format_type
     1282, // quote_ident
     1299, // now
+    1342, // round
+    1343, // trunc
     1362, // hostmask
     1387, // pg_get_constraintdef
+    1394, // abs
+    1395, // abs
+    1396, // abs
+    1397, // abs
+    1398, // abs
     1598, // random
     1703, // numeric
+    1705, // abs
+    1706, // sign
+    1707, // round
+    1708, // round
+    1709, // trunc
+    1710, // trunc
+    1711, // ceil
+    1712, // floor
     1715, // cidr
+    1728, // mod
+    1973, // div
     2005, // bytealike
     2006, // byteanlike
     2011, // byteacat
+    2167, // ceiling
+    2308, // ceil
+    2309, // floor
+    2310, // sign
+    2320, // ceiling
     2508, // pg_get_constraintdef
     2627, // inetnot
     2628, // inetand
@@ -70,6 +96,13 @@ const NATIVE: &[u32] = &[
     3810, // pg_is_in_recovery
     4063, // inet_merge
     4071, // inet_same_family
+    4112, // trunc
+    5044, // gcd
+    5045, // gcd
+    5046, // lcm
+    5047, // lcm
+    5048, // gcd
+    5049, // lcm
     6367, // bytea
     6368, // bytea
     6369, // bytea
