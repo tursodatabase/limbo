@@ -35,6 +35,16 @@ TURSO_VDBE_DIFF_TRACE=$TRACE make -C "$ROOT/sqlite/conformance" run-rust CI= \
 echo "== lake build"
 (cd "$LEAN_DIR" && lake build Vdbe vdbe-check)
 
+# Each program in test/no-halt.jsonl loops forever in Turso. A halting proof for
+# one of them shows that a trusted rule is wrong.
+echo "== vdbe-check --halt test/no-halt.jsonl"
+NO_HALT=$("$CHECK" --halt "$LEAN_DIR/test/no-halt.jsonl" | tail -n 1)
+echo "$NO_HALT"
+if [ "$(jq '.summary.halts' <<< "$NO_HALT")" != 0 ]; then
+  echo "== a program in test/no-halt.jsonl has a halting proof"
+  exit 1
+fi
+
 grep '^{"prog"' "$TRACE" > "$DUMP"
 echo "== vdbe-check: $(wc -l < "$DUMP") programs"
 if [ ! -s "$DUMP" ]; then

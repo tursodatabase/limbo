@@ -201,6 +201,18 @@ def tracked (ts : Array Tree) : Tracked := Id.run do
   let dels := (ts.toList.filter fun t => ["Delete", "IdxDelete", "ResetSorter"].contains (opName t)).flatMap
     fun t => (cursorIds t).toList
   let ids (n : String) := ts.toList.filterMap fun t => if opName t == n then hashId t else none
+  -- `dupClass` is static, so it is the run-time set of peers only when each slot
+  -- keeps one b-tree. `Close` empties the slot (execute.rs op_close), and then
+  -- `OpenEphemeral` makes a new b-tree (execute.rs op_open_ephemeral). It keeps
+  -- the b-tree only when the slot is full. `OpenDup` takes the b-tree that the
+  -- original cursor has at that time (execute.rs op_open_dup). So each cursor
+  -- of the class has one open opcode and no `Close`.
+  let opened := ts.toList.flatMap fun t =>
+    if opName t == "OpenDup" then ((nat (opFields t) "new_cursor_id").toOption).toList
+    else if (opName t).startsWith "Open" then (cursorIds t).toList else []
+  let closed := ts.toList.flatMap fun t =>
+    if opName t == "Close" then (cursorIds t).toList else []
+  let oneTree (d : Nat) := opened.count d == 1 && !closed.contains d
   return { tr with
     nonEmpty := em.eraseDups.filter fun c =>
       (dupClass tr c).all fun d => own.contains d && !dels.contains d,
@@ -209,7 +221,8 @@ def tracked (ts : Array Tree) : Tracked := Id.run do
     -- a `Delete` names.
     ord := own.filter fun c =>
       let cls := dupClass tr c
-      cls.length ≥ 2 && cls.all own.contains && cls.any dels.contains }
+      cls.length ≥ 2 && cls.all (fun d => own.contains d && oneTree d) &&
+        cls.any dels.contains }
 
 /-- The cursors on a WITHOUT ROWID table. The dump gives the `CursorType` of
 each cursor (diff_trace.rs cursor_kind). `OpenRead` (execute.rs) and
