@@ -880,7 +880,7 @@ fn execute_query(
                 val,
                 &pg_type,
                 format,
-                text_types[i],
+                &text_types[i],
                 &connection,
             )
             .inspect_err(|_| {
@@ -1081,14 +1081,6 @@ fn pg_bytes_to_value(
     }
 
     match *pg_type {
-        Type::NUMERIC => {
-            let f: f64 = text.parse().map_err(|e| {
-                PgWireError::UserError(Box::new(error_info(&format!(
-                    "invalid float parameter: {e}"
-                ))))
-            })?;
-            Ok(Value::from_f64(f))
-        }
         // FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
         // UNKNOWN: try to infer type from text content (numeric-looking values
         // should be bound as numbers so comparisons with COUNT/SUM etc. work)
@@ -1115,7 +1107,7 @@ fn encode_value(
     val: &Value,
     pg_type: &Type,
     format: FieldFormat,
-    text_type: turso_pg::TextType,
+    text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     match format {
@@ -1129,7 +1121,7 @@ fn encode_value(
 fn encode_text(
     encoder: &mut DataRowEncoder,
     val: &Value,
-    text_type: turso_pg::TextType,
+    text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
 ) -> PgWireResult<()> {
     let text = turso_pg::value_text(val, text_type, connection);
@@ -1151,7 +1143,7 @@ fn encode_binary(
     encoder: &mut DataRowEncoder,
     val: &Value,
     pg_type: &Type,
-    text_type: turso_pg::TextType,
+    text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
 ) -> turso_core::Result<()> {
     use turso_core::Numeric::{Float, Integer};
@@ -1788,7 +1780,7 @@ mod tests {
                     &rows[0][0],
                     fields[0].datatype(),
                     fields[0].format(),
-                    turso_pg::TextType::of_column(&stmt, 0),
+                    &turso_pg::TextType::of_column(&stmt, 0),
                     stmt.connection(),
                 )
                 .unwrap();
@@ -1920,12 +1912,11 @@ mod tests {
         assert_eq!(rows, [[Value::from_text("1")]]);
     }
 
-    /// Known gap: PostgreSQL reads the text '20240101' of an untyped
-    /// parameter compared with a date column as the date 2024-01-01.
-    /// tursopg binds the number-like text as a number, and the comparison
-    /// refuses it with 22007 "only text can be converted to date".
+    /// PostgreSQL reads the text '20240101' of an untyped parameter compared
+    /// with a date column as the date 2024-01-01, although tursopg binds the
+    /// number-like text as a number.
     #[test]
-    fn untyped_number_like_parameter_compared_with_date_is_a_known_gap() {
+    fn untyped_number_like_parameter_compared_with_date_is_read_as_a_date() {
         let conn = memory_connection();
         conn.execute("CREATE TABLE w (d date)").unwrap();
         conn.execute("INSERT INTO w VALUES ('2024-01-01')").unwrap();
@@ -1938,9 +1929,7 @@ mod tests {
         portal.parameters = vec![Some(b"20240101".to_vec().into())];
         let mut stmt = conn.prepare("SELECT count(*) FROM w WHERE d = $1").unwrap();
         bind_portal_parameters(&mut stmt, &portal).unwrap();
-        // PostgreSQL 18 returns one row with count 1.
-        let error = stmt.run_collect_rows().unwrap_err();
-        assert_eq!(error.sqlstate, "22007");
+        assert_eq!(stmt.run_collect_rows().unwrap(), [[Value::from_i64(1)]]);
     }
 
     /// PostgreSQL reads the text '1' of an untyped parameter on the right of
@@ -2264,7 +2253,7 @@ mod tests {
                     &rows[0][0],
                     fields[0].datatype(),
                     fields[0].format(),
-                    turso_pg::TextType::of_column(&stmt, 0),
+                    &turso_pg::TextType::of_column(&stmt, 0),
                     stmt.connection(),
                 )
                 .unwrap();
@@ -2388,7 +2377,7 @@ mod tests {
             &rows[0][0],
             fields[0].datatype(),
             fields[0].format(),
-            turso_pg::TextType::of_column(&stmt, 0),
+            &turso_pg::TextType::of_column(&stmt, 0),
             stmt.connection(),
         )
         .unwrap();
@@ -2469,8 +2458,10 @@ mod tests {
         let val = pg_bytes_to_value(b"-0.5", &Type::FLOAT4, None).unwrap();
         assert_eq!(val, Value::from_f64(-0.5));
 
-        let val = pg_bytes_to_value(b"1.23", &Type::NUMERIC, None).unwrap();
-        assert_eq!(val, Value::from_f64(1.23));
+        let Value::Blob(stored) = pg_bytes_to_value(b"1.23", &Type::NUMERIC, None).unwrap() else {
+            panic!("a numeric parameter is a stored numeric");
+        };
+        assert_eq!(turso_core::stored_numeric_text(&stored).unwrap(), "1.23");
 
         for pg_type in [Type::FLOAT4, Type::FLOAT8] {
             assert_eq!(
@@ -2576,8 +2567,40 @@ mod tests {
     #[test]
     fn test_pg_bytes_to_value_unknown_type_as_text() {
         // Unknown types should be treated as text
-        let val = pg_bytes_to_value(b"some-macaddr-value", &Type::MACADDR, None).unwrap();
-        assert_eq!(val, Value::from_text("some-macaddr-value".to_owned()));
+        let val = pg_bytes_to_value(b"some-point-value", &Type::POINT, None).unwrap();
+        assert_eq!(val, Value::from_text("some-point-value".to_owned()));
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_inet_and_cidr_are_read_by_their_input() {
+        let host = Value::from_slice(&[2, 32, 192, 168, 1, 5]).unwrap();
+        assert_eq!(
+            pg_bytes_to_value(b"192.168.1.5", &Type::INET, None).unwrap(),
+            host
+        );
+        let network = Value::from_slice(&[2, 24, 192, 168, 0, 0]).unwrap();
+        assert_eq!(
+            pg_bytes_to_value(b"192.168", &Type::CIDR, None).unwrap(),
+            network
+        );
+        assert!(pg_bytes_to_value(b"192.168.1.5/24", &Type::CIDR, None).is_err());
+        assert!(pg_bytes_to_value(b"not-an-address", &Type::INET, None).is_err());
+    }
+
+    #[test]
+    fn test_pg_bytes_to_value_macaddr_is_read_by_its_input() {
+        let six = Value::from_slice(&[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]).unwrap();
+        for text in [&b"08-00-2B-01-02-03"[..], b"0800.2b01.0203"] {
+            assert_eq!(pg_bytes_to_value(text, &Type::MACADDR, None).unwrap(), six);
+        }
+        let eight = Value::from_slice(&[0x08, 0x00, 0x2b, 0xff, 0xfe, 0x01, 0x02, 0x03]).unwrap();
+        assert_eq!(
+            pg_bytes_to_value(b"08002b010203", &Type::MACADDR8, None).unwrap(),
+            eight
+        );
+        for text in ["some-macaddr-value", "08:00:2b:01:02"] {
+            assert!(pg_bytes_to_value(text.as_bytes(), &Type::MACADDR, None).is_err());
+        }
     }
 
     #[test]

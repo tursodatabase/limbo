@@ -233,7 +233,7 @@ fn drop_schema_deletes_its_comment(db: TempDatabase) {
 
 /// DROP COLUMN deletes the comment of the column and gives the comments of
 /// the later columns their new numbers, in the table and in the index.
-#[turso_macros::test]
+#[turso_macros::test(mvcc)]
 fn drop_column_keeps_the_index_of_comments_correct(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE items (a int, b int, c int, d int)")

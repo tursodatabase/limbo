@@ -315,6 +315,19 @@ impl Printer<'_> {
             ast::Expr::Cast {
                 expr,
                 type_name: Some(type_name),
+            } if type_name.name.eq_ignore_ascii_case("numeric") => match expr.as_ref() {
+                ast::Expr::Literal(ast::Literal::String(quoted)) => {
+                    let text = unquote(quoted)?;
+                    match text.strip_prefix('-') {
+                        Some(positive) => signed_number_text(true, positive),
+                        None => signed_number_text(false, &text),
+                    }
+                }
+                _ => None,
+            },
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
             } if type_name.name.eq_ignore_ascii_case("boolean") => match expr.as_ref() {
                 ast::Expr::Literal(ast::Literal::Numeric(value)) if value == "1" => {
                     Some(Printed::new("true", PgType::Boolean))
@@ -373,6 +386,7 @@ impl Printer<'_> {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } if order_by.is_empty()
                 && within_group.is_empty()
                 && filter_over.filter_clause.is_none()

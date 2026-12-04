@@ -127,9 +127,6 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
-    /// The name of the unique index of the catalog on its key. None when
-    /// the key is the rowid.
-    key_index: Option<String>,
 }
 
 impl Catalog {
@@ -151,10 +148,6 @@ impl Catalog {
         let create_sql = std::iter::once(table.to_sql_as(C::NAME))
             .chain(C::INDEX_SQL.iter().map(|sql| index_sql(sql, C::NAME)))
             .collect();
-        let key_index = table.get_rowid_alias_column().is_none().then(|| {
-            let key_columns: Vec<&str> = key.iter().map(|&column| columns[column]).collect();
-            unique_index_on(C::NAME, C::INDEX_SQL, &key_columns)
-        });
         let select_list = columns.join(", ");
         let select_sql = (0..=key.len())
             .map(|prefix| {
@@ -178,7 +171,6 @@ impl Catalog {
             rows: C::ROWS,
             create_sql,
             select_sql,
-            key_index,
         }
     }
 
@@ -186,6 +178,12 @@ impl Catalog {
     /// name of its stored table.
     pub(crate) fn name(&self) -> &str {
         self.table.name.as_str()
+    }
+
+    /// The number of indexes of the stored table.
+    pub(crate) fn index_count(&self) -> usize {
+        // The first statement creates the table, and each other one an index.
+        self.create_sql.len() - 1
     }
 
     /// The names of the columns, in order.
@@ -201,17 +199,6 @@ impl Catalog {
     /// Whether the key is the `oid` column, which is the rowid.
     fn key_is_rowid(&self) -> bool {
         self.table.get_rowid_alias_column().is_some()
-    }
-
-    /// The name of the unique index on the key. Fails when the key of the catalog is its rowid, which has no
-    /// index: a bug of the caller.
-    pub(crate) fn key_index(&self) -> &str {
-        self.key_index.as_deref().unwrap_or_else(|| {
-            panic!(
-                "the key of {} is its rowid, which has no index",
-                self.name()
-            )
-        })
     }
 
     /// The positions of the key columns.
@@ -307,33 +294,6 @@ fn parse_catalog_sql(sql: &str) -> ast::Stmt {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
     }
-}
-
-/// The name of the unique index of `index_sql`, the `CREATE INDEX`
-/// statements of the catalog `name`, whose columns are `columns`.
-fn unique_index_on(name: &str, index_sql: &[&str], columns: &[&str]) -> String {
-    index_sql
-        .iter()
-        .find_map(|sql| {
-            let ast::Stmt::CreateIndex {
-                unique: true,
-                idx_name,
-                columns: index_columns,
-                ..
-            } = parse_catalog_sql(sql)
-            else {
-                return None;
-            };
-            let index_columns: Vec<String> = index_columns
-                .iter()
-                .map(|column| match column.expr.as_ref() {
-                    ast::Expr::Id(column) => column.as_str().to_string(),
-                    other => panic!("an index of {name} is on the expression {other}"),
-                })
-                .collect();
-            (index_columns == columns).then(|| idx_name.name.as_str().to_string())
-        })
-        .unwrap_or_else(|| panic!("{name} has no unique index on ({})", columns.join(", ")))
 }
 
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the
@@ -724,7 +684,6 @@ mod tests {
             "SELECT objoid, classoid, objsubid, description, rowid \
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
-        assert_eq!(description.key_index(), "pg_description_o_c_o_index");
         // A catalog whose key is its oid. pg_collation is not on the list,
         // but its stored table would have this SQL.
         let collation = Catalog::of::<PgCollation>();

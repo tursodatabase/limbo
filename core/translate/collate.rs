@@ -1,6 +1,6 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
-use crate::ast::{Expr, UnaryOperator};
+use crate::ast::{self, Expr, UnaryOperator};
 use crate::dialect::{Dialect, OperandType, OperatorChoice};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
@@ -15,7 +15,7 @@ use crate::{
         catalog::CatalogContext,
         emitter::Resolver,
         expr::{
-            check_in_subquery_operator,
+            check_in_subquery_operator, common_type_input,
             expr_type::{
                 first_and_third_arguments, iif_values, query_column_type, same_type_def, type_of,
                 type_ordering, ExprType,
@@ -605,6 +605,80 @@ pub fn compound_column_collation(
     first_collation(compound_result_column_exprs(arms, column, resolver))
 }
 
+/// Casts each result column of the SELECTs of a compound query to the type that
+/// the dialect gives its values, as PostgreSQL does for the columns of a
+/// UNION, INTERSECT and EXCEPT: it asks for the common type of the first and
+/// second SELECT, of that type and the third, and so on, and every SELECT then gives
+/// the last type. A dialect that gives none leaves the columns as they are. A
+/// column that a VALUES list gives is left as it is.
+pub fn cast_compound_columns(
+    left: &mut [(SelectPlan, ast::CompoundOperator)],
+    right_most: &mut SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let dialect = resolver.catalog.dialect.as_ref();
+    let has_values = left
+        .iter()
+        .map(|(select, _)| select)
+        .chain([&*right_most])
+        .any(|select| !select.values.is_empty());
+    if has_values {
+        return Ok(());
+    }
+    for column in 0..right_most.result_columns.len() {
+        let inputs: Vec<OperandType> = left
+            .iter()
+            .map(|(select, _)| select)
+            .chain([&*right_most])
+            .map(|select| {
+                let context = ExprContext::new(Some(&select.table_references), resolver);
+                common_type_input(&select.result_columns[column].expr, &context.type_env())
+            })
+            .collect();
+        let mut common: Option<ast::Type> = None;
+        let mut current = inputs[0].clone();
+        for (index, next) in inputs.iter().enumerate().skip(1) {
+            let construct = match left[index - 1].1 {
+                ast::CompoundOperator::Union | ast::CompoundOperator::UnionAll => "UNION",
+                ast::CompoundOperator::Intersect => "INTERSECT",
+                ast::CompoundOperator::Except => "EXCEPT",
+            };
+            match dialect.choose_common_type(construct, &|| vec![current.clone(), next.clone()])? {
+                Some(ty) => {
+                    current = OperandType::Registered(ty.clone());
+                    common = Some(ty);
+                }
+                None if matches!(current, OperandType::Untyped | OperandType::Unnamed) => {
+                    current = next.clone();
+                }
+                None => {}
+            }
+        }
+        let Some(ty) = common else {
+            continue;
+        };
+        for select in left
+            .iter_mut()
+            .map(|(select, _)| select)
+            .chain([&mut *right_most])
+        {
+            let result_column = &mut select.result_columns[column];
+            if result_column.alias.is_none() {
+                result_column.alias = result_column
+                    .name(&select.table_references)
+                    .map(str::to_string);
+            }
+            let expr = &mut result_column.expr;
+            let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
+            *expr = Expr::Cast {
+                expr: Box::new(value),
+                type_name: Some(ty.clone()),
+            };
+        }
+    }
+    Ok(())
+}
+
 /// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,
 /// where `arms` are its SELECTs. The COLLATE applies to the column of every
 /// SELECT, so it is an error when any of them has a type that takes none, as
@@ -884,7 +958,7 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::RowId { .. }
         | Expr::Subquery(_)
         | Expr::Unary(..)
-        | Expr::Variable(_) => Ok(()),
+        | Expr::Parameter(_) => Ok(()),
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -977,7 +1051,7 @@ fn check_comparable(
     if allow_timestamp_with_timestamptz && timestamp_compared_with_timestamptz(&x, &y) {
         return Ok(());
     }
-    if same_type_def(&x, &y) {
+    if same_type_def(&x, &y) || x.is_storage_class_type() || y.is_storage_class_type() {
         return Ok(());
     }
     if dialect_casts_to_compare(dialect, &x, &y) {
@@ -1012,8 +1086,8 @@ fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> 
 /// FIXME(pg-catalog): HACK. This hand-written pair stands in for pg_operator's
 /// comparison operators of timestamp with timestamptz and for pg_cast's
 /// implicit cast of timestamp to timestamptz. It is correct ONLY because both
-/// types store the same UTC text and the session time zone is always UTC, so
-/// the stored texts compare as PostgreSQL's values do. It becomes WRONG as
+/// types store the same number of microseconds and the session time zone is
+/// always UTC, so the stored numbers compare as PostgreSQL's values do. It becomes WRONG as
 /// soon as a session time zone other than UTC exists (a SET TIME ZONE, or a
 /// TimeZone setting): then a timestamp must be read in that zone before it is
 /// compared. It covers comparisons of the two scalar types only ([check_comparable] with
@@ -1253,7 +1327,7 @@ fn operand_order(ty: &ExprType, schema: &Schema, has_collate: bool) -> Result<Op
 
 /// The collation of one expression, or None when it has none (SQLite's
 /// `sqlite3ExprCollSeq`). A column has its declared collation, BINARY when it
-/// declares none, and so do a register and a variable that stand for a column
+/// declares none, and so do a register and a parameter that stand for a column
 /// (rewritten column references, a trigger's NEW.x and OLD.x). A value an index
 /// method provides in place of an expression it computes has none. CAST and unary `+` pass on the collation of their operand. A
 /// row value has the collation of its first element. Any other expression has
@@ -1279,9 +1353,8 @@ fn expr_collation_if_any(
             register,
             custom_type: _custom_type,
         } => Ok(metadata.register_collation(*register)),
-        Expr::Variable(variable) => variable
-            .col_collation
-            .as_deref()
+        Expr::Parameter(parameter) => parameter
+            .collation()
             .map(|name| catalog.resolve_collation(name))
             .transpose(),
         Expr::MergedColumn(columns) => {
@@ -1331,7 +1404,7 @@ pub(crate) fn can_have_collation(expr: &Expr) -> bool {
         | Expr::DoublyQualified(..)
         | Expr::Register { .. }
         | Expr::MergedColumn(_) => true,
-        Expr::Variable(variable) => variable.col_collation.is_some(),
+        Expr::Parameter(parameter) => parameter.collation().is_some(),
         Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
             can_have_collation(expr)
         }
@@ -1437,7 +1510,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::Name(_)
         | Expr::Qualified(..)
         | Expr::Subquery(_)
-        | Expr::Variable(_)
+        | Expr::Parameter(_)
         | Expr::Default => {}
     }
 }
@@ -1805,6 +1878,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert_eq!(
             comparison_collation(

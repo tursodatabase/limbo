@@ -983,6 +983,24 @@ expect error {}
 expect @tursopg {
 }
 
+# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
+# before it resolves a regclass constant in a column default. tursopg resolves
+# regclass constants before it checks IF NOT EXISTS, so a name with no
+# relation still returns an error.
+@compat-gap "syntax:create-table"
+test create-table-if-not-exists-skips-unknown-regclass-default {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x regclass DEFAULT 'nosuch'::regclass);
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+@sqlstate 42P01
+expect @tursopg error {
+    relation "nosuch" does not exist
+}
+
 # E-98: pg_policies
 @setup t_id_s_policy_p
 test pg-policies {

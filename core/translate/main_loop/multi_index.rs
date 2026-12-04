@@ -487,7 +487,7 @@ pub(super) fn emit_multi_index_scan_loop(
     };
     t_ctx
         .resolver
-        .cache_expr_reg(Cow::Owned(rowid_expr), rowid_reg, false);
+        .cache_expr_reg(Cow::Owned(rowid_expr), rowid_reg);
 
     program.preassign_label_to_next_insn(skip_label);
     Ok(())

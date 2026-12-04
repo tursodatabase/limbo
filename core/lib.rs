@@ -99,7 +99,6 @@ pub use function::MathFunc;
 pub use function::{ExternalFunc, Func, ScalarFunc};
 /// The ENCODE of the built-in date and time types, also used by the PostgreSQL
 /// frontend to check input in `pg_input_is_valid`.
-pub use functions::datetime_input::exec_temporal_encode;
 /// The printf engine backing the SQL printf()/format() functions, also used
 /// by the C API's sqlite3_mprintf/sqlite3_snprintf so both share one
 /// formatting implementation.
@@ -153,10 +152,10 @@ pub use dialect::{
     AccessStatement, AddColumn, AlterColumn, AutomaticIndex, Catalog, CatalogApply, CatalogCmd,
     CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
     CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
-    DependentObject, Dialect, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog, StatementTimes,
-    TableText, TempTriggerOfRenamedTable,
+    DependentObject, Dialect, DialectChecks, DropColumn, DropIndex, DropSchema, DropSequence,
+    DropTable, DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn,
+    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog,
+    StatementTimes, TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
@@ -184,7 +183,10 @@ pub use io::{
 };
 pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 pub use numeric::{
-    decimal::{format_numeric_text, Decimal},
+    decimal::{
+        fit_stored_numeric, format_numeric_text, numeric_arithmetic, numeric_function,
+        stored_numeric_from_text, stored_numeric_text, Decimal, NumericFunction, NumericOperator,
+    },
     double::Double,
     Numeric,
 };
@@ -219,7 +221,8 @@ pub use turso_macros::{
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
 pub use util::{database_path_from_uri, IOExt};
 pub use vdbe::array::{
-    array_contains_all, array_values_from_any, parse_text_array_of_texts, text_array_literal,
+    array_contains_all, array_text, array_values_from_any, parse_text_array_of_texts,
+    text_array_literal,
 };
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};

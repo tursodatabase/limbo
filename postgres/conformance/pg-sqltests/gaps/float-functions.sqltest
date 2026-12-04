@@ -88,23 +88,8 @@ expect @tursopg {
     NaN
 }
 
-# pg_cast has the rows of these casts, but their functions float4_numeric and
-# float8_numeric, which keep 6 and 15 digits, need the numeric type.
-@compat-gap "cast:float4 -> numeric"
-test float-cast-to-numeric-keeps-the-digits-of-its-type {
-    SELECT 0.1::float4::numeric, 312985.12::float4::numeric, (1::float8 / 3::float8)::numeric;
-}
-expect {
-    0.1|312985|0.333333333333333
-}
-expect @tursopg {
-    0.10000000149011612|312985.125|0.3333333333333333
-}
-
 # PostgreSQL gives the columns of a UNION their common type, which is a float8
-# for a float4 and a float8. Core gives the column the type of its first
-# SELECT, so a float4 keeps its digits in the whole column.
-@compat-gap "type:float4"
+# for a float4 and a float8.
 test union-of-a-float4-and-a-float8-is-a-float8 {
     CREATE TABLE m (r float4, d float8);
     INSERT INTO m VALUES (0.1, 0.1);
@@ -112,9 +97,5 @@ test union-of-a-float4-and-a-float8-is-a-float8 {
 }
 expect {
     0.10000000149011612
-    0.1
-}
-expect @tursopg {
-    0.1
     0.1
 }

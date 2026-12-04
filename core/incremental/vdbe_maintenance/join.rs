@@ -400,7 +400,7 @@ fn emit_join_phase(
                 _ => program.emit_column_or_rowid(cursor_ids[pos], physical_column, value_reg),
             }
             let bound = remap_bound_expr(expr, &binding_remap)?;
-            resolver.cache_expr_reg(std::borrow::Cow::Owned(bound), value_reg, false);
+            resolver.cache_expr_reg(std::borrow::Cow::Owned(bound), value_reg);
         }
         for (binding_index, binding) in input.schema.bindings.iter().enumerate() {
             let rowid_reg = program.alloc_register();
@@ -426,7 +426,6 @@ fn emit_join_phase(
                     table: phase_id,
                 }),
                 rowid_reg,
-                false,
             );
         }
     }

@@ -34,14 +34,15 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
     SQLSTATE_RESERVED_NAME, SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
-    check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview, is_tx_exit_stmt,
-    set_transaction_access_mode, unnamed_index_name, unqualified_create_table_name_location,
-    unsupported_alter_enum, FrontendStmt, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
-    PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview,
+    is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode, unnamed_index_name,
+    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, PgCopyFromStmt,
+    PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt, PgGrantTables,
+    PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator, SerialSequence,
+    TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -570,8 +571,10 @@ fn translate_statement<'a>(
         }
         None => (Cow::Borrowed(sql), parse_result),
     };
-    let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
+    // Keep this rewrite last: it writes engine names into the statement, and
+    // only its own parse keeps a long engine name whole.
+    let (sql, parse_result) = name_foreign_key_tables(&pg_conn.conn, sql, parse_result)?;
     let existing_generated = turso_pg_parser::alter_table_add_column_table(&parse_result)
         .and_then(|(schema, table)| {
             relation_lookup_namespaces(&pg_conn.conn, schema.as_deref())
@@ -1643,26 +1646,49 @@ fn name_foreign_key_tables<'a>(
         return Ok((sql, parse_result));
     }
     let created = created_table(conn, &parse_result);
-    let mut sql = sql.into_owned();
-    for table in tables.iter().rev() {
+    // Resolve in source order so the first invalid target is reported first,
+    // then rewrite from right to left so earlier byte offsets stay valid.
+    let mut mangled = Vec::with_capacity(tables.len());
+    for table in &tables {
+        let name = table.name.as_str();
         let namespace = match table.schema.as_deref() {
-            Some(schema) => conn
-                .qualifier(&schema.to_lowercase())
-                .ok_or_else(|| undefined_schema(schema))?,
-            None => foreign_key_table_namespace(conn, &table.name, created.as_ref()).ok_or_else(
-                || {
-                    sqlstate_error(
-                        SQLSTATE_INVALID_SCHEMA_NAME,
-                        "no schema has been selected to create in",
-                        None,
-                    )
-                },
-            )?,
+            Some("pg_catalog") if catalog::is_catalog_relation_name(name) => {
+                catalog_namespace(conn)
+            }
+            Some("pg_catalog") => {
+                return Err(sqlstate_error(
+                    SQLSTATE_UNDEFINED_TABLE,
+                    format!("relation \"pg_catalog.{name}\" does not exist"),
+                    None,
+                ))
+            }
+            Some("information_schema") if is_information_schema_view(name) => {
+                return Err(information_schema_view_error(name))
+            }
+            Some("information_schema") => {
+                return Err(sqlstate_error(
+                    SQLSTATE_UNDEFINED_TABLE,
+                    format!("relation \"information_schema.{name}\" does not exist"),
+                    None,
+                ))
+            }
+            Some(schema) => {
+                // Refuses main and temp, which name databases of the engine.
+                turso_pg_parser::schema_qualifier(schema).map_err(sql_parse_error)?;
+                conn.qualifier(&schema.to_lowercase())
+                    .ok_or_else(|| undefined_schema(schema))?
+            }
+            None => foreign_key_table_namespace(conn, name, created.as_ref())?,
         };
-        sql = turso_pg_parser::name_at(&sql, table.location, &namespace.mangle_name(&table.name))
-            .map_err(sql_parse_error)?;
+        mangled.push((table.location, namespace.mangle_name(&table.name)));
     }
-    let parse_result = turso_pg_parser::parse(&sql).map_err(sql_parse_error)?;
+    let mut sql = sql.into_owned();
+    for (location, engine_name) in mangled.into_iter().rev() {
+        sql = turso_pg_parser::name_at(&sql, location, &engine_name).map_err(sql_parse_error)?;
+    }
+    // An engine name can be longer than PostgreSQL's identifier limit, where
+    // `parse` cuts a name.
+    let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
 }
 
@@ -1735,31 +1761,68 @@ fn created_table(
     Some((conn.qualifier(&schema)?, name))
 }
 
-/// The schema that a foreign key target named without a schema is in: the
-/// first schema of the search path that has a table of that name, counting
-/// the table the statement creates, which PostgreSQL makes before its
-/// foreign keys; or else the first schema of the search path.
+/// The schema that a foreign key target named without a schema is in, as
+/// PostgreSQL finds it: the first schema of `current_schemas` that has a
+/// relation of that name, counting the table the statement creates, which
+/// PostgreSQL makes before its foreign keys. pg_catalog comes first unless
+/// search_path lists it. With no such schema, it is the first schema of the
+/// search path, where CREATE TABLE then finds no table. The relation can be
+/// a view or a sequence, which CREATE TABLE then refuses.
 fn foreign_key_table_namespace(
     conn: &Arc<Connection>,
     name: &str,
     created: Option<&(Qualifier, String)>,
-) -> Option<Qualifier> {
+) -> Result<Qualifier> {
     let schema = conn.current_schema();
-    let candidates: Vec<Qualifier> = conn
-        .search_order()
+    let is_in_main = |namespace: &Qualifier| namespace.database_id() == turso_core::MAIN_DB_ID;
+    for schema_name in current_schemas(conn, true) {
+        match schema_name.as_str() {
+            "pg_catalog" if catalog::is_catalog_relation_name(name) => {
+                return Ok(catalog_namespace(conn))
+            }
+            "information_schema" if is_information_schema_view(name) => {
+                return Err(information_schema_view_error(name))
+            }
+            "pg_catalog" | "information_schema" => continue,
+            _ => {}
+        }
+        let Some(namespace) = conn.qualifier(&schema_name).filter(is_in_main) else {
+            continue;
+        };
+        let is_created = created.is_some_and(|(created_namespace, created_name)| {
+            *created_namespace == namespace && created_name == name
+        });
+        if is_created || schema.relation_kind(namespace.target.id, name).is_some() {
+            return Ok(namespace);
+        }
+    }
+    conn.search_order()
         .into_iter()
-        .filter(|namespace| namespace.database_id() == turso_core::MAIN_DB_ID)
-        .collect();
-    candidates
-        .iter()
-        .find(|namespace| {
-            schema.has_table(namespace.target.id, name)
-                || created.is_some_and(|(created_namespace, created_name)| {
-                    created_namespace == *namespace && created_name == name
-                })
+        .find(is_in_main)
+        .ok_or_else(|| {
+            sqlstate_error(
+                SQLSTATE_UNDEFINED_TABLE,
+                format!("relation \"{name}\" does not exist"),
+                None,
+            )
         })
-        .or_else(|| candidates.first())
-        .cloned()
+}
+
+/// The namespace of the relations of pg_catalog. They are stored in the
+/// main database, together with tables of the engine that a foreign key
+/// must not name.
+fn catalog_namespace(conn: &Connection) -> Qualifier {
+    conn.qualifier("main")
+        .expect("the main database always has a namespace")
+}
+
+/// The error for a foreign key to `name`, a view of information_schema.
+fn information_schema_view_error(name: &str) -> LimboError {
+    sqlstate_error(
+        SQLSTATE_WRONG_OBJECT_TYPE,
+        format!("referenced relation \"{name}\" is not a table"),
+        None,
+    )
 }
 
 /// Whether `stmt` is a CREATE TYPE whose type name no type of the connection

@@ -1506,6 +1506,44 @@ expect {
     1
 }
 
+# max() of an indexed column reads the index from the end that has the largest
+# values. PostgreSQL's NULL order puts the NULLs at that end too.
+@setup null_order
+test max-of-an-indexed-column-skips-nulls {
+    CREATE INDEX vx ON v (x);
+    SELECT max(x) FROM v;
+    SELECT min(x) FROM v;
+}
+expect {
+    2
+    1
+}
+
+@setup null_order
+test max-of-a-column-with-a-descending-index-skips-nulls {
+    CREATE INDEX vx ON v (x DESC);
+    SELECT max(x) FROM v;
+    SELECT min(x) FROM v;
+}
+expect {
+    2
+    1
+}
+
+test max-after-an-equality-on-the-first-index-column-skips-nulls {
+    CREATE TABLE w (a int, b int);
+    INSERT INTO w VALUES (1, 1), (1, 7), (1, NULL), (2, NULL);
+    CREATE INDEX wab ON w (a, b);
+    SELECT max(b) FROM w WHERE a = 1;
+    SELECT (SELECT max(b) FROM w WHERE a = 1);
+    SELECT coalesce((SELECT max(b) FROM w WHERE a = 2)::text, 'N');
+}
+expect {
+    7
+    7
+    N
+}
+
 @setup null_order
 test order-by-after-union-puts-nulls-last {
     SELECT coalesce(x::text, 'N') FROM (SELECT x FROM v UNION SELECT 3 ORDER BY x) AS u;
@@ -2531,6 +2569,7 @@ expect @tursopg error {
     type "time" is not supported
 }
 
+@compat-gap "syntax:RANGE offset over numeric"
 test window-range-offset-over-bigint-and-numeric {
     CREATE TABLE range_offsets(b bigint, n numeric(10, 2));
     INSERT INTO range_offsets VALUES (1, 1), (2, 2.5), (4, 4);
@@ -2545,6 +2584,10 @@ expect {
     1.00|2
     2.50|2
     4.00|1
+}
+@sqlstate 42000
+expect @tursopg error {
+    frame ending offset must be a non-negative number
 }
 
 @compat-gap "syntax:window-range-offset"

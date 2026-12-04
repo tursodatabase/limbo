@@ -1685,7 +1685,7 @@ pub fn insn_to_row(
                         "r[{}]=func(r[{}..{}])",
                         dest,
                         start_reg,
-                        *start_reg as usize + func.arg_count - 1
+                        *start_reg as usize + func.arg_count as usize - 1
                     )
                 },
             ),
@@ -2295,6 +2295,15 @@ pub fn insn_to_row(
                 Value::build_text(""),
                 0,
                 format!("r[{}]=parameter({})", *dest, *index),
+            ),
+            Insn::Param { index, dest } => (
+                "Param",
+                usize::from(*index) as i64,
+                *dest as i64,
+                0,
+                Value::build_text(""),
+                0,
+                format!("r[{}]=caller_parameter({})", *dest, *index),
             ),
             Insn::ZeroOrNull { rg1, rg2, dest } => (
                 "ZeroOrNull",

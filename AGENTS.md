@@ -42,7 +42,12 @@ A release build takes several times longer than a debug build and doubles the si
   of one, make the same change to the other in the same commit.
 - When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
   method to the `Dialect` trait in `core/dialect/`. The default implementation
-  matches SQLite. `PostgresDialect` overrides it.
+  matches SQLite. `PostgresDialect` overrides it. A method that accepts or refuses a
+  statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
+  `bool`. `DialectChecks` has no defaults, so each dialect decides each check.
+  `scripts/lint/run.sh` refuses a default in `DialectChecks` and a `Dialect` default
+  that only returns `Ok(())`. It cannot see a check written as a `bool`. The role and
+  privilege methods of `Dialect` are older and still have defaults; do not copy them.
 - Put PostgreSQL code in `postgres/`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).

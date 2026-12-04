@@ -1081,6 +1081,29 @@ impl WriteBaseline {
     }
 }
 
+/// The registers of a program that runs a subprogram, which the program lends
+/// to the subprogram for one step. A NEW or OLD column of a trigger, and a key
+/// of a foreign key action, is a register of the caller. The Param opcode of
+/// the subprogram reads it here, so the subprogram gets no copy of it.
+#[derive(Debug)]
+pub(crate) struct CallerRegisters {
+    registers: registers::Registers,
+    /// For each parameter of the subprogram, the caller register that holds
+    /// its value.
+    param_registers: crate::sync::Arc<[usize]>,
+}
+
+impl CallerRegisters {
+    /// The value of parameter `index` of the subprogram.
+    fn parameter(&self, index: NonZero<usize>) -> Value {
+        let register = *self
+            .param_registers
+            .get(index.get() - 1)
+            .expect("the caller gives a register for each parameter of a subprogram");
+        self.registers[register].get_value().clone()
+    }
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
@@ -1126,6 +1149,9 @@ pub struct ProgramState {
     pub(crate) index_methods_finalized: bool,
     cursor_seqs: Vec<i64>,
     registers: registers::Registers,
+    /// The registers of the program that runs this program as a subprogram,
+    /// while the caller lends them for one step. None at all other times.
+    caller: Option<CallerRegisters>,
     /// Trace state: register snapshot for diffing.
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
@@ -1340,6 +1366,7 @@ impl ProgramState {
             index_methods_finalized: false,
             cursor_seqs,
             registers,
+            caller: None,
             pre_op_registers: None,
             result_row: None,
             last_compare: None,
@@ -1454,6 +1481,32 @@ impl ProgramState {
         Ok(())
     }
 
+    /// Lends `registers`, the registers of the program that runs this program
+    /// as a subprogram, to this program for one step. `param_registers` has
+    /// the caller register of each parameter of this program.
+    pub(crate) fn lend_caller_registers(
+        &mut self,
+        registers: registers::Registers,
+        param_registers: crate::sync::Arc<[usize]>,
+    ) {
+        turso_assert!(
+            self.caller.is_none(),
+            "a subprogram already holds the registers of its caller"
+        );
+        self.caller = Some(CallerRegisters {
+            registers,
+            param_registers,
+        });
+    }
+
+    /// Gives back the registers that [Self::lend_caller_registers] lent.
+    pub(crate) fn take_caller_registers(&mut self) -> registers::Registers {
+        self.caller
+            .take()
+            .expect("the caller lent its registers for this step")
+            .registers
+    }
+
     pub fn clear_bindings(&mut self) {
         self.parameters.clear();
     }
@@ -1477,6 +1530,10 @@ impl ProgramState {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
             "resetting a statement still counted as an active reader"
+        );
+        turso_assert!(
+            self.caller.is_none(),
+            "resetting a subprogram that holds the registers of its caller"
         );
         self.io_completions = None;
         self.extension_state = crate::native_ext::ExtensionState::None;
@@ -3950,7 +4007,7 @@ impl Program {
         // was already ended by op_program; calling end again would pop the wrong
         // entry from the executing_triggers stack.
         if self.is_trigger_subprogram() && state.execution_state.is_running() {
-            connection.end_trigger_execution();
+            connection.executing_triggers.pop();
         }
         // Roll back any in-flight autonomous sequence inner-tx and restore
         // the connection's `mv_tx` slot to the saved outer tx BEFORE the

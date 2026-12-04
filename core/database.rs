@@ -1934,7 +1934,7 @@ impl Database {
                         &mut state.make_from_btree_state,
                         pager,
                         &syms,
-                        dialect.as_ref(),
+                        &dialect,
                         conn.experimental_custom_types_enabled(),
                     );
 
@@ -3118,8 +3118,8 @@ impl Database {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
-            compiling_triggers: RwLock::new(Vec::new()),
-            executing_triggers: RwLock::new(Vec::new()),
+            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
+            executing_triggers: crate::connection::TriggerStack::new("execution"),
             encryption_key,
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(TempStore::Default),

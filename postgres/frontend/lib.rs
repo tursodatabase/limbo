@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod acl;
 mod auth_functions;
 mod auth_members;
@@ -5,6 +7,7 @@ mod cast_planning;
 mod casts;
 mod catalog;
 mod catalog_table;
+mod catalog_writer;
 mod classes;
 mod copy;
 mod deparse;
@@ -26,7 +29,8 @@ mod session;
 mod settings;
 mod statement;
 mod text;
-mod unique_index;
+mod text_functions;
+mod typing;
 mod unnest;
 
 pub use catalog::PostgresDialect;

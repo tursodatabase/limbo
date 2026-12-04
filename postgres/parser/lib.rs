@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
@@ -7,6 +9,7 @@ mod identifier_list;
 mod names;
 mod policy_condition;
 pub mod prepared;
+pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;

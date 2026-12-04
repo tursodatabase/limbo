@@ -367,6 +367,50 @@ impl StorageStatsRead {
     }
 }
 
+/// A stack of triggers. A connection has one stack for the triggers that it
+/// compiles and one for the triggers that it executes.
+pub struct TriggerStack {
+    /// "compilation" or "execution", for the debug logs.
+    kind: &'static str,
+    triggers: RwLock<Vec<Arc<Trigger>>>,
+}
+
+impl TriggerStack {
+    pub(crate) fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            triggers: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// True if `trigger` is on the stack.
+    pub(crate) fn contains(&self, trigger: &Arc<Trigger>) -> bool {
+        self.triggers.read().iter().any(|t| Arc::ptr_eq(t, trigger))
+    }
+
+    pub(crate) fn push(&self, trigger: Arc<Trigger>) {
+        tracing::debug!("Starting trigger {}: {}", self.kind, trigger.name);
+        self.triggers.write().push(trigger);
+    }
+
+    pub(crate) fn pop(&self) {
+        let trigger = self.triggers.write().pop();
+        tracing::debug!(
+            "Ending trigger {}: {:?}",
+            self.kind,
+            trigger.as_ref().map(|t| &t.name)
+        );
+    }
+
+    pub fn len(&self) -> usize {
+        self.triggers.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.triggers.read().is_empty()
+    }
+}
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, call
@@ -511,10 +555,10 @@ pub struct Connection {
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
     pub(super) nestedness: AtomicI32,
     /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
-    pub(super) compiling_triggers: RwLock<Vec<Arc<Trigger>>>,
+    pub(super) compiling_triggers: TriggerStack,
     /// Stack of currently executing triggers to prevent recursive trigger execution
     /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
-    pub executing_triggers: RwLock<Vec<Arc<Trigger>>>,
+    pub executing_triggers: TriggerStack,
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(super) sync_mode: AtomicSyncMode,
     pub(super) temp_store: AtomicTempStore,
@@ -975,53 +1019,6 @@ impl Connection {
     /// ends nested program execution
     pub fn end_nested(&self) {
         self.nestedness.fetch_add(-1, Ordering::SeqCst);
-    }
-
-    /// Check if a specific trigger is currently compiling (for recursive trigger prevention)
-    pub fn trigger_is_compiling(&self, trigger: &Arc<Trigger>) -> bool {
-        let compiling = self.compiling_triggers.read();
-        if let Some(trigger) = compiling.iter().find(|t| Arc::ptr_eq(t, trigger)) {
-            tracing::debug!("Trigger is already compiling: {}", trigger.name);
-            return true;
-        }
-        false
-    }
-
-    pub fn start_trigger_compilation(&self, trigger: Arc<Trigger>) {
-        tracing::debug!("Starting trigger compilation: {}", trigger.name);
-        self.compiling_triggers.write().push(trigger);
-    }
-
-    pub fn end_trigger_compilation(&self) {
-        tracing::debug!(
-            "Ending trigger compilation: {:?}",
-            self.compiling_triggers.read().last().map(|t| &t.name)
-        );
-        self.compiling_triggers.write().pop();
-    }
-
-    /// Check if a specific trigger is currently executing (for recursive trigger prevention)
-    pub fn is_trigger_executing(&self, trigger: &Arc<Trigger>) -> bool {
-        let executing = self.executing_triggers.read();
-        if let Some(active_trigger) = executing.iter().find(|t| Arc::ptr_eq(t, trigger)) {
-            tracing::debug!("Trigger is already executing: {}", trigger.name);
-            debug_assert!(Arc::ptr_eq(active_trigger, trigger));
-            return true;
-        }
-        false
-    }
-
-    pub fn start_trigger_execution(&self, trigger: Arc<Trigger>) {
-        tracing::debug!("Starting trigger execution: {}", trigger.name);
-        self.executing_triggers.write().push(trigger);
-    }
-
-    pub fn end_trigger_execution(&self) {
-        tracing::debug!(
-            "Ending trigger execution: {:?}",
-            self.executing_triggers.read().last().map(|t| &t.name)
-        );
-        self.executing_triggers.write().pop();
     }
 
     fn should_retry_cross_process_schema_lookup(
@@ -2850,7 +2847,7 @@ impl Connection {
 
             // The schema already holds every stored type.
             match schema.populate_types_views_then_indices(
-                self.dialect().as_ref(),
+                &self.dialect(),
                 &syms,
                 &[],
                 unbuilt,
@@ -3486,30 +3483,6 @@ impl Connection {
                 f(&schema)
             }
         }
-    }
-
-    /// Each type of the main database as `(name, is built-in, kind of value
-    /// it is declared to read as, kind of value its DECODE gives)`, with the
-    /// kinds in their debug form.
-    #[cfg(feature = "test_helper")]
-    pub fn type_read_kinds(&self) -> std::vec::Vec<(String, bool, String, String)> {
-        let syms = self.syms.read();
-        self.with_schema(MAIN_DB_ID, |schema| {
-            schema
-                .type_registry
-                .iter()
-                .map(|(name, type_def)| {
-                    let decoded =
-                        crate::translate::expr::expr_type::value_type(type_def, schema, &syms);
-                    (
-                        name.clone(),
-                        type_def.is_builtin,
-                        format!("{:?}", Some(type_def.value_type())),
-                        format!("{decoded:?}"),
-                    )
-                })
-                .collect()
-        })
     }
 
     /// Clone the shared schema for `database_id`, bypassing the connection-local cache.

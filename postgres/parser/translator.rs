@@ -128,10 +128,7 @@ impl PostgreSQLTranslator {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
         let is_information_schema_view = range_var.schemaname == "information_schema"
-            && matches!(
-                range_var.relname.as_str(),
-                "schemata" | "tables" | "columns"
-            );
+            && is_information_schema_view(&range_var.relname);
         let mapped_name = if is_information_schema_view {
             format!("pg_information_schema_{}", range_var.relname)
         } else {
@@ -367,6 +364,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 }),
                 offset: None,
             }),
@@ -1036,6 +1034,7 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 
@@ -1720,14 +1719,7 @@ impl PostgreSQLTranslator {
                 _ => None,
             };
 
-            let nulls = match pg_query::protobuf::SortByNulls::try_from(elem.nulls_ordering) {
-                Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => {
-                    Some(ast::NullsOrder::First)
-                }
-                Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
-                _ => None,
-            };
-
+            let nulls = Self::translate_nulls_order(elem.nulls_ordering, order);
             columns.push(ast::SortedColumn { expr, order, nulls });
         }
 
@@ -3092,6 +3084,7 @@ impl PostgreSQLTranslator {
                     filter_clause: None,
                     over_clause: None,
                 },
+                schema_expr: Default::default(),
             };
             let cast = ast::Expr::Cast {
                 expr: Box::new(call),
@@ -3342,9 +3335,11 @@ impl PostgreSQLTranslator {
                 let root = Box::new(ast::Expr::Literal(ast::Literal::String("'$'".into())));
                 let extract = |operator| ast::Expr::Binary(field.clone(), operator, root.clone());
                 let reads_json_text = is_json
-                    || cast_type
-                        .as_ref()
-                        .is_some_and(|t| t.name.eq_ignore_ascii_case("text"));
+                    || cast_type.as_ref().is_some_and(|t| {
+                        ["text", "varchar", "bpchar"]
+                            .iter()
+                            .any(|name| t.name.eq_ignore_ascii_case(name))
+                    });
                 let value = if reads_json_text {
                     let mut when_then_pairs = vec![(
                         Box::new(ast::Expr::Literal(ast::Literal::String("'null'".into()))),
@@ -3737,7 +3732,7 @@ impl PostgreSQLTranslator {
                     .type_name
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
-                if !pg_type_name.typmods.is_empty() {
+                if !pg_type_name.typmods.is_empty() && !takes_modifier_in_cast(pg_type_name) {
                     let error = ParseError::not_supported("a type modifier in a cast");
                     let hint = match extract_type_name_from_typename(pg_type_name)
                         .ok()
@@ -3755,7 +3750,13 @@ impl PostgreSQLTranslator {
                 if extract_type_name_from_typename(pg_type_name)?.eq_ignore_ascii_case("int8") {
                     expr = Box::new(int8_cast_operand(arg, *expr));
                 }
-                let type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let mut type_name = pg_type_name_to_ast_type(pg_type_name)?;
+                let modifiers = type_name_integer_typmods(pg_type_name)?;
+                let params =
+                    map_pg_type(&extract_type_name_from_typename(pg_type_name)?, &modifiers)
+                        .map(|mapping| mapping.type_params)
+                        .unwrap_or_default();
+                type_name.size = type_size_of_modifiers(&params);
                 Ok(ast::Expr::Cast {
                     expr,
                     type_name: Some(type_name),
@@ -3800,7 +3801,7 @@ impl PostgreSQLTranslator {
                     .expect("a ROW constructor has at least two values"))
             }
             Some(pg_query::protobuf::node::Node::ParamRef(param_ref)) => {
-                // $1, $2, etc. — translate to Variable("$N")
+                // $1, $2, etc. — translate to Parameter("$N")
                 let index =
                     std::num::NonZeroU32::new(param_ref.number as u32).ok_or_else(|| {
                         ParseError::sqlstate(
@@ -3809,7 +3810,7 @@ impl PostgreSQLTranslator {
                         )
                     })?;
 
-                Ok(ast::Expr::Variable(ast::Variable::indexed(index)))
+                Ok(ast::Expr::Parameter(ast::Parameter::indexed(index)))
             }
             Some(pg_query::protobuf::node::Node::BooleanTest(bt)) => {
                 use pg_query::protobuf::BoolTestType;
@@ -3863,6 +3864,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             Some(pg_query::protobuf::node::Node::MinMaxExpr(minmax)) => {
@@ -3887,6 +3889,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             Some(pg_query::protobuf::node::Node::SqlvalueFunction(svf)) => {
@@ -3976,6 +3979,7 @@ impl PostgreSQLTranslator {
                             filter_clause: None,
                             over_clause: None,
                         },
+                        schema_expr: Default::default(),
                     }),
                     Ok(SqlValueFunctionOp::SvfopCurrentCatalog) => Ok(ast::Expr::FunctionCall {
                         name: exact_name("current_database"),
@@ -3987,6 +3991,7 @@ impl PostgreSQLTranslator {
                             filter_clause: None,
                             over_clause: None,
                         },
+                        schema_expr: Default::default(),
                     }),
                     _ => Err(ParseError::sqlstate(
                         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -4016,6 +4021,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             Some(pg_query::protobuf::node::Node::AIndirection(indirection)) => {
@@ -4058,6 +4064,7 @@ impl PostgreSQLTranslator {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 };
                             } else {
                                 // Subscript: expr[index] → array_element(expr, index)
@@ -4075,6 +4082,7 @@ impl PostgreSQLTranslator {
                                         filter_clause: None,
                                         over_clause: None,
                                     },
+                                    schema_expr: Default::default(),
                                 };
                             }
                         }
@@ -4140,7 +4148,19 @@ impl PostgreSQLTranslator {
                 pg_query::protobuf::a_const::Val::Fval(f) => {
                     let text =
                         non_decimal_literal_as_decimal(&f.fval).unwrap_or_else(|| f.fval.clone());
-                    Ok(ast::Expr::Literal(ast::Literal::Numeric(text)))
+                    if text.parse::<i64>().is_ok() {
+                        return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
+                    }
+                    Ok(ast::Expr::Cast {
+                        expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
+                            "'{text}'"
+                        )))),
+                        type_name: Some(ast::Type {
+                            name: "numeric".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
                 }
                 pg_query::protobuf::a_const::Val::Boolval(b) => Ok(ast::Expr::Cast {
                     expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
@@ -4239,6 +4259,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 })
             }
             AExprKind::AexprSimilar => {
@@ -4520,6 +4541,11 @@ impl PostgreSQLTranslator {
                 };
                 return Ok(ast::Expr::Binary(lhs, ast::Operator::ArrayContains, rhs));
             }
+            "&&" if self.generation_expression_table.borrow().is_none()
+                && !self.translating_index.get() =>
+            {
+                return Ok(ast::Expr::Binary(left, ast::Operator::ArrayOverlap, right));
+            }
             "@>" | "<@" | "&&" => {
                 let (func_name, args) = match op_name {
                     "@>" => ("array_contains_all", vec![left, right]),
@@ -4537,6 +4563,7 @@ impl PostgreSQLTranslator {
                         filter_clause: None,
                         over_clause: None,
                     },
+                    schema_expr: Default::default(),
                 });
             }
             _ => {
@@ -4603,6 +4630,7 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         })
     }
     fn translate_in_expr(
@@ -4724,6 +4752,7 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         Ok(if not {
             ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
@@ -4768,14 +4797,7 @@ impl PostgreSQLTranslator {
                 "Missing right expression for LIKE operator".to_string(),
             ));
         };
-        let fold_case = |expr: ast::Expr| {
-            if ignore_case {
-                function_call("lower", vec![expr])
-            } else {
-                expr
-            }
-        };
-        let lhs = fold_case(self.translate_operand(lexpr)?);
+        let lhs = self.translate_operand(lexpr)?;
 
         // The dialect chooses the function that runs `~~` for the types of the
         // operands: SQLite's own LIKE ignores case and has no default escape
@@ -4789,7 +4811,14 @@ impl PostgreSQLTranslator {
                 "CREATE INDEX does not support LIKE with ESCAPE".to_string(),
             ));
         }
-        let rhs = fold_case(rhs);
+        if ignore_case {
+            let call = function_call("~~*", vec![lhs, rhs]);
+            return Ok(if not {
+                ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
+            } else {
+                call
+            });
+        }
         Ok(ast::Expr::Like {
             lhs: Box::new(lhs),
             not,
@@ -4912,6 +4941,7 @@ impl PostgreSQLTranslator {
             return Ok(ast::Expr::FunctionCallStar {
                 name: exact_name(func_name),
                 filter_over,
+                schema_expr: Default::default(),
             });
         }
 
@@ -5039,6 +5069,30 @@ impl PostgreSQLTranslator {
             (translated_order, vec![])
         };
 
+        let args = if func_call.agg_within_group
+            && ["percentile_cont", "percentile_disc"]
+                .iter()
+                .any(|name| func_name.eq_ignore_ascii_case(name))
+        {
+            args.into_iter()
+                .map(|fraction| {
+                    if matches!(*fraction, ast::Expr::Array { .. }) {
+                        return fraction;
+                    }
+                    Box::new(ast::Expr::Cast {
+                        expr: fraction,
+                        type_name: Some(ast::Type {
+                            name: "float8".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    })
+                })
+                .collect()
+        } else {
+            args
+        };
+
         Ok(ast::Expr::FunctionCall {
             name: exact_name(func_name),
             distinctness,
@@ -5046,6 +5100,7 @@ impl PostgreSQLTranslator {
             order_by,
             within_group,
             filter_over,
+            schema_expr: Default::default(),
         })
     }
 
@@ -5446,6 +5501,7 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
 
         ast::Expr::Subquery(Box::new(ast::Select {
@@ -5662,6 +5718,14 @@ impl PostgreSQLTranslator {
             }
             _ => {}
         }
+        let value = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ast::Type {
+                name: "bigint".to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        };
         let checked_value = function_call(
             "pg_limit_value",
             vec![
@@ -5997,20 +6061,7 @@ impl PostgreSQLTranslator {
                         _ => None, // Default or undefined
                     };
 
-                    let nulls =
-                        match pg_query::protobuf::SortByNulls::try_from(sort_by.sortby_nulls) {
-                            Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => {
-                                Some(ast::NullsOrder::First)
-                            }
-                            Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => {
-                                Some(ast::NullsOrder::Last)
-                            }
-                            _ => match order {
-                                Some(ast::SortOrder::Desc) => Some(ast::NullsOrder::First),
-                                _ => Some(ast::NullsOrder::Last),
-                            },
-                        };
-
+                    let nulls = Self::translate_nulls_order(sort_by.sortby_nulls, order);
                     sorted_columns.push(ast::SortedColumn { expr, order, nulls });
                 }
                 _ => {
@@ -6022,6 +6073,26 @@ impl PostgreSQLTranslator {
             }
         }
         Ok(sorted_columns)
+    }
+
+    /// The NULL order of a sort key. A key written without NULLS FIRST or NULLS LAST gets
+    /// PostgreSQL's default: NULLs last for ASC and first for DESC.
+    fn translate_nulls_order(nulls: i32, order: Option<ast::SortOrder>) -> Option<ast::NullsOrder> {
+        match pg_query::protobuf::SortByNulls::try_from(nulls) {
+            Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => Some(ast::NullsOrder::First),
+            Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
+            _ => Some(Self::postgres_default_nulls_order(
+                order.unwrap_or(ast::SortOrder::Asc),
+            )),
+        }
+    }
+
+    /// Where PostgreSQL puts the NULLs of an index column that names no NULL order.
+    pub fn postgres_default_nulls_order(order: ast::SortOrder) -> ast::NullsOrder {
+        match order {
+            ast::SortOrder::Asc => ast::NullsOrder::Last,
+            ast::SortOrder::Desc => ast::NullsOrder::First,
+        }
     }
 
     fn translate_bool_expr(
@@ -6480,6 +6551,7 @@ fn row_number() -> ast::Expr {
                 frame_clause: None,
             }))),
         },
+        schema_expr: Default::default(),
     })
 }
 
@@ -7058,6 +7130,31 @@ pub fn is_catalog_table_name(name: &str) -> bool {
     )
 }
 
+/// Whether `name` is a view of information_schema that tursopg has.
+///
+/// FIXME(pg-catalog): This hand-codes the information_schema views that
+/// tursopg implements. A lookup of the name in pg_class, in the
+/// information_schema namespace, would replace it.
+pub fn is_information_schema_view(name: &str) -> bool {
+    matches!(name, "schemata" | "tables" | "columns")
+}
+
+/// Whether `name` is a table or view of pg_catalog: a catalog table name
+/// that is not a table function. `name` is compared as PostgreSQL compares
+/// names, with its case, so the quoted name "PG_CLASS" is not pg_class.
+///
+/// FIXME(pg-catalog): This hand-codes which names are relations of
+/// pg_catalog, from the names that a FROM clause reads from the main
+/// database. A lookup of the name in pg_class, in the pg_catalog
+/// namespace, would replace it.
+pub fn is_catalog_relation_name(name: &str) -> bool {
+    // Every catalog name is in lowercase.
+    !name.bytes().any(|byte| byte.is_ascii_uppercase())
+        && is_catalog_table_name(name)
+        && !POSTGRES_TABLE_FUNCTIONS.contains(&name)
+        && rewritten_function(name).is_none()
+}
+
 /// Whether the catalog relation `name` is a view in PostgreSQL. PostgreSQL
 /// rejects DML on these views because they do not read a single table, and
 /// it does so before it checks privileges.
@@ -7529,7 +7626,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// built-in Turso type exists, otherwise returns the base SQLite type.
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. It also maps numeric without a precision to REAL and char without a length to TEXT, where pg_type keeps numeric and makes char a bpchar of length 1. A pg_type lookup replaces this.
+// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || pg_type.starts_with('_') {
@@ -7567,17 +7664,22 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "JSONB" => "jsonb".into(),
 
         // Parametric types — return base name + params separately
-        "VARCHAR" | "CHAR" => {
+        "VARCHAR" | "BPCHAR" | "CHAR" => {
+            let name = if pg_type.eq_ignore_ascii_case("varchar") {
+                "varchar"
+            } else {
+                "bpchar"
+            };
             return match params.first() {
-                Some(_) => Some(PgTypeMapping::with_params("varchar", params.to_vec())),
-                None => Some(PgTypeMapping::scalar("TEXT")),
+                Some(_) => Some(PgTypeMapping::with_params(name, params.to_vec())),
+                None => Some(PgTypeMapping::scalar(name)),
             };
         }
         "NUMERIC" | "DECIMAL" => {
             return match params {
                 [p, s] => Some(PgTypeMapping::with_params("numeric", vec![*p, *s])),
                 [p] => Some(PgTypeMapping::with_params("numeric", vec![*p, 0])),
-                _ => Some(PgTypeMapping::scalar("REAL")),
+                _ => Some(PgTypeMapping::scalar("numeric")),
             };
         }
 
@@ -7588,7 +7690,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         // Base types (no Turso custom type needed)
         "REAL" | "FLOAT4" => "float4".into(),
         "DOUBLE PRECISION" | "FLOAT8" => "float8".into(),
-        "TEXT" | "BPCHAR" => "TEXT".into(),
+        "TEXT" => "TEXT".into(),
         "BLOB" => "BLOB".into(),
 
         // Network types → custom types for proper PG wire OIDs
@@ -7808,6 +7910,7 @@ fn role_function(name: &str) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -8016,6 +8119,7 @@ fn json_type(args: Vec<Box<ast::Expr>>) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -8049,6 +8153,7 @@ fn json_type_or_raise(
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         })),
         when_then_pairs: std::iter::once((expected_type, Box::new(value)))
             .chain(
@@ -8215,7 +8320,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar and inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8232,17 +8337,19 @@ fn pg_type_name_to_ast_type(
         ("REAL" | "FLOAT4", false) => "float4",
         ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
         ("TEXT", false) => "text",
-        ("UUID", false) => "uuid",
+        ("UUID", _) => "uuid",
+        ("MACADDR", false) => "macaddr",
+        ("MACADDR8", false) => "macaddr8",
+        ("INET", false) => "inet",
+        ("CIDR", false) => "cidr",
         ("OID", false) => "oid",
         ("NAME", _) => "name",
         ("REGCLASS", false) => "regclass",
         ("REGTYPE", false) => "regtype",
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
-        (
-            "REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "NUMERIC" | "DECIMAL" | "MONEY",
-            _,
-        ) => "REAL",
+        ("NUMERIC" | "DECIMAL", _) => "numeric",
+        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -8260,11 +8367,9 @@ fn pg_type_name_to_ast_type(
         ("JSON", _) => "json",
         ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
-        (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "UUID" | "INET" | "XML" | "CIDR" | "MACADDR"
-            | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
-            _,
-        ) => "TEXT",
+        ("VARCHAR", _) => "varchar",
+        ("CHAR" | "BPCHAR", _) => "bpchar",
+        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
         ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
         _ => &pg_type,
@@ -8301,7 +8406,8 @@ fn supported_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<Strin
 }
 
 /// Refuses the date and time types that tursopg does not support, and arrays
-/// of every date and time type. `_name` is PostgreSQL's name for the array of
+/// of every date and time type and of numeric, whose elements core cannot
+/// order. `_name` is PostgreSQL's name for the array of
 /// `name`. The names are compared without regard to case, so a quoted `"DATE"`
 /// is refused too, although PostgreSQL would not find a type of that name.
 fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), ParseError> {
@@ -8320,8 +8426,13 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
         None => (name, array_dimensions > 0),
     };
     let element = element.to_ascii_lowercase();
-    let is_supported = !DATETIME_TYPES.contains(&element.as_str())
-        || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()));
+    let is_supported = match element.as_str() {
+        "numeric" | "decimal" => !is_array,
+        _ => {
+            !DATETIME_TYPES.contains(&element.as_str())
+                || (!is_array && SUPPORTED_DATETIME_TYPES.contains(&element.as_str()))
+        }
+    };
     if is_supported {
         return Ok(());
     }
@@ -8501,12 +8612,20 @@ fn extract_type_name(col_def: &pg_query::protobuf::ColumnDef) -> Result<String, 
 fn extract_integer_typmods(
     col_def: &pg_query::protobuf::ColumnDef,
 ) -> Result<Vec<i64>, ParseError> {
+    match &col_def.type_name {
+        Some(type_name) => type_name_integer_typmods(type_name),
+        None => Ok(vec![]),
+    }
+}
+
+/// The integer type modifiers written after a type name, such as `[10, 2]`
+/// for `numeric(10, 2)`.
+fn type_name_integer_typmods(
+    type_name: &pg_query::protobuf::TypeName,
+) -> Result<Vec<i64>, ParseError> {
     use pg_query::protobuf::a_const::Val;
     use pg_query::protobuf::node::Node;
 
-    let Some(type_name) = &col_def.type_name else {
-        return Ok(vec![]);
-    };
     type_name
         .typmods
         .iter()
@@ -8519,6 +8638,37 @@ fn extract_integer_typmods(
             _ => Err(ParseError::not_supported("non-integer type modifier")),
         })
         .collect()
+}
+
+/// Whether a CAST to this type may write a type modifier: the types whose
+/// COERCE, or whose CAST conversion, takes the length or the digits.
+fn takes_modifier_in_cast(type_name: &pg_query::protobuf::TypeName) -> bool {
+    type_name.array_bounds.is_empty()
+        && extract_type_name_from_typename(type_name)
+            .ok()
+            .is_some_and(|name| {
+                ["varchar", "bpchar", "numeric"]
+                    .iter()
+                    .any(|takes| name.eq_ignore_ascii_case(takes))
+            })
+}
+
+/// The size that a type is written with: `varchar(5)` is `(5)` and
+/// `numeric(10)` is `(10, 0)`, as a column of the type has it.
+fn type_size_of_modifiers(modifiers: &[i64]) -> Option<ast::TypeSize> {
+    let number = |value: i64| {
+        let literal = ast::Expr::Literal(ast::Literal::Numeric(value.unsigned_abs().to_string()));
+        Box::new(if value < 0 {
+            ast::Expr::Unary(ast::UnaryOperator::Negative, Box::new(literal))
+        } else {
+            literal
+        })
+    };
+    match modifiers {
+        [] => None,
+        [length] => Some(ast::TypeSize::MaxSize(number(*length))),
+        [precision, scale, ..] => Some(ast::TypeSize::TypeSize(number(*precision), number(*scale))),
+    }
 }
 
 fn map_column_type(pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
@@ -10689,6 +10839,7 @@ fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -11528,7 +11679,7 @@ mod tests {
             map_pg_type("VARCHAR", &[100]),
             Some(PgTypeMapping::with_params("varchar", vec![100]))
         );
-        assert_eq!(map_pg_type("VARCHAR", no_params), Some(s("TEXT")));
+        assert_eq!(map_pg_type("VARCHAR", no_params), Some(s("varchar")));
         assert_eq!(
             map_pg_type("NUMERIC", &[10, 2]),
             Some(PgTypeMapping::with_params("numeric", vec![10, 2]))
@@ -11537,7 +11688,7 @@ mod tests {
             map_pg_type("NUMERIC", &[10]),
             Some(PgTypeMapping::with_params("numeric", vec![10, 0]))
         );
-        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("REAL")));
+        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("numeric")));
 
         // Network types → custom types
         assert_eq!(map_pg_type("CIDR", no_params), Some(s("cidr")));
@@ -11550,7 +11701,7 @@ mod tests {
         assert_eq!(map_pg_type("TEXT[][]", no_params), Some(a("TEXT", 2)));
         assert_eq!(map_pg_type("BOOLEAN[]", no_params), Some(a("boolean", 1)));
         assert_eq!(map_pg_type("BIGINT[]", no_params), Some(a("bigint", 1)));
-        assert_eq!(map_pg_type("VARCHAR[]", no_params), Some(a("TEXT", 1)));
+        assert_eq!(map_pg_type("VARCHAR[]", no_params), Some(a("varchar", 1)));
         // PG internal array notation
         assert_eq!(map_pg_type("_int4", no_params), Some(a("int4", 1)));
         assert_eq!(map_pg_type("_text", no_params), Some(a("TEXT", 1)));
@@ -11975,12 +12126,16 @@ mod tests {
                     panic!("Expected expression result column");
                 }
 
-                // Check float literal
+                // A decimal literal is a numeric, as in PostgreSQL
                 if let ast::ResultColumn::Expr(expr, _) = &columns[2] {
-                    if let ast::Expr::Literal(ast::Literal::Numeric(n)) = &**expr {
-                        assert_eq!(n, "3.14");
+                    if let ast::Expr::Cast { expr, type_name } = &**expr {
+                        assert!(matches!(
+                            &**expr,
+                            ast::Expr::Literal(ast::Literal::String(s)) if s == "'3.14'"
+                        ));
+                        assert_eq!(type_name.as_ref().unwrap().name, "numeric");
                     } else {
-                        panic!("Expected numeric literal");
+                        panic!("Expected a cast to numeric");
                     }
                 } else {
                     panic!("Expected expression result column");
@@ -12204,23 +12359,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ilike_translation_folds_case_of_both_sides() {
+    fn test_ilike_translation_calls_the_operator() {
         let where_expr = where_clause_of("SELECT * FROM users WHERE name ILIKE 'John%'");
-        let ast::Expr::Like {
-            lhs,
-            op: ast::LikeOperator::Like,
-            rhs,
-            ..
-        } = &where_expr
-        else {
-            panic!("Expected LIKE expression but got: {where_expr:?}");
-        };
-        for side in [lhs, rhs] {
-            assert!(
-                matches!(&**side, ast::Expr::FunctionCall { name, .. } if name.as_str() == "lower"),
-                "Expected lower() call but got: {side:?}"
-            );
-        }
+        assert!(
+            matches!(&where_expr, ast::Expr::FunctionCall { name, args, .. } if name.as_str() == "~~*" && args.len() == 2),
+            "Expected a call of ~~* but got: {where_expr:?}"
+        );
     }
 
     #[test]
@@ -13493,7 +13637,7 @@ mod tests {
         assert_eq!(name.as_str(), "array_contains");
         assert_eq!(args.len(), 2);
         assert!(
-            matches!(&*args[0], ast::Expr::Variable(_)),
+            matches!(&*args[0], ast::Expr::Parameter(_)),
             "array argument must come first, got: {:?}",
             args[0]
         );
@@ -13592,11 +13736,10 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let wc = where_clause.as_ref().expect("Expected WHERE clause");
-                if let ast::Expr::FunctionCall { name, .. } = &**wc {
-                    assert_eq!(name.as_str(), "array_overlap");
-                } else {
-                    panic!("Expected FunctionCall for &&, got: {wc:?}");
-                }
+                assert!(
+                    matches!(&**wc, ast::Expr::Binary(_, ast::Operator::ArrayOverlap, _)),
+                    "Expected the operator for &&, got: {wc:?}"
+                );
             } else {
                 panic!("Expected Select variant");
             }
@@ -13791,6 +13934,51 @@ mod tests {
             }
         } else {
             panic!("Expected Select statement");
+        }
+    }
+
+    #[test]
+    fn test_create_index_nulls_ordering() {
+        let translator = PostgreSQLTranslator::new();
+
+        let cases = [
+            ("CREATE INDEX i ON t (a)", Some(ast::NullsOrder::Last)),
+            (
+                "CREATE INDEX i ON t (a NULLS FIRST)",
+                Some(ast::NullsOrder::First),
+            ),
+            (
+                "CREATE INDEX i ON t (a NULLS LAST)",
+                Some(ast::NullsOrder::Last),
+            ),
+            ("CREATE INDEX i ON t (a ASC)", Some(ast::NullsOrder::Last)),
+            (
+                "CREATE INDEX i ON t (a ASC NULLS FIRST)",
+                Some(ast::NullsOrder::First),
+            ),
+            (
+                "CREATE INDEX i ON t (a ASC NULLS LAST)",
+                Some(ast::NullsOrder::Last),
+            ),
+            ("CREATE INDEX i ON t (a DESC)", Some(ast::NullsOrder::First)),
+            (
+                "CREATE INDEX i ON t (a DESC NULLS FIRST)",
+                Some(ast::NullsOrder::First),
+            ),
+            (
+                "CREATE INDEX i ON t (a DESC NULLS LAST)",
+                Some(ast::NullsOrder::Last),
+            ),
+        ];
+
+        for (sql, expected_nulls) in cases {
+            let parsed = crate::parse(sql).unwrap();
+            let translated = translator.translate(&parsed).unwrap();
+            let ast::Stmt::CreateIndex { columns, .. } = translated else {
+                panic!("expected CREATE INDEX statement for {sql}");
+            };
+            assert_eq!(columns.len(), 1, "for {sql}");
+            assert_eq!(columns[0].nulls, expected_nulls, "for {sql}");
         }
     }
 
@@ -14699,7 +14887,6 @@ mod tests {
             "CREATE TABLE t (a mytype('x'))",
             "non-integer type modifier",
         );
-        assert_not_supported("CREATE TABLE t (a char(2))", "a type modifier on bpchar");
         assert_translates("CREATE TABLE t (a varchar(3), b numeric(10, 2), c text, d int[])");
     }
 
@@ -15436,13 +15623,12 @@ mod tests {
 
     #[test]
     fn fail_closed_cast_type_modifiers() {
-        assert_not_supported("SELECT '1.239'::numeric(5, 2)", "a type modifier in a cast");
-        assert_not_supported(
-            "SELECT CAST('abcdef' AS varchar(3))",
-            "a type modifier in a cast",
-        );
         assert_not_supported("SELECT now()::timestamp(0)", "a type modifier in a cast");
+        assert_not_supported("SELECT 'a'::varchar(3)[]", "a type modifier in a cast");
         assert_translates("SELECT '1.5'::numeric, 'a'::varchar, 1::int[]");
+        assert_translates(
+            "SELECT '1.239'::numeric(5, 2), CAST('abcdef' AS varchar(3)), 'a'::char(3)",
+        );
     }
 
     #[test]

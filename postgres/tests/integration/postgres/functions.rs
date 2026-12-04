@@ -708,7 +708,7 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
                 && !deterministic
         ));
         let rows = conn
-            .prepare(format!("SELECT {name}()"))
+            .prepare(format!("SELECT {name}()::text"))
             .unwrap()
             .run_collect_rows()
             .unwrap();
@@ -724,9 +724,9 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
 }
 
 /// Whether `text` is `YYYY-MM-DD HH:MM:SS`, optionally followed by `.` and one
-/// to six digits, the form PostgreSQL prints a timestamp in.
+/// to six digits and the offset `+00`, the form PostgreSQL prints a timestamptz in.
 fn is_timestamp_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    let bytes = text.strip_suffix("+00").unwrap_or(text).as_bytes();
     if bytes.len() < 19 {
         return false;
     }

@@ -113,15 +113,11 @@ expect {
 }
 
 # B-12: ILIKE non-ASCII
-@compat-gap "operator:text ~~* text"
 test ilike-non-ascii {
     SELECT 'Ärger' ILIKE 'ä%';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 # B-14: NOT LIKE / NOT ILIKE
@@ -674,15 +670,11 @@ expect {
 expect @tursopg error {}
 
 # B-82: integer division truncates
-@compat-gap "type:numeric"
 test integer-division-truncates {
     SELECT 5 / 2, -7 / 2, 7 % 3, 5 / 2.0;
 }
 expect {
     2|-3|1|2.5000000000000000
-}
-expect @tursopg {
-    2|-3|1|2.5
 }
 
 # B-83: ^ is power
@@ -747,19 +739,14 @@ expect {
 
 # B-90: count/sum/avg output
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:numeric"
 test count-sum-avg-output {
     SELECT count(*), sum(n), avg(n) FROM t;
 }
 expect {
     4|45|15.0000000000000000
 }
-expect @tursopg {
-    4|45|15
-}
 
 # B-91: sum(numeric) keeps scale
-@compat-gap "type:numeric"
 test sum-numeric-keeps-scale {
     CREATE TABLE v (x numeric);
     INSERT INTO v VALUES (1.10), (2.20);
@@ -767,9 +754,6 @@ test sum-numeric-keeps-scale {
 }
 expect {
     3.30
-}
-expect @tursopg {
-    3.3000000000000003
 }
 
 # B-92: date_trunc / extract

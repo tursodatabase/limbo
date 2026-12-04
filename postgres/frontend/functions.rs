@@ -5,7 +5,6 @@ use crate::pg_type::{
     built_in_type_named, lookup_type_name, regtype_text, type_input, NamedTypeKind,
 };
 use crate::settings::{find_parameter, Parameter, SettingScope};
-use chrono::{DateTime, NaiveDateTime};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -14,16 +13,15 @@ use turso_core::security::roles::RoleId;
 
 use crate::roles::{connection_roles, RoleCatalog};
 use turso_core::dialect::ScalarFuncContext;
-use turso_core::types::IOResultOr;
+use turso_core::types::{IOResultOr, TextOutput};
 use turso_core::{
-    exec_temporal_encode, Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric,
-    OpenOptions, Register, Result, Value, WallClockInstant,
+    Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register,
+    Result, Value, WallClockInstant,
 };
-pub(crate) use turso_pg_catalog::{float4_text, float8_text};
+pub(crate) use turso_pg_catalog::{float4_text, float8_text, float_numeric_text};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_DATETIME_FIELD_OVERFLOW,
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_DATETIME_FORMAT,
+    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
     SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
     SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
@@ -61,7 +59,11 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
     let options = crate::pg_type::register_integer_operator_functions(options);
     let options = crate::pg_type::register_float_operator_functions(options);
+    let options = crate::pg_type::register_numeric_operator_functions(options);
+    let options = crate::pg_type::register_date_operator_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
+    let options = crate::text_functions::register_text_functions(options);
+    let options = crate::pg_type::register_network_functions(options);
     options
         .extension_function(
             pg_scalar_function(
@@ -215,16 +217,12 @@ fn check_date_trunc_types(types: &[String]) -> Result<()> {
 /// is computed like timestamp. The type of `time` is checked when the
 /// statement is compiled.
 fn exec_timestamp_plus_interval(args: &[Register]) -> Result<Value> {
-    use chrono::Datelike;
     let (args, types) = args.split_at(args.len() / 2);
     let time_type = types[0].get_value().to_string();
-    // The function can be called by name with any arguments, and a value
-    // typed timestamp can reach it in a form the ENCODE of timestamp would
-    // not write, so unexpected arguments are errors, not assertions.
     let not_supported = |what: String| sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, what, None);
-    let text = match args[0].get_value() {
+    let timestamp = match args[0].get_value() {
         Value::Null => return Ok(Value::Null),
-        Value::Text(text) => text.as_str(),
+        Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
         other => {
             return Err(not_supported(format!(
                 "adding an interval to the {time_type} value {other} is not supported"
@@ -238,39 +236,9 @@ fn exec_timestamp_plus_interval(args: &[Register]) -> Result<Value> {
         ))),
     };
     let (months, days, micros) = (integer(&args[1])?, integer(&args[2])?, integer(&args[3])?);
-    let unreadable = || {
-        not_supported(format!(
-            "adding an interval to the {time_type} value \"{text}\" is not supported"
-        ))
-    };
-    let time =
-        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").map_err(|_| unreadable())?;
-    let sum = add_interval(time, months, days, micros)
-        .filter(|sum| (1..=9999).contains(&sum.year()))
-        .ok_or_else(|| {
-            sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "a result outside the years 1 to 9999 is not supported",
-                None,
-            )
-        })?;
-    Ok(Value::build_text(timestamp_text(sum)))
-}
-
-/// `time` plus `months`, then `days`, then `micros`, as PostgreSQL's
-/// timestamp_pl_interval adds them, or None if a step leaves chrono's range.
-/// Adding months clamps the day to the last day of the target month, as
-/// PostgreSQL does.
-fn add_interval(time: NaiveDateTime, months: i64, days: i64, micros: i64) -> Option<NaiveDateTime> {
-    use chrono::{Duration, Months};
-    let month_count = Months::new(u32::try_from(months.unsigned_abs()).ok()?);
-    let time = if months >= 0 {
-        time.checked_add_months(month_count)?
-    } else {
-        time.checked_sub_months(month_count)?
-    };
-    time.checked_add_signed(Duration::try_days(days)?)?
-        .checked_add_signed(Duration::microseconds(micros))
+    Ok(Value::from_i64(crate::pg_type::timestamp_plus_interval(
+        timestamp, months, days, micros,
+    )?))
 }
 
 /// date_trunc(field, timestamp) and date_trunc(field, timestamptz). The result
@@ -321,83 +289,29 @@ fn exec_date_trunc(args: &[Register]) -> Result<Value> {
             ))
         }
     };
-    let Value::Text(value) = args[1].get_value() else {
-        return Ok(Value::Null);
+    let timestamp = match args[1].get_value() {
+        Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
+        Value::Null => return Ok(Value::Null),
+        other => {
+            return Err(not_supported(format!(
+                "date_trunc is not supported for the {argument_type} value {other}"
+            )))
+        }
     };
-    let time =
-        NaiveDateTime::parse_from_str(value.as_str(), "%Y-%m-%d %H:%M:%S%.f").map_err(|_| {
-            not_supported(format!(
-                "date_trunc is not supported for the {argument_type} value \"{}\"",
-                value.as_str()
-            ))
-        })?;
     let lowered_field = field.as_str().to_ascii_lowercase();
-    let parsed = DatetimeUnit::parse(field.as_str());
-    if parsed == Some(DatetimeUnit::TimeZone) {
-        return Err(not_supported(format!(
-            "unit \"{lowered_field}\" not supported for type {type_name}"
-        )));
-    }
-    let Some(unit) = parsed else {
+    let Some(unit) = DatetimeUnit::parse(field.as_str()) else {
         return Err(sqlstate_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,
             format!("unit \"{lowered_field}\" not recognized for type {type_name}"),
             None,
         ));
     };
-    let truncated = truncate_timestamp(time, unit).ok_or_else(|| {
-        not_supported(format!(
-            "date_trunc is not supported for the unit \"{}\" with the value \"{}\"",
-            field.as_str(),
-            value.as_str()
-        ))
-    })?;
-    Ok(Value::build_text(timestamp_text(truncated)))
-}
-
-/// `time` truncated to `unit`, as PostgreSQL's date_trunc does it, or None
-/// when the result is before year 1: PostgreSQL prints it as BC, which the
-/// timestamptz encoding cannot store. Weeks start on Monday; century and
-/// millennium start at years ending in 01, as in PostgreSQL.
-fn truncate_timestamp(time: NaiveDateTime, unit: DatetimeUnit) -> Option<NaiveDateTime> {
-    use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike};
-    let date = time.date();
-    let first_day_of_year = |year: i32| NaiveDate::from_ymd_opt(year, 1, 1);
-    let day = match unit {
-        DatetimeUnit::Microsecond => return Some(time),
-        DatetimeUnit::Millisecond => {
-            let nanos = time.nanosecond() / 1_000_000 * 1_000_000;
-            return time.with_nanosecond(nanos);
-        }
-        DatetimeUnit::Second => return time.with_nanosecond(0),
-        DatetimeUnit::Minute => return time.with_nanosecond(0)?.with_second(0),
-        DatetimeUnit::Hour => return time.with_nanosecond(0)?.with_second(0)?.with_minute(0),
-        DatetimeUnit::Day => date,
-        DatetimeUnit::Week => {
-            date - Duration::days(i64::from(date.weekday().num_days_from_monday()))
-        }
-        DatetimeUnit::Month => date.with_day(1)?,
-        DatetimeUnit::Quarter => {
-            NaiveDate::from_ymd_opt(date.year(), (date.month() - 1) / 3 * 3 + 1, 1)?
-        }
-        DatetimeUnit::Year => first_day_of_year(date.year())?,
-        DatetimeUnit::Decade => first_day_of_year(date.year().div_euclid(10) * 10)?,
-        DatetimeUnit::Century => first_day_of_year((date.year() - 1).div_euclid(100) * 100 + 1)?,
-        DatetimeUnit::Millennium => {
-            first_day_of_year((date.year() - 1).div_euclid(1000) * 1000 + 1)?
-        }
-        DatetimeUnit::TimeZone => {
-            unreachable!("date_trunc refuses the time zone units before truncating")
-        }
-    };
-    // A year before 1 is BC in PostgreSQL. Only the decade of years 1 to 9
-    // gets here, because the other units stay in the year of `time` or start
-    // at year 1.
-    assert!(day.year() >= 0, "date_trunc result before year 0");
-    if day.year() < 1 {
-        return None;
+    match crate::pg_type::truncate_timestamp(unit, timestamp)? {
+        Some(truncated) => Ok(Value::from_i64(truncated)),
+        None => Err(not_supported(format!(
+            "unit \"{lowered_field}\" not supported for type {type_name}"
+        ))),
     }
-    Some(day.and_time(NaiveTime::MIN))
 }
 
 fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
@@ -451,8 +365,20 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "jsonb_exists_all"(FunctionArity::Exact(2), true) => {
             exec_jsonb_exists_keys(args[0].get_value(), args[1].get_value(), true)?
         },
+        "varchar"(FunctionArity::Exact(3), true) => crate::pg_type::length_coercion_function(
+            crate::pg_type::varchar_length_coercion,
+            args,
+        )?,
+        "numeric"(FunctionArity::Exact(2), true) => match (args[0].get_value(), args[1].get_value().as_int()) {
+            (Value::Null, _) | (_, None) => Value::Null,
+            (value, Some(typmod)) => crate::pg_type::numeric_modifier_coercion(value, typmod)?,
+        },
+        "bpchar"(FunctionArity::Exact(3), true) => crate::pg_type::length_coercion_function(
+            crate::pg_type::bpchar_length_coercion,
+            args,
+        )?,
         "format_type"(FunctionArity::OneOf(&[1, 2]), true) => oid_arg(args, 0)?
-            .map(|type_oid| format_type_in(connection, type_oid, int_arg(args, 1, -1))),
+            .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
             .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
         "pg_get_indexdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
@@ -475,6 +401,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
                 "to_timestamp is not supported", None,
             )
         )?,
+        // FIXME(pg-catalog): `to_char` writes numbers only. The function that function_choice.rs names for a date or a timestamp stands for PostgreSQL's `to_char(timestamp, text)`, which is not ported.
+        "to_char_of_time_type"(FunctionArity::Exact(2), true) => {
+            if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {
+                None::<String>
+            } else {
+                return Err(to_char_not_supported());
+            }
+        },
         "pg_input_is_valid"(FunctionArity::Exact(2), true) => {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
         },
@@ -483,7 +417,8 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             "bigint out of range", None,
         ))?,
         "pg_cast"(FunctionArity::Exact(3), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
-        "textlike"(FunctionArity::Exact(2), true) => exec_textlike(args)?,
+        "textlike"(FunctionArity::Exact(2), true) => exec_textlike(args, false)?,
+        "~~*"(FunctionArity::Exact(2), true) => exec_textlike(args, true)?,
         "like_escape"(FunctionArity::Exact(2), true) => exec_like_escape(args)?,
         "similar_to_escape"(FunctionArity::OneOf(&[1, 2]), true) => exec_similar_to_escape(args)?,
         "booleq"(FunctionArity::Exact(2), true) => Boolean(args[0].get_value() == args[1].get_value()),
@@ -526,7 +461,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         },
         "gen_random_uuid"(FunctionArity::Exact(0), false) => {
             let io = &connection.get_pager().io;
-            Uuid(crate::pg_type::random_uuid_text(
+            Uuid(crate::pg_type::random_uuid(
                 io.generate_random_number(),
                 io.generate_random_number(),
             ))
@@ -549,18 +484,10 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
 /// The timestamptz of `instant`, a reading of the system clock, with
 /// microseconds as PostgreSQL keeps them.
 fn timestamptz_at(instant: WallClockInstant) -> Timestamptz {
-    let time: NaiveDateTime = DateTime::from_timestamp(instant.secs, instant.micros * 1_000)
-        .expect("a system clock reading is a valid date and time")
-        .naive_utc();
-    Timestamptz(timestamp_text(time))
-}
-
-/// The text of `time` with microseconds, without trailing zeros of the
-/// fraction and without a dot that has no digits after it, as PostgreSQL
-/// prints it.
-fn timestamp_text(time: NaiveDateTime) -> String {
-    let text = time.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
+    Timestamptz(crate::pg_type::timestamp_from_unix(
+        instant.secs,
+        i64::from(instant.micros),
+    ))
 }
 
 pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
@@ -569,11 +496,37 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
     deterministic: bool,
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
 ) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, step, true)
+}
+
+/// A PostgreSQL function that takes the stored form of a registered type
+/// that is not numeric. A blob that it gets is never a stored numeric, so the
+/// function does not look for one.
+pub(crate) fn pg_stored_value_function<O: ScalarReturn + 'static>(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+    step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, step, false)
+}
+
+fn native_scalar_function<O: ScalarReturn + 'static>(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+    step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+    rejects_stored_numeric: bool,
+) -> ExternalFunc {
     ExternalFunc::new_native_scalar(
         name.to_string(),
         arity,
         deterministic,
-        PgScalarFunction { name, step },
+        PgScalarFunction {
+            name,
+            step,
+            rejects_stored_numeric,
+        },
     )
     .expect("PostgreSQL function declarations have valid argument counts")
 }
@@ -582,6 +535,7 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
 struct PgScalarFunction<O> {
     name: &'static str,
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
+    rejects_stored_numeric: bool,
 }
 
 impl<O> fmt::Debug for PgScalarFunction<O> {
@@ -597,6 +551,7 @@ impl<O: ScalarReturn + 'static> ScalarFunction for PgScalarFunction<O> {
         Ok(Self {
             name: self.name,
             step: self.step,
+            rejects_stored_numeric: self.rejects_stored_numeric,
         })
     }
 }
@@ -605,20 +560,23 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     type Output = O;
 
     fn step(&mut self, context: &ScalarFuncContext<'_>, args: &[Register]) -> IOResultOr<O> {
+        if self.rejects_stored_numeric {
+            crate::function_choice::reject_stored_numeric(self.name, args)?;
+        }
         Ok(IOResult::Done((self.step)(context, args)?))
     }
 }
 
-/// A `timestamptz` value in its text form, such as `2000-01-01 00:00:00.5`.
-/// Returning one gives the function the type `timestamptz`, so `now() + 1` is
-/// an error as in PostgreSQL instead of adding 1 to text.
-struct Timestamptz(String);
+/// A `timestamptz` value in its stored form, the microseconds since
+/// 2000-01-01. Returning one gives the function the type `timestamptz`, so
+/// `now() + 1` is an error as in PostgreSQL.
+struct Timestamptz(i64);
 
 impl ScalarReturn for Timestamptz {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("timestamptz"));
 
     fn into_value(self) -> Value {
-        Value::build_text(self.0)
+        Value::from_i64(self.0)
     }
 }
 
@@ -646,10 +604,9 @@ impl ScalarReturn for Jsonb {
     }
 }
 
-/// A `boolean` value. Its stored form is the integer 0 or 1, which is also the
-/// form the type's DECODE gives, so a function can return it directly. Returning
-/// one gives the function the type `boolean`, as in PostgreSQL, instead of
-/// integer.
+/// A `boolean` value. Its stored form is the integer 0 or 1, so a function can
+/// return it directly. Returning one gives the function the type `boolean`, as
+/// in PostgreSQL, instead of integer.
 pub(crate) struct Boolean(pub(crate) bool);
 
 impl ScalarReturn for Boolean {
@@ -660,15 +617,14 @@ impl ScalarReturn for Boolean {
     }
 }
 
-/// A `uuid` value in its text form, such as
-/// `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11`.
-pub(crate) struct Uuid(pub(crate) String);
+/// A `uuid` value as its 16 bytes.
+pub(crate) struct Uuid(pub(crate) [u8; 16]);
 
 impl ScalarReturn for Uuid {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("uuid"));
 
     fn into_value(self) -> Value {
-        Value::build_text(self.0)
+        Value::from_slice(&self.0).expect("16 bytes fit in memory")
     }
 }
 
@@ -831,6 +787,15 @@ fn int_arg(args: &[Register], i: usize, default: i64) -> i64 {
     args.get(i)
         .and_then(|arg| arg.get_value().as_int())
         .unwrap_or(default)
+}
+
+/// The type modifier that `format_type` is given: `None` when the call leaves
+/// it out or gives NULL, as PostgreSQL treats a modifier that is not given.
+fn typmod_arg(args: &[Register], i: usize) -> Option<i64> {
+    match args.get(i).map(Register::get_value) {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(int_arg(args, i, -1)),
+    }
 }
 
 fn oid_arg(args: &[Register], i: usize) -> Result<Option<i64>> {
@@ -1912,7 +1877,8 @@ fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Opti
     if matches!(array, Value::Null) {
         return Ok(None);
     }
-    let (element, dimensions) = json_array_layout(&types[0].get_value().to_string());
+    let (element, dimensions, output) =
+        json_array_layout(connection, &types[0].get_value().to_string());
     let mut json = String::new();
     write_json_array(
         connection,
@@ -1920,6 +1886,7 @@ fn exec_array_to_json(connection: &Connection, args: &[Register]) -> Result<Opti
         &JsonArrayLayout {
             element,
             dimensions,
+            output,
             separator: if pretty { ",\n " } else { "," },
         },
         &mut json,
@@ -1967,22 +1934,27 @@ fn write_json_of_type(
     type_name: &str,
     json: &mut String,
 ) -> Result<()> {
-    let (element, dimensions) = json_array_layout(type_name);
+    let (element, dimensions, output) = json_array_layout(connection, type_name);
     if dimensions > 0 || (matches!(element, JsonElement::Unknown) && holds_array(value)) {
         let layout = JsonArrayLayout {
             element,
             dimensions,
+            output,
             separator: ",",
         };
         return write_json_array(connection, value, &layout, json);
     }
-    write_json_element(connection, value, element, json)
+    write_json_element(connection, value, element, output.as_ref(), json)
 }
 
 /// How the elements of a value of the type `type_name` are written as JSON,
-/// and the number of dimensions of the type, which is 0 for a type that is
-/// not an array. `integer[]` has one dimension, and so has int2vector.
-fn json_array_layout(type_name: &str) -> (JsonElement, usize) {
+/// the number of dimensions of the type, which is 0 for a type that is not an
+/// array, and the OUTPUT of the type when its elements are written as the text
+/// that it gives. `integer[]` has one dimension, and so has int2vector.
+fn json_array_layout(
+    connection: &Connection,
+    type_name: &str,
+) -> (JsonElement, usize, Option<TextOutput>) {
     let element_type = type_name.trim_end_matches("[]");
     let dimensions = (type_name.len() - element_type.len()) / 2;
     // A type whose values are arrays, such as int2vector, says so where it
@@ -1992,16 +1964,24 @@ fn json_array_layout(type_name: &str) -> (JsonElement, usize) {
         .find(|ty| ty.name == element_type)
         .and_then(|ty| match &ty.support {
             crate::pg_type::Support::Registered(ty) => ty.array_element(),
-            crate::pg_type::Support::NotRegistered(_) => None,
+            crate::pg_type::Support::Pseudo(_) => None,
         });
-    match element_of_values {
+    let (element, dimensions) = match element_of_values {
         Some(element) => (JsonElement::of_type(element), dimensions + 1),
         None => (JsonElement::of_type(element_type), dimensions),
-    }
+    };
+    let output = match element {
+        JsonElement::Text => connection.current_schema().type_output(element_type, true),
+        _ => None,
+    };
+    (element, dimensions, output)
 }
 
 struct JsonArrayLayout {
     element: JsonElement,
+    /// Writes an element of a `Text` type, such as an enum, as the text that
+    /// the OUTPUT of its type gives.
+    output: Option<TextOutput>,
     /// The number of array levels, or 0 when the argument's type doesn't say.
     dimensions: usize,
     separator: &'static str,
@@ -2022,11 +2002,15 @@ enum JsonElement {
     Jsonb,
     /// `"\\x0102"`: the bytes in hex, as a string.
     Bytea,
+    /// The canonical text of the 16 bytes, as a JSON string.
+    Uuid,
     /// The name of the relation that has the value as its oid, as a JSON
     /// string.
     RegClass,
     /// The name of the type that has the value as its oid, as a JSON string.
     RegType,
+    /// A JSON string with the date as `2024-01-05`.
+    Date,
     /// A JSON string with a `T` between the date and the time.
     Timestamp,
     /// Like Timestamp, followed by the UTC offset `+00:00`.
@@ -2050,8 +2034,10 @@ impl JsonElement {
             "jsonb" => Self::Jsonb,
             // A cast to bytea is a cast to blob, so a blob is a bytea.
             "bytea" | "blob" => Self::Bytea,
+            "uuid" => Self::Uuid,
             "regclass" => Self::RegClass,
             "regtype" => Self::RegType,
+            "date" => Self::Date,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::Timestamptz,
             "anyarray" | "any" | "unknown" | "null" => Self::Unknown,
@@ -2085,14 +2071,21 @@ fn write_json_array_level(
             json.push_str(separator);
         }
         let inner_level = level < layout.dimensions
-            || (matches!(element, Value::Blob(_)) && !matches!(layout.element, JsonElement::Bytea));
+            || (matches!(element, Value::Blob(_))
+                && !matches!(layout.element, JsonElement::Bytea | JsonElement::Uuid));
         match element {
             Value::Null => json.push_str("null"),
             // Only the outermost level gets line feeds, as in PostgreSQL.
             _ if inner_level => {
                 write_json_array_level(connection, element, layout, ",", level + 1, json)?
             }
-            _ => write_json_element(connection, element, layout.element, json)?,
+            _ => write_json_element(
+                connection,
+                element,
+                layout.element,
+                layout.output.as_ref(),
+                json,
+            )?,
         }
     }
     json.push(']');
@@ -2103,8 +2096,14 @@ fn write_json_element(
     connection: &Connection,
     element: &Value,
     kind: JsonElement,
+    output: Option<&TextOutput>,
     json: &mut String,
 ) -> Result<()> {
+    if let (JsonElement::Text, Some(output), false) = (kind, output, matches!(element, Value::Null))
+    {
+        write_json_string(&output.write(element)?, json);
+        return Ok(());
+    }
     match (kind, element) {
         // A regclass and a regtype are stored as the oid and written as the
         // name, as their output functions write them.
@@ -2123,6 +2122,9 @@ fn write_json_element(
             Some(false) => json.push_str("false"),
             None => write_json_string(text.as_str(), json),
         },
+        (JsonElement::Uuid, Value::Blob(_)) => {
+            write_json_string(&crate::pg_type::uuid_output(element)?, json)
+        }
         (JsonElement::Json, Value::Text(text)) => json.push_str(text.as_str()),
         // A jsonb value that a column stores is in the form jsonb_out writes
         // it. The value is read and written again all the same, so that a
@@ -2131,13 +2133,23 @@ fn write_json_element(
         (JsonElement::Jsonb, Value::Text(text)) => {
             write_jsonb_text(&read_json_document(text.as_str())?, json)
         }
-        (JsonElement::Timestamp, Value::Text(text)) => {
-            write_json_string(&text.as_str().replacen(' ', "T", 1), json)
+        (JsonElement::Date, Value::Numeric(Numeric::Integer(days))) => {
+            let date = i32::try_from(*days)
+                .map(crate::pg_type::date_text)
+                .map_err(|_| LimboError::InternalError(format!("{days} is not a date")))?;
+            write_json_string(&date, json)
         }
-        (JsonElement::Timestamptz, Value::Text(text)) => write_json_string(
-            &format!("{}+00:00", text.as_str().replacen(' ', "T", 1)),
-            json,
-        ),
+        (JsonElement::Timestamp, Value::Numeric(Numeric::Integer(micros))) => {
+            let text = crate::pg_type::timestamp_json_text(*micros)
+                .ok_or_else(|| LimboError::InternalError(format!("{micros} is not a timestamp")))?;
+            write_json_string(&text, json)
+        }
+        (JsonElement::Timestamptz, Value::Numeric(Numeric::Integer(micros))) => {
+            let text = crate::pg_type::timestamptz_json_text(*micros).ok_or_else(|| {
+                LimboError::InternalError(format!("{micros} is not a timestamptz"))
+            })?;
+            write_json_string(&text, json)
+        }
         // A numeric value is read as its text, such as `1.50`, and written as
         // numeric writes it, which is also a JSON number. NaN and the
         // infinities are not numbers, so they are strings.
@@ -2146,6 +2158,10 @@ fn write_json_element(
                 Ok(number) => json.push_str(&number),
                 Err(_) => write_json_string(text.as_str(), json),
             }
+        }
+        (JsonElement::Number, Value::Blob(stored)) => {
+            let text = turso_core::stored_numeric_text(stored)?;
+            return write_json_element(connection, &Value::build_text(text), kind, None, json);
         }
         (JsonElement::Float4, Value::Numeric(Numeric::Float(number))) => {
             let text = float4_text(f64::from(*number) as f32);
@@ -2411,13 +2427,24 @@ fn push_json_string(string: &str, out: &mut String) {
     out.push('"');
 }
 
-fn exec_textlike(args: &[Register]) -> Result<Option<Boolean>> {
+fn exec_textlike(args: &[Register], ignore_case: bool) -> Result<Option<Boolean>> {
     let (Some(text), Some(pattern)) = (
         args[0].get_value().cast_text_ref(),
         args[1].get_value().cast_text_ref(),
     ) else {
         return Ok(None);
     };
+    if ignore_case {
+        return Ok(Some(Boolean(like_matches(
+            String::from_utf8_lossy(text.as_bytes())
+                .to_lowercase()
+                .as_bytes(),
+            String::from_utf8_lossy(pattern.as_bytes())
+                .to_lowercase()
+                .as_bytes(),
+            utf8_char_len,
+        )?)));
+    }
     Ok(Some(Boolean(like_matches(
         text.as_bytes(),
         pattern.as_bytes(),
@@ -2596,7 +2623,7 @@ fn exec_pg_encoding_to_char(encoding: i64) -> &'static str {
 
 /// The name of a type as `format_type` prints it, where the connection also
 /// knows the types made by CREATE TYPE and CREATE DOMAIN.
-fn format_type_in(connection: &Connection, type_oid: i64, typemod: i64) -> String {
+fn format_type_in(connection: &Connection, type_oid: i64, typemod: Option<i64>) -> String {
     if crate::pg_type::type_format_name(type_oid, typemod).is_none() {
         if let Some(name) = crate::catalog::custom_type_name(connection, type_oid) {
             return name;
@@ -2608,7 +2635,7 @@ fn format_type_in(connection: &Connection, type_oid: i64, typemod: i64) -> Strin
 /// FIXME(pg-catalog): The name of each type comes from the type that tursopg registers, or from its row in `BUILT_IN_TYPES`, because pg_type does not say how `format_type` prints a type. A rule in pg_type for that replaces both.
 /// The name of a type as `format_type` prints it: `-` for the oid 0 and `???`
 /// for an oid that no type of tursopg has.
-pub(crate) fn format_type(type_oid: i64, typemod: i64) -> String {
+pub(crate) fn format_type(type_oid: i64, typemod: Option<i64>) -> String {
     if type_oid == 0 {
         return "-".to_string();
     }
@@ -2698,11 +2725,11 @@ fn exec_pg_get_expr(args: &[Register]) -> Result<Option<String>> {
 
 /// The error of PostgreSQL for a call with arguments of types that no
 /// function of this name accepts.
-fn undefined_function(name: &str, arg_types: &[&str]) -> LimboError {
-    sqlstate_error(
+pub(crate) fn undefined_function(name: &str, arg_types: &[&str]) -> LimboError {
+    sqlstate_error_with_hint(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", arg_types.join(", ")),
-        None,
+        "No function matches the given name and argument types. You might need to add explicit type casts.",
     )
 }
 
@@ -2771,13 +2798,18 @@ pub(crate) fn validate_pg_input(
     if ty.array_dimensions > 0 {
         return Err(not_supported());
     }
-    if let Some(read) = type_input(oid) {
-        return Ok(input_error_of(read(Some(conn), input)));
-    }
     let modifier = ty
         .modifiers
         .first()
         .and_then(|modifier| usize::try_from(*modifier).ok());
+    if let Some(read) = type_input(oid) {
+        let error = input_error_of(read(Some(conn), input));
+        // FIXME(pg-catalog): An INPUT takes no type modifier, where PostgreSQL's input function takes the typmod, so the length of a varchar or bpchar is checked here, after the INPUT. An INPUT that takes the modifier replaces this.
+        if error.is_none() && (typname == "varchar" || typname == "bpchar") {
+            return Ok(hand_written_input_error(typname, modifier, input).flatten());
+        }
+        return Ok(error);
+    }
     hand_written_input_error(typname, modifier, input).ok_or_else(not_supported)
 }
 
@@ -2851,10 +2883,6 @@ fn hand_written_input_error(
             }
             None
         }
-        "date" => check_temporal_input(input, "date"),
-        "timestamp" => check_temporal_input(input, "timestamp"),
-        "timestamptz" => check_temporal_input(input, "timestamptz"),
-        "time" => check_temporal_input(input, "time"),
         "json" | "jsonb" => {
             if is_valid_json(trimmed) {
                 None
@@ -2882,42 +2910,6 @@ fn hand_written_input_error(
                 None
             }
         }
-        "inet" | "cidr" => {
-            // Accept IP address with optional /prefix
-            let addr_part = trimmed.split('/').next().unwrap_or(trimmed);
-            if addr_part.parse::<std::net::IpAddr>().is_ok() {
-                // If there's a prefix, validate it
-                if let Some(prefix_str) = trimmed.split('/').nth(1) {
-                    if prefix_str.parse::<u8>().is_err() {
-                        return Some(Some((
-                            format!("invalid input syntax for type {typname}: \"{input}\""),
-                            "22P02".to_string(),
-                        )));
-                    }
-                }
-                None
-            } else {
-                Some((
-                    format!("invalid input syntax for type {typname}: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            }
-        }
-        "macaddr" => {
-            let parts: Vec<&str> = trimmed.split(':').collect();
-            if parts.len() == 6
-                && parts
-                    .iter()
-                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
-            {
-                None
-            } else {
-                Some((
-                    format!("invalid input syntax for type macaddr: \"{input}\""),
-                    "22P02".to_string(),
-                ))
-            }
-        }
         _ => return None,
     })
 }
@@ -2938,24 +2930,6 @@ pub fn parse_pg_bool(text: &str) -> Option<bool> {
         Some(false)
     } else {
         None
-    }
-}
-
-/// Reads `input` as the date or time type `type_name` does when it stores a
-/// value, so `pg_input_is_valid` and the type agree on what is valid.
-fn check_temporal_input(input: &str, type_name: &'static str) -> Option<(String, String)> {
-    match exec_temporal_encode(
-        &Value::build_text(input.to_string()),
-        &Value::build_text(type_name),
-    ) {
-        Ok(_) => None,
-        Err(LimboError::InvalidDate(message)) => {
-            Some((message, SQLSTATE_INVALID_DATETIME_FORMAT.to_string()))
-        }
-        Err(LimboError::DatetimeFieldOverflow(message)) => {
-            Some((message, SQLSTATE_DATETIME_FIELD_OVERFLOW.to_string()))
-        }
-        Err(other) => unreachable!("temporal_encode of text failed with {other}"),
     }
 }
 
@@ -3166,6 +3140,7 @@ mod tests {
         let layout = JsonArrayLayout {
             element: JsonElement::Number,
             dimensions: 1,
+            output: None,
             separator: ",",
         };
         let (io, db) = crate::open_database(

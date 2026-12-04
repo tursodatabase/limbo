@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::dialect::Dialect;
+use turso_core::dialect::{Dialect, DialectChecks};
 use turso_core::{
     ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole, IO,
 };
@@ -9,6 +9,14 @@ use turso_sqlite::SqliteDialect;
 struct CustomTypesDialect;
 
 impl Dialect for CustomTypesDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_sqlite::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "custom-types"
     }
@@ -36,6 +44,10 @@ impl Dialect for CustomTypesDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
@@ -81,7 +93,7 @@ fn custom_type_features_are_refused() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     for sql in [
-        "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+        "CREATE TYPE cents BASE integer ENCODE value * 100",
         "CREATE TYPE mood AS ENUM ('sad', 'ok')",
         "CREATE TYPE point AS STRUCT(x INT, y INT)",
         "CREATE TYPE id AS UNION(a INT, b TEXT)",
@@ -108,18 +120,13 @@ fn a_database_with_custom_types_is_refused() {
     let temp_dir = TempDir::new().unwrap();
     let cases = [
         (
-            "builtin_type.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, n numeric(10,2)) STRICT",
-            "column t.n has a custom type",
-        ),
-        (
             "array.db",
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a integer[]) STRICT",
             "column t.a has a custom type",
         ),
         (
             "created_type.db",
-            "CREATE TYPE neg BASE integer ENCODE -value DECODE -value",
+            "CREATE TYPE neg BASE integer ENCODE -value",
             "the database has a table of custom types",
         ),
     ];

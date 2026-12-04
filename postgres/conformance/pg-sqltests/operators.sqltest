@@ -433,7 +433,6 @@ expect {
     f
 }
 
-@compat-gap "type:numeric"
 @setup operands
 test string-literal-with-more-digits-than-a-double-next-to-a-numeric-column-errors {
     CREATE TABLE doubles (n numeric);
@@ -442,10 +441,6 @@ test string-literal-with-more-digits-than-a-double-next-to-a-numeric-column-erro
 }
 expect {
     f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    has more digits than a double keeps
 }
 
 @setup operands
@@ -804,10 +799,6 @@ expect error {
     operator does not exist: numeric % double precision
 }
 
-# tursopg gives the type text to a jsonb or inet value that a cast returns.
-# Those types have a `+` or a `-`, so tursopg does not refuse the arithmetic
-# of text.
-@compat-gap "operator:text + int4"
 @setup operands
 test text-plus-integer-errors {
     SELECT s + 1 FROM operands;
@@ -815,9 +806,6 @@ test text-plus-integer-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: text \+ integer
-}
-expect @tursopg {
-    2
 }
 
 @setup operands
@@ -829,9 +817,6 @@ expect error {
     operator does not exist: double precision % integer
 }
 
-# tursopg gives the type text to a uuid that a cast returns, so it compares a
-# uuid with text.
-@compat-gap "operator:uuid = text"
 @setup operands
 test uuid-equals-text-errors {
     SELECT u = s FROM operands;
@@ -839,9 +824,6 @@ test uuid-equals-text-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: uuid = text
-}
-expect @tursopg {
-    f
 }
 
 # An oid has comparisons and no arithmetic. An integer converts to oid, and
@@ -1312,10 +1294,6 @@ test oid-equals-numeric-errors {
 @sqlstate 42883
 expect error {
     operator does not exist: oid = numeric
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: oid = double precision
 }
 
 @setup oid_operands

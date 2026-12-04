@@ -1359,11 +1359,22 @@ impl WalCoordination for InProcessWalCoordination {
     // below the high-water mark: after another process truncates the WAL,
     // the high-water mark of this process is stale, and the body drops the
     // stale mappings.
+    // An append of a new frame checks only the list of `page_id`. A check of
+    // the full frame cache after each frame makes a transaction with many
+    // frames quadratic. A reuse of a frame slot can leave a stale mapping in
+    // any list, so it checks the full frame cache.
     #[spec(
         #[cfg(not(test))]
         requires: frame_id > Self::snapshot_of(&self.shared.read()).max_frame,
+        captures: [
+            self.shared.read().runtime.frame_cache_high_water.load(Ordering::Acquire) as old_high_water
+        ],
         ensures: [
-            |_out| frame_cache_is_ordered(&self.shared.read())
+            |_out| {
+                let shared = self.shared.read();
+                page_frames_end_at(&shared, page_id, frame_id)
+                    && (frame_id > old_high_water || frame_cache_is_ordered(&shared))
+            }
         ],
     )]
     fn cache_frame(&self, page_id: u64, frame_id: u64) {
@@ -6297,6 +6308,25 @@ fn frame_cache_is_ordered(shared: &WalFileShared) -> bool {
         frames.windows(2).all(|pair| pair[0] < pair[1])
             && frames.last().is_none_or(|&frame| frame <= high_water)
     })
+}
+
+/// Spec helper: the frame list of `page_id` is in ascending order and ends at
+/// `frame_id`, and the high-water mark of the frame cache is `frame_id`.
+#[cfg(anodized_panic)]
+fn page_frames_end_at(shared: &WalFileShared, page_id: u64, frame_id: u64) -> bool {
+    let high_water = shared
+        .runtime
+        .frame_cache_high_water
+        .load(Ordering::Acquire);
+    high_water == frame_id
+        && shared
+            .runtime
+            .frame_cache
+            .lock()
+            .get(&page_id)
+            .is_some_and(|frames| {
+                frames.windows(2).all(|pair| pair[0] < pair[1]) && frames.last() == Some(&frame_id)
+            })
 }
 
 /// Spec helper: the prepared frames continue the WAL at `max_frame + 1`
