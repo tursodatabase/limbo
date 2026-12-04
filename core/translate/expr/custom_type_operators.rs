@@ -100,14 +100,8 @@ pub(crate) fn read_literal_operands(
     }
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
-    // The walk visits the call or CASE it has just wrapped in a CAST next, and
-    // the dialect chose that expression already.
-    let mut wrapped = false;
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
-        let chosen_already = std::mem::take(&mut wrapped);
-        let cast_to = if chosen_already {
-            None
-        } else if let ast::Expr::FunctionCall {
+    walk_expr_mut_post(expr, &mut |expr: &mut ast::Expr| -> Result<()> {
+        let cast_to = if let ast::Expr::FunctionCall {
             name,
             args,
             filter_over,
@@ -131,14 +125,6 @@ pub(crate) fn read_literal_operands(
         } else {
             None
         };
-        if let Some(ty) = cast_to {
-            let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
-            *expr = ast::Expr::Cast {
-                expr: Box::new(wrapped_expr),
-                type_name: Some(ty),
-            };
-            wrapped = true;
-        }
         let (mut operands, uses) = operator_uses(expr);
         let mut types = vec![None; operands.len()];
         {
@@ -158,7 +144,14 @@ pub(crate) fn read_literal_operands(
                 type_name: Some(ty),
             };
         }
-        Ok(WalkControl::Continue)
+        if let Some(ty) = cast_to {
+            let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
+            *expr = ast::Expr::Cast {
+                expr: Box::new(wrapped_expr),
+                type_name: Some(ty),
+            };
+        }
+        Ok(())
     })?;
     Ok(())
 }
