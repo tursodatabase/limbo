@@ -7,11 +7,10 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
+use crate::translate::emitter::delete::emit_replace_delete;
+use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{emit_input_conversion, StatementValues};
 use crate::translate::emitter::RegisterColumn;
-use crate::translate::emitter::{
-    emit_index_column_value_old_image, emit_partial_index_where_old_image, gencol,
-};
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
 use crate::{
@@ -23,7 +22,7 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, emit_cdc_patch_record,
+            emit_cdc_autocommit_commit, emit_cdc_insns, emit_cdc_patch_record,
             emit_check_constraints, emit_make_record, prepare_cdc_if_necessary, OperationMode,
             Resolver,
         },
@@ -39,7 +38,7 @@ use crate::{
             build_index_affinity_string, child_index_for_fk, emit_fk_restrict_halt,
             emit_fk_violation, emit_guarded_fk_decrement, emit_skip_if_any_null,
             fk_constraint_info, index_probe, index_scan_match_any, open_read_index,
-            open_read_table, table_scan_match_any, ForeignKeyActions,
+            open_read_table, table_scan_match_any,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -149,9 +148,8 @@ pub struct InsertEmitCtx<'a> {
     /// Parent table being inserted into
     pub table: &'a Arc<BTreeTable>,
 
-    /// Index cursors we need to populate for this table
-    /// (idx name, root_page, idx cursor id)
-    pub idx_cursors: Vec<(String, i64, usize)>,
+    /// Each index of the table, with the cursor that writes it.
+    pub idx_cursors: Vec<(Arc<Index>, usize)>,
 
     /// Context for if the insert values are materialized first
     /// into a temporary table
@@ -213,12 +211,9 @@ impl<'a> InsertEmitCtx<'a> {
                 .collect()
         });
         let mut idx_cursors = Vec::new();
-        for idx in &indices {
-            idx_cursors.push((
-                idx.name.as_str().to_string(),
-                idx.root_page,
-                program.alloc_cursor_index(None, idx)?,
-            ));
+        for idx in indices {
+            let cursor_id = program.alloc_cursor_index(None, &idx)?;
+            idx_cursors.push((idx, cursor_id));
         }
         let loop_labels = InsertLoopLabels {
             loop_start: program.allocate_label(),
@@ -1583,19 +1578,7 @@ fn emit_commit_phase(
     insertion: &Insertion,
     ctx: &InsertEmitCtx,
 ) -> Result<()> {
-    let indices: Vec<_> = resolver.with_schema(ctx.namespace.database_id, |s| {
-        s.get_indices(ctx.namespace.id, ctx.table.name.as_str())
-            .cloned()
-            .collect()
-    });
-    for index in &indices {
-        let idx_cursor_id = ctx
-            .idx_cursors
-            .iter()
-            .find(|(name, _, _)| name == index.name.as_str())
-            .map(|(_, _, c_id)| *c_id)
-            .expect("no cursor found for index");
-
+    for (index, idx_cursor_id) in &ctx.idx_cursors {
         // Re-evaluate partial predicate on the would-be inserted image
         let commit_skip_label =
             emit_partial_index_check(program, resolver, index, insertion, ctx.table)?;
@@ -1630,7 +1613,7 @@ fn emit_commit_phase(
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {
-            cursor_id: idx_cursor_id,
+            cursor_id: *idx_cursor_id,
             record_reg,
             unpacked_start: Some(idx_start_reg),
             unpacked_count: Some((num_cols + 1) as u32),
@@ -1677,10 +1660,10 @@ fn translate_rows_and_open_tables(
     }
 
     // Open all the index btrees for writing
-    for idx_cursor in ctx.idx_cursors.iter() {
+    for (index, cursor_id) in ctx.idx_cursors.iter() {
         program.emit_insn(Insn::OpenWrite {
-            cursor_id: idx_cursor.2,
-            root_page: idx_cursor.1.into(),
+            cursor_id: *cursor_id,
+            root_page: index.root_page.into(),
             db: ctx.namespace.database_id,
         });
     }
@@ -3347,8 +3330,8 @@ fn emit_index_uniqueness_check(
     let idx_cursor_id = ctx
         .idx_cursors
         .iter()
-        .find(|(name, _, _)| name == index.name.as_str())
-        .map(|(_, _, c_id)| *c_id)
+        .find(|(idx, _)| idx.name.as_str() == index.name.as_str())
+        .map(|(_, c_id)| *c_id)
         .expect("no cursor found for index");
 
     // For partial indexes, evaluate the WHERE clause and skip if false
@@ -4411,124 +4394,28 @@ fn emit_replace_delete_conflicting_row(
     ctx: &mut InsertEmitCtx,
     preflight: &mut PreflightCtx,
 ) -> Result<()> {
-    let connection = preflight.connection;
-    let table_references = &mut *preflight.table_references;
     program.emit_insn(Insn::SeekRowid {
         cursor_id: ctx.cursor_id,
         src_reg: ctx.conflict_rowid_reg,
         target_pc: ctx.halt_label,
     });
-
-    // Phase 1: Before Delete - cancel the violations of the row's own child
-    // keys, build parent key registers and handle NoAction/Restrict.
-    // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
-    let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        ForeignKeyActions::prepare_fk_delete_actions(
-            program,
-            resolver,
-            &ctx.table.name.to_ascii_lowercase(),
-            ctx.cursor_id,
-            ctx.conflict_rowid_reg,
-            ctx.namespace,
-        )?
-    } else {
-        ForeignKeyActions::default()
-    };
-
-    let table = &ctx.table;
-    let table_name = table.name.to_ascii_lowercase();
-    let main_cursor_id = ctx.cursor_id;
-
-    for (name, _, index_cursor_id) in ctx.idx_cursors.iter() {
-        let index = resolver
-            .with_schema(ctx.namespace.database_id, |s| {
-                s.get_index(ctx.namespace.id, &table_name, name).cloned()
-            })
-            .expect("index to exist");
-        let table_internal_id = table_references.joined_tables()[0].internal_id;
-        let skip_delete_label = emit_partial_index_where_old_image(
-            program,
-            resolver,
-            table_references,
-            main_cursor_id,
-            table_internal_id,
-            &index,
-        )?
-        .map(|where_reg| {
-            let skip_label = program.allocate_label();
-            program.emit_insn(Insn::IfNot {
-                reg: where_reg,
-                jump_if_null: true,
-                target_pc: skip_label,
-            });
-            skip_label
-        });
-
-        let num_regs = index.columns.len() + 1;
-        let start_reg = program.alloc_registers(num_regs);
-
-        for reg_offset in 0..index.columns.len() {
-            emit_index_column_value_old_image(
-                program,
-                resolver,
-                table_references,
-                main_cursor_id,
-                table_internal_id,
-                &index,
-                reg_offset,
-                start_reg + reg_offset,
-            )?;
-        }
-        program.emit_insn(Insn::Copy {
-            src_reg: ctx.conflict_rowid_reg,
-            dst_reg: start_reg + num_regs - 1,
-            extra_amount: 0,
-        });
-        program.emit_insn(Insn::IdxDelete {
-            start_reg,
-            num_regs,
-            cursor_id: *index_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        });
-
-        if let Some(label) = skip_delete_label {
-            program.preassign_label_to_next_insn(label);
-        }
-    }
-
-    // CDC BEFORE, using rowid_reg
-    if let Some(cdc_cursor_id) = ctx.cdc_table.as_ref().map(|(id, _tbl)| *id) {
-        emit_cdc_delete(
-            program,
-            resolver,
-            cdc_cursor_id,
-            table.columns(),
-            main_cursor_id,
-            ctx.conflict_rowid_reg,
-            &table_name,
-        )?;
-    }
-    program.emit_insn(Insn::Delete {
-        cursor_id: main_cursor_id,
-        table_name: table_name.to_string(),
-        is_part_of_update: true,
-    });
-
-    // Phase 2: After Delete - fire CASCADE/SetNull/SetDefault FK actions.
-    prepared_fk_actions.fire_prepared_fk_delete_actions(
+    let table_internal_id = preflight.table_references.joined_tables()[0].internal_id;
+    emit_replace_delete(
         program,
         resolver,
-        connection,
-        ctx.namespace.database_id,
-    )?;
-    if let Some(recheck_reg) = preflight.recheck_after_replace_reg {
-        program.emit_insn(Insn::Integer {
-            value: 1,
-            dest: recheck_reg,
-        });
-    }
-
-    Ok(())
+        preflight.connection,
+        preflight.table_references,
+        ctx.table,
+        table_internal_id,
+        ctx.cursor_id,
+        ctx.namespace,
+        &ctx.idx_cursors,
+        ctx.conflict_rowid_reg,
+        ctx.cdc_table
+            .as_ref()
+            .map(|(cdc_cursor_id, _)| *cdc_cursor_id),
+        preflight.recheck_after_replace_reg,
+    )
 }
 
 /// Child-side FK checks for one inserted row:

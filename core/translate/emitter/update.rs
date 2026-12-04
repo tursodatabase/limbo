@@ -19,9 +19,9 @@ use crate::{
     sync::Arc,
     translate::{
         emitter::{
-            emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_full_record, emit_cdc_insns,
-            emit_cdc_patch_record, emit_check_constraints, emit_index_column_value_new_image,
-            emit_index_column_value_old_image, emit_make_record,
+            delete::emit_replace_delete, emit_cdc_autocommit_commit, emit_cdc_full_record,
+            emit_cdc_insns, emit_cdc_patch_record, emit_check_constraints,
+            emit_index_column_value_new_image, emit_index_column_value_old_image, emit_make_record,
             emit_partial_index_where_old_image, emit_program_for_select, OperationMode, Resolver,
             UpdateRowSource,
         },
@@ -34,7 +34,7 @@ use crate::{
         },
         fkeys::{
             affected_parent_fks_for_update, emit_fk_child_update_counters,
-            emit_fk_update_parent_actions, fire_fk_update_actions, ForeignKeyActions,
+            emit_fk_update_parent_actions, fire_fk_update_actions,
         },
         insert::format_unique_violation_desc,
         main_loop::{CloseLoop, InitLoop, OpenLoop},
@@ -767,131 +767,6 @@ fn update_trigger_context(
         Some(override_conflict) => trigger_ctx.with_override_conflict(override_conflict),
         None => trigger_ctx,
     }
-}
-
-/// Emit the delete half of `OR REPLACE` conflict resolution during an UPDATE.
-///
-/// When the new image of the row being updated would violate a UNIQUE or
-/// PRIMARY KEY constraint and `OR REPLACE` is in effect, the existing
-/// conflicting row (identified by `conflicting_rowid_reg`) must be removed
-/// before the UPDATE can proceed. This function emits that delete:
-/// it removes every index entry belonging to the conflicting row from
-/// `all_index_cursors`, deletes the btree row itself, and — when foreign
-/// keys are enabled — prepares and fires the appropriate FK actions and
-/// child-FK counter decrements. `recheck_after_replace_reg`, when provided,
-/// is set to 1 after the delete.
-#[allow(clippy::too_many_arguments)]
-fn emit_replace_delete<'a>(
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    table_references: &mut TableReferences,
-    target_table: &Arc<JoinedTable>,
-    target_table_cursor_id: usize,
-    all_index_cursors: &[(Arc<Index>, usize)],
-    conflicting_rowid_reg: usize,
-    recheck_after_replace_reg: Option<usize>,
-    update_namespace: NamespaceRef,
-    t_ctx: &mut TranslateCtx<'a>,
-) -> crate::Result<()> {
-    let update_database_id = update_namespace.database_id;
-    let table_name = target_table.table.legacy_name();
-    let internal_id = target_table.internal_id;
-    let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        ForeignKeyActions::prepare_fk_delete_actions(
-            program,
-            &mut t_ctx.resolver,
-            &table_name,
-            target_table_cursor_id,
-            conflicting_rowid_reg,
-            update_namespace,
-        )?
-    } else {
-        ForeignKeyActions::default()
-    };
-
-    for (other_index, other_idx_cursor_id) in all_index_cursors {
-        let skip_delete_label = emit_partial_index_where_old_image(
-            program,
-            &t_ctx.resolver,
-            table_references,
-            target_table_cursor_id,
-            internal_id,
-            other_index,
-        )?
-        .map(|where_reg| {
-            let label = program.allocate_label();
-            program.emit_insn(Insn::IfNot {
-                reg: where_reg,
-                target_pc: label,
-                jump_if_null: true,
-            });
-            label
-        });
-        let other_num_regs = other_index.columns.len() + 1;
-        let other_start_reg = program.alloc_registers(other_num_regs);
-
-        for reg_offset in 0..other_index.columns.len() {
-            emit_index_column_value_old_image(
-                program,
-                &t_ctx.resolver,
-                table_references,
-                target_table_cursor_id,
-                internal_id,
-                other_index,
-                reg_offset,
-                other_start_reg + reg_offset,
-            )?;
-        }
-
-        program.emit_insn(Insn::Copy {
-            src_reg: conflicting_rowid_reg,
-            dst_reg: other_start_reg + other_num_regs - 1,
-            extra_amount: 0,
-        });
-
-        program.emit_insn(Insn::IdxDelete {
-            start_reg: other_start_reg,
-            num_regs: other_num_regs,
-            cursor_id: *other_idx_cursor_id,
-            raise_error_if_no_matching_entry: true,
-        });
-        if let Some(label) = skip_delete_label {
-            program.preassign_label_to_next_insn(label);
-        }
-    }
-
-    if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-        emit_cdc_delete(
-            program,
-            &t_ctx.resolver,
-            cdc_cursor_id,
-            target_table.table.columns(),
-            target_table_cursor_id,
-            conflicting_rowid_reg,
-            &table_name,
-        )?;
-    }
-
-    program.emit_insn(Insn::Delete {
-        cursor_id: target_table_cursor_id,
-        table_name: table_name.to_string(),
-        is_part_of_update: true,
-    });
-
-    prepared_fk_actions.fire_prepared_fk_delete_actions(
-        program,
-        &mut t_ctx.resolver,
-        connection,
-        update_database_id,
-    )?;
-    if let Some(recheck_reg) = recheck_after_replace_reg {
-        program.emit_insn(Insn::Integer {
-            value: 1,
-            dest: recheck_reg,
-        });
-    }
-
-    Ok(())
 }
 
 /// Helper function to evaluate SET expressions and read column values for UPDATE.
@@ -2742,15 +2617,17 @@ fn emit_update_index_and_fk_checks(
 
                     emit_replace_delete(
                         program,
+                        &mut t_ctx.resolver,
                         connection,
                         table_references,
-                        target_table,
+                        &*target_table.table.require_btree()?,
+                        target_table.internal_id,
                         target_table_cursor_id,
+                        update_namespace,
                         all_index_cursors,
                         idx_rowid_reg,
+                        t_ctx.cdc_cursor_id,
                         recheck_after_replace_reg,
-                        update_namespace,
-                        t_ctx,
                     )?;
 
                     program.preassign_label_to_next_insn(after_delete_label);
@@ -3072,15 +2949,17 @@ fn emit_rowid_replace<'a>(
     });
     emit_replace_delete(
         program,
+        &mut t_ctx.resolver,
         connection,
         table_references,
-        target_table,
+        &*target_table.table.require_btree()?,
+        target_table.internal_id,
         target_table_cursor_id,
+        update_namespace,
         all_index_cursors,
         new_rowid_reg,
+        t_ctx.cdc_cursor_id,
         recheck_after_replace_reg,
-        update_namespace,
-        t_ctx,
     )?;
     program.preassign_label_to_next_insn(no_rowid_conflict_label);
     program.emit_insn(Insn::NotExists {
