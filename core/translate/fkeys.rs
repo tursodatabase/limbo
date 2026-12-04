@@ -1692,6 +1692,7 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
 #[inline(never)]
 fn generate_fk_action_stmt(
     fk_ref: &ResolvedFkRef,
+    child_key_casts: &[Option<ast::Type>],
     action: RefAct,
     parent_change: FkActionParentChange,
     db_name: Option<&str>,
@@ -1700,6 +1701,7 @@ fn generate_fk_action_stmt(
     let tbl_name = qualified_table_name(&fk_ref.child_table.name.to_ascii_lowercase(), db_name);
     let where_clause = Some(Box::new(build_fk_match_where_clause(
         child_cols,
+        child_key_casts,
         &fk_ref.parent_collations,
         &fk_ref.parent_is_rowid,
     )));
@@ -1766,13 +1768,18 @@ fn generate_fk_action_stmt(
 ///
 /// As in SQLite's `fkActionTrigger`, the parent key value is the left operand
 /// and has the parent column's collation, so the comparison uses it. A rowid
-/// parent key value also has INTEGER affinity.
+/// parent key value also has INTEGER affinity. A child column with a type in
+/// `child_key_casts` is cast to that type, as the other checks of the key
+/// cast it ([child_key_cast]).
 fn build_fk_match_where_clause(
     child_cols: &[String],
+    child_key_casts: &[Option<ast::Type>],
     parent_collations: &[CollationSeq],
     parent_is_rowid: &[bool],
 ) -> Expr {
-    turso_assert!(child_cols.len() == parent_collations.len());
+    turso_assert!(
+        child_cols.len() == parent_collations.len() && child_cols.len() == child_key_casts.len()
+    );
     let mut conditions: Vec<Expr> = Vec::with_capacity(child_cols.len());
 
     for (i, (col, collation)) in child_cols.iter().zip(parent_collations).enumerate() {
@@ -1782,10 +1789,18 @@ fn build_fk_match_where_clause(
             Some(&collation.name()),
             parent_is_rowid[i],
         );
+        let child_key = Expr::Id(Name::from_string(col));
+        let child_key = match &child_key_casts[i] {
+            Some(cast) => Expr::Cast {
+                expr: Box::new(child_key),
+                type_name: Some(cast.clone()),
+            },
+            None => child_key,
+        };
         let cond = Expr::Binary(
             Box::new(Expr::Parameter(parent_key)),
             ast::Operator::Equals,
-            Box::new(Expr::Id(Name::from_string(col))),
+            Box::new(child_key),
         );
         conditions.push(cond);
     }
@@ -1839,8 +1854,30 @@ fn fire_fk_action(
         FkActionParentChange::Update => fk_ref.fk.on_update,
     };
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
-    let (stmt, description) =
-        generate_fk_action_stmt(fk_ref, action, parent_change, db_name.as_deref());
+    let parent_tbl = resolver
+        .with_schema(database_id, |s| {
+            s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
+        })
+        .expect("parent btree");
+    let child_key_casts: Vec<Option<ast::Type>> = fk_ref
+        .child_pos
+        .iter()
+        .zip(fk_ref.parent_pos.iter())
+        .map(|(&child_pos, &parent_pos)| {
+            child_key_cast(
+                &fk_ref.child_table.columns()[child_pos],
+                &parent_tbl.columns()[parent_pos],
+                resolver,
+            )
+        })
+        .collect();
+    let (stmt, description) = generate_fk_action_stmt(
+        fk_ref,
+        &child_key_casts,
+        action,
+        parent_change,
+        db_name.as_deref(),
+    );
     emit_fk_action_subprogram(
         program,
         resolver,
