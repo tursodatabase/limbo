@@ -133,6 +133,41 @@ test fk-references-system-catalog-named-with-its-schema {
 @sqlstate 42501
 expect error {permission denied: "pg_class" is a system catalog}
 
+# GIVEN a system catalog stored with a table overlay WHEN a foreign key references its primary key THEN CREATE TABLE fails with 42501
+test fk-references-overlaid-system-catalog-pg-enum {
+    CREATE TABLE child (enumid oid REFERENCES pg_enum(oid));
+}
+@sqlstate 42501
+expect error {permission denied: "pg_enum" is a system catalog}
+
+test fk-references-overlaid-system-catalog-pg-description {
+    CREATE TABLE child (
+        objoid oid,
+        classoid oid,
+        objsubid int,
+        FOREIGN KEY (objoid, classoid, objsubid)
+            REFERENCES pg_catalog.pg_description(objoid, classoid, objsubid)
+    );
+}
+@sqlstate 42501
+expect error {permission denied: "pg_description" is a system catalog}
+
+test fk-references-user-table-named-pg-enum {
+    CREATE TABLE pg_enum (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES public.pg_enum(id));
+    SELECT count(*) FROM child;
+}
+expect {
+    0
+}
+
+test fk-references-overlaid-system-catalog-before-user-table-of-same-name {
+    CREATE TABLE pg_enum (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES pg_enum(id));
+}
+@sqlstate 42501
+expect error {permission denied: "pg_enum" is a system catalog}
+
 test fk-references-system-catalog-view {
     CREATE TABLE child (role name REFERENCES pg_roles(rolname));
 }

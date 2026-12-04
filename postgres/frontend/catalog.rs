@@ -702,10 +702,11 @@ impl DialectChecks for PostgresDialect {
             // a view of pg_catalog with 42809, because it checks the relation
             // kind first (ATAddForeignKeyConstraint). This code tells the two
             // apart by name. It sees them only as virtual tables, because
-            // tursopg implements the catalogs as virtual tables, so a catalog
-            // stored as a B-tree table would not be refused. A lookup of the
-            // relnamespace and relkind of the referenced relation in pg_class
-            // would replace it.
+            // tursopg serves every catalog either as a virtual table or
+            // through a virtual table overlay, so a catalog stored as a plain
+            // B-tree table without an overlay would not be refused. A lookup
+            // of the relnamespace and relkind of the referenced relation in
+            // pg_class would replace it.
             ForeignKeyTargetProblem::VirtualTable { table }
                 if is_catalog_relation_name(table) && !is_catalog_view_name(table) =>
             {

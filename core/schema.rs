@@ -8368,8 +8368,9 @@ pub enum ForeignKeyTargetProblem<'a> {
     ViewOrSequence { relation: &'a str },
     /// The referenced relation is an index.
     Index { index: &'a str },
-    /// The referenced table is a virtual table, which has no B-tree to
-    /// find parent rows in.
+    /// The referenced table is a virtual table, or a stored table read
+    /// through a virtual table overlay, so it has no plain B-tree to find
+    /// parent rows in.
     VirtualTable { table: &'a str },
     /// The foreign key names no referenced columns, and the referenced
     /// table has no primary key.

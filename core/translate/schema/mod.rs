@@ -814,7 +814,7 @@ fn validate(
             }
             table.resolve_custom_types(resolver.schema())?;
             table.check_collates_are_allowed(resolver.schema())?;
-            check_foreign_key_targets(&table, namespace.id, resolver)?;
+            check_foreign_key_targets(&table, namespace, binder)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
         table.check_stored_columns_have_no_composite_types(resolver.schema())?;
@@ -826,13 +826,17 @@ fn validate(
 /// references a table or columns that cannot be its parent key.
 fn check_foreign_key_targets(
     table: &BTreeTable,
-    namespace: NamespaceId,
-    resolver: &CatalogContext,
+    namespace: NamespaceRef,
+    binder: &Resolver,
 ) -> Result<()> {
     for fk in &table.foreign_keys {
-        resolver.dialect.checks().check_foreign_key_target(&|| {
-            foreign_key_target_problem(fk, table, namespace, resolver.schema())
-        })?;
+        binder
+            .catalog
+            .dialect
+            .checks()
+            .check_foreign_key_target(&|| {
+                foreign_key_target_problem(fk, table, namespace, binder)
+            })?;
     }
     Ok(())
 }
@@ -842,12 +846,13 @@ fn check_foreign_key_targets(
 fn foreign_key_target_problem<'a>(
     fk: &'a ForeignKey,
     table: &BTreeTable,
-    namespace: NamespaceId,
-    schema: &Schema,
+    namespace: NamespaceRef,
+    binder: &Resolver,
 ) -> Option<ForeignKeyTargetProblem<'a>> {
     use ForeignKeyTargetProblem::*;
+    let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = fk.parent_namespace == namespace
+    let references_itself = fk.parent_namespace == namespace.id
         && fk.parent_table.eq_ignore_ascii_case(table.name.as_str());
     let existing_parent;
     let parent = if references_itself {
@@ -856,6 +861,20 @@ fn foreign_key_target_problem<'a>(
         // relation_kind tells a materialized view from its B-tree table.
         match schema.relation_kind(fk.parent_namespace, parent_table) {
             Some(RelationKind::Table) => {
+                // User statements see a table with an overlay as a virtual
+                // table, not as its stored B-tree table.
+                let parent_namespace = NamespaceRef {
+                    database_id: namespace.database_id,
+                    id: fk.parent_namespace,
+                };
+                if binder
+                    .table_overlay(parent_namespace, parent_table)
+                    .is_some()
+                {
+                    return Some(VirtualTable {
+                        table: parent_table,
+                    });
+                }
                 let Some(found) = schema.get_btree_table(fk.parent_namespace, parent_table) else {
                     return Some(VirtualTable {
                         table: parent_table,
