@@ -1735,6 +1735,14 @@ impl WalCommitShared for PagerCommitShared<'_> {
     fn should_checkpoint(&self, threshold: u32) -> bool {
         self.wal.should_checkpoint(threshold)
     }
+
+    fn sync_failed(&self) -> bool {
+        self.wal.sync_failed()
+    }
+
+    fn mark_sync_failed(&self) {
+        self.wal.mark_sync_failed();
+    }
 }
 
 /// The error that a failed commit returns to its caller.

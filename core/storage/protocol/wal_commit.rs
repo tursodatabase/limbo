@@ -126,6 +126,9 @@ pub trait WalCommitShared {
     fn publish_commit(&self);
     fn release_locks(&self);
     fn should_checkpoint(&self, threshold: u32) -> bool;
+    /// A WAL fsync failed in this process.
+    fn sync_failed(&self) -> bool;
+    fn mark_sync_failed(&self);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +153,10 @@ pub enum Phase {
     Done(Outcome),
     Failed(CommitError),
 }
+
+/// The error of a WAL fsync that the core does not submit because an earlier
+/// WAL fsync failed.
+const SYNC_FAILED: CompletionError = CompletionError::IOError(std::io::ErrorKind::Other, "sync");
 
 #[derive(Debug)]
 pub struct CommitCore {
@@ -203,6 +210,12 @@ impl CommitCore {
                     }
                 }
                 Phase::AwaitHeader => match self.take_result() {
+                    // After a failed WAL fsync, a header fsync does not prove
+                    // that the header is on disk. The shell also refuses the
+                    // fsync, but the core does not depend on the shell for this.
+                    EffectResult::Ok if sh.sync_failed() => {
+                        self.phase = Phase::Failed(CommitError::HeaderSync(SYNC_FAILED));
+                    }
                     EffectResult::Ok => {
                         return self.emit(Phase::AwaitHeaderSync, Effect::SyncHeader);
                     }
@@ -214,7 +227,10 @@ impl CommitCore {
                         sh.mark_initialized();
                         self.phase = self.after_header();
                     }
-                    EffectResult::Err(e) => self.phase = Phase::Failed(CommitError::HeaderSync(e)),
+                    EffectResult::Err(e) => {
+                        sh.mark_sync_failed();
+                        self.phase = Phase::Failed(CommitError::HeaderSync(e));
+                    }
                     r => self.unexpected(r),
                 },
                 Phase::GetDbSize => return self.emit(Phase::AwaitDbSize, Effect::ReadDbSize),
@@ -269,9 +285,15 @@ impl CommitCore {
                 // before a partial write is resubmitted does not make the
                 // write durable.
                 Phase::CheckSync => {
-                    // The fsyncgate fix (7b75c455a3) adds the sync_failed poison check here.
                     let owes_sync = self.range.is_some() || sh.is_dirty();
                     if self.cfg.sync_full && owes_sync {
+                        // A failed fsync can drop the dirty pages and mark
+                        // them clean. Then a later fsync succeeds, but it
+                        // does not prove that the frames are on disk.
+                        if sh.sync_failed() {
+                            self.phase = self.sync_error(SYNC_FAILED);
+                            continue;
+                        }
                         return self.emit(Phase::AwaitSync, Effect::SyncWal);
                     }
                     self.phase = self.after_sync();
@@ -282,10 +304,8 @@ impl CommitCore {
                         self.phase = self.after_sync();
                     }
                     EffectResult::Err(e) => {
-                        if !self.cfg.data_sync_retry {
-                            panic!("fsync error (data_sync_retry=off): {e:?}");
-                        }
-                        self.phase = Phase::Failed(CommitError::Sync(e));
+                        sh.mark_sync_failed();
+                        self.phase = self.sync_error(e);
                     }
                     r => self.unexpected(r),
                 },
@@ -378,6 +398,15 @@ impl CommitCore {
         panic!("unexpected effect result {r:?} in phase {:?}", self.phase)
     }
 
+    /// The phase after a failed WAL fsync. Without data_sync_retry, a failed
+    /// fsync stops the process.
+    fn sync_error(&self, e: CompletionError) -> Phase {
+        if !self.cfg.data_sync_retry {
+            panic!("fsync error (data_sync_retry=off): {e:?}");
+        }
+        Phase::Failed(CommitError::Sync(e))
+    }
+
     fn after_header(&self) -> Phase {
         match self.cfg.mode {
             Mode::Commit => Phase::GetDbSize,
@@ -427,6 +456,7 @@ mod tests {
         max_frame: Cell<u64>,
         dirty: Cell<bool>,
         checkpoint: Cell<bool>,
+        sync_failed: Cell<bool>,
         ops: RefCell<Vec<&'static str>>,
     }
 
@@ -466,6 +496,13 @@ mod tests {
         }
         fn should_checkpoint(&self, _threshold: u32) -> bool {
             self.checkpoint.get()
+        }
+        fn sync_failed(&self) -> bool {
+            self.sync_failed.get()
+        }
+        fn mark_sync_failed(&self) {
+            self.log("mark_sync_failed");
+            self.sync_failed.set(true);
         }
     }
 
@@ -610,6 +647,45 @@ mod tests {
             Effect::SyncWal => EffectResult::Err(io_err()),
             e => happy(e),
         });
+    }
+
+    #[test]
+    fn sync_error_fails_later_commits_without_sync() {
+        let sh = FakeShared {
+            initialized: Cell::new(true),
+            ..Default::default()
+        };
+        let mut first = CommitCore::new(cfg());
+        let (_, step) = run(&mut first, &sh, |e| match e {
+            Effect::SyncWal => EffectResult::Err(io_err()),
+            e => happy(e),
+        });
+        assert_eq!(step, Step::Failed(CommitError::Sync(io_err())));
+        assert!(sh.sync_failed.get());
+
+        let mut second = CommitCore::new(cfg());
+        let (effects, step) = run(&mut second, &sh, happy);
+        assert!(!effects.contains(&Effect::SyncWal));
+        assert_eq!(step, Step::Failed(CommitError::Sync(SYNC_FAILED)));
+        assert!(!sh.ops.borrow().contains(&"publish_frames"));
+    }
+
+    #[test]
+    fn header_sync_error_fails_later_header_writes() {
+        let sh = FakeShared::default();
+        let mut first = CommitCore::new(cfg());
+        let (_, step) = run(&mut first, &sh, |e| match e {
+            Effect::SyncHeader => EffectResult::Err(io_err()),
+            e => happy(e),
+        });
+        assert_eq!(step, Step::Failed(CommitError::HeaderSync(io_err())));
+        assert!(sh.sync_failed.get());
+
+        let mut second = CommitCore::new(cfg());
+        let (effects, step) = run(&mut second, &sh, happy);
+        assert_eq!(effects, vec![Effect::WriteHeader]);
+        assert_eq!(step, Step::Failed(CommitError::HeaderSync(SYNC_FAILED)));
+        assert!(!sh.initialized.get());
     }
 
     #[test]

@@ -799,6 +799,11 @@ pub trait Wal: Debug + Send + Sync {
     /// may be reported durable, even when the committer itself has no dirty
     /// pages to write (e.g. frames inserted through [Wal::write_frame_raw]).
     fn is_dirty(&self) -> bool;
+    /// Whether a WAL fsync failed in this process. After that, no WAL fsync
+    /// proves that the frames are on disk.
+    fn sync_failed(&self) -> bool;
+    /// Record that a WAL fsync failed in this process.
+    fn mark_sync_failed(&self);
     fn get_max_frame_in_wal(&self) -> u64;
     fn get_checkpoint_seq(&self) -> u32;
     /// The epoch that pages read from this WAL are tagged with, see `Page::set_wal_tag`.
@@ -4356,6 +4361,14 @@ impl Wal for WalFile {
 
     fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
+    }
+
+    fn sync_failed(&self) -> bool {
+        self.coordination.sync_failed()
+    }
+
+    fn mark_sync_failed(&self) {
+        self.coordination.mark_sync_failed();
     }
 
     fn get_max_frame_in_wal(&self) -> u64 {
