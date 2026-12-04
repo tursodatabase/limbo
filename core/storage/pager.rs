@@ -6594,7 +6594,7 @@ impl Pager {
 
 /// Number of leaf page numbers that fit in a freelist trunk page. The first two
 /// 4-byte slots hold the next trunk page number and the leaf count.
-fn freelist_trunk_capacity(usable_space: usize) -> usize {
+pub(crate) fn freelist_trunk_capacity(usable_space: usize) -> usize {
     (usable_space / FREELIST_LEAF_PTR_SIZE).saturating_sub(2)
 }
 

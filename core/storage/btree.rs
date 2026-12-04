@@ -20,14 +20,14 @@ use crate::{
     io_yield_one,
     schema::{BTreeTable, Index},
     storage::{
-        pager::{BtreePageAllocMode, Pager},
+        pager::{freelist_trunk_capacity, BtreePageAllocMode, Pager},
         sqlite3_ondisk::{
             payload_overflows, read_u32, read_varint, write_varint, BTreeCell, DatabaseHeader,
             PageContent, PageSize, PageType, TableInteriorCell, CELL_PTR_SIZE_BYTES,
-            FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_HEADER_SIZE,
-            FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
-            FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR, INTERIOR_PAGE_HEADER_SIZE_BYTES,
-            LEAF_PAGE_HEADER_SIZE_BYTES, LEFT_CHILD_PTR_SIZE_BYTES,
+            FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+            FREELIST_TRUNK_OFFSET_LEAF_COUNT, FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
+            INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
+            LEFT_CHILD_PTR_SIZE_BYTES,
         },
         state_machines::{
             AdvanceState, CountState, EmptyTableState, MoveToRightState, MoveToState, RewindState,
@@ -8697,18 +8697,8 @@ pub enum IntegrityCheckError {
         this_page_depth: usize,
         other_page_depth: usize,
     },
-    #[error("Page {page_id} cell pointer array ends at {array_end}, after the usable space end {usable_space}")]
-    CellPointerArrayOutOfRange {
-        page_id: i64,
-        array_end: usize,
-        usable_space: usize,
-    },
-    #[error("Page {page_id} cell content area starts at {content_area}, after the usable space end {usable_space}")]
-    CellContentAreaOutOfRange {
-        page_id: i64,
-        content_area: usize,
-        usable_space: usize,
-    },
+    #[error("Page {page_id} has a corrupt b-tree page header: {detail}")]
+    CorruptPageHeader { page_id: i64, detail: String },
     #[error("Page {page_id} detected freeblock that extends page start={start} end={end}")]
     FreeBlockOutOfRange {
         page_id: i64,
@@ -9016,8 +9006,9 @@ pub fn integrity_check(
             }
             let page_pointers = contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
             let page_size = contents.as_ptr().len();
-            let max_pointers =
-                page_size.saturating_sub(FREELIST_TRUNK_HEADER_SIZE) / FREELIST_LEAF_PTR_SIZE;
+            // As SQLite's checkList: the leaves must fit in the usable space, as for the
+            // freelist code of the pager.
+            let max_pointers = freelist_trunk_capacity(pager.usable_space());
             if unlikely(page_pointers as usize > max_pointers) {
                 tracing::error!(
                     "integrity_check: freelist trunk page {} has invalid leaf count {} (max {}). header_bytes={:02x?}",
@@ -9136,27 +9127,16 @@ pub fn integrity_check(
         // 5. In case of leaf page, check if the current level(depth) is equal to other leaf pages we
         //    have seen.
         //
-        // The header values below come from the file. Check them before any read that uses them,
-        // so that a corrupt page is reported and does not make the check panic.
-        let (array_start, array_size) = contents.cell_pointer_array_offset_and_size();
-        if array_start + array_size > usable_space {
+        // The header values come from the file. Check them before any read that uses them,
+        // so that a corrupt page is reported and does not make the check panic. This is the
+        // check that cursors use, so the cell pointer array and the cell content area are
+        // inside the usable space after it.
+        if let Err(err) = check_btree_page(&page, usable_space) {
             push_integrity_error(
                 errors,
-                IntegrityCheckError::CellPointerArrayOutOfRange {
+                IntegrityCheckError::CorruptPageHeader {
                     page_id: page.get().id() as i64,
-                    array_end: array_start + array_size,
-                    usable_space,
-                },
-            )?;
-            continue;
-        }
-        if contents.cell_content_area() as usize > usable_space {
-            push_integrity_error(
-                errors,
-                IntegrityCheckError::CellContentAreaOutOfRange {
-                    page_id: page.get().id() as i64,
-                    content_area: contents.cell_content_area() as usize,
-                    usable_space,
+                    detail: err.to_string(),
                 },
             )?;
             continue;
