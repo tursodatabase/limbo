@@ -132,6 +132,9 @@ pub(crate) fn choose_function(
         return Ok(cast_result("numeric"));
     }
     let args = args();
+    if name == "~~*" {
+        return crate::operators::choose_ilike(&args);
+    }
     if PROCS.iter().any(|row| row.name == name) {
         check_arguments_that_never_cast(&name, &args)?;
     }

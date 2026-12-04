@@ -10,7 +10,8 @@ use crate::pg_type::{
 };
 use turso_core::ast;
 use turso_core::dialect::{
-    CastContext, ChosenOperator, EngineType, OperandType, OperatorChoice, OperatorFunction,
+    CastContext, ChosenFunction, ChosenOperator, EngineType, FunctionChoice, OperandType,
+    OperatorChoice, OperatorFunction,
 };
 use turso_core::types::Type as _;
 use turso_core::Result;
@@ -59,8 +60,8 @@ pub(crate) struct Operator {
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     check_enum_operands(op, operands)?;
-    if op == "~~" {
-        return choose_like(operands);
+    if matches!(op, "~~" | "~~*") {
+        return choose_like(op, operands);
     }
     if let Some(choice) = jsonb_operator_choice(op, operands) {
         return choice;
@@ -233,11 +234,23 @@ fn enum_concatenation(operands: &[OperandType]) -> Option<OperatorChoice> {
     }))
 }
 
-/// The choice of `~~`, which is `LIKE`. The engine's own LIKE ignores case and
-/// has no default escape character, so a function of the frontend runs every
-/// LIKE: `bytealike` when an operand is bytea, and `textlike` for the others.
-/// The operand types are checked when they are all known.
-fn choose_like(operands: &[OperandType]) -> Result<OperatorChoice> {
+/// The function that runs `ILIKE` for operands of these types, which the translator writes as a call of `~~*`.
+pub(crate) fn choose_ilike(operands: &[OperandType]) -> Result<FunctionChoice> {
+    choose_like("~~*", operands)?;
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: vec![],
+        cast_result: None,
+    }))
+}
+
+/// The choice of `~~`, which is `LIKE`, and of `~~*`, which is `ILIKE`. The
+/// engine's own LIKE ignores case and has no default escape character, so a
+/// function of the frontend runs every one: `bytealike` when an operand is
+/// bytea, `textlike` for the others, and `~~*` for ILIKE, which keeps the
+/// spaces of a bpchar as `bpchariclike` does. The operand
+/// types are checked when they are all known.
+fn choose_like(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     if let Some(types) = checked_operand_types(operands) {
         if has_bytea(&types) {
             if let Some(choice) = bytea_operator_choice("~~", &types) {
@@ -248,19 +261,19 @@ fn choose_like(operands: &[OperandType]) -> Result<OperatorChoice> {
                 .iter()
                 .map(|ty| ty.as_ref().map(|ty| ty.oid))
                 .collect();
-            check_operator("~~", &oids, text_is_a_guess(&types))?;
+            check_operator(op, &oids, text_is_a_guess(&types))?;
         }
     }
     let row = OPERATORS
         .iter()
-        .find(|row| row.name == "~~" && row.left == TEXT && row.right == TEXT)
-        .expect("OPERATORS has the row of ~~ for text");
+        .find(|row| row.name == op && row.left == TEXT && row.right == TEXT)
+        .expect("OPERATORS has the row of the operator for text");
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: vec![],
         cast_operands: vec![],
         function: Some(OperatorFunction {
-            name: "textlike".to_string(),
+            name: if op == "~~*" { "~~*" } else { "textlike" }.to_string(),
             result: ast::Type {
                 name: "boolean".to_string(),
                 size: None,
@@ -1824,6 +1837,8 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1208, "!~~", NAME, TEXT, BOOL, 0, 1207, false, false),
     (1209, "~~", TEXT, TEXT, BOOL, 0, 1210, false, false),
     (1210, "!~~", TEXT, TEXT, BOOL, 0, 1209, false, false),
+    (1211, "~~", BPCHAR, TEXT, BOOL, 0, 1212, false, false),
+    (1212, "!~~", BPCHAR, TEXT, BOOL, 0, 1211, false, false),
     (1220, "=", MACADDR, MACADDR, BOOL, 1220, 1221, true, true),
     (1221, "<>", MACADDR, MACADDR, BOOL, 1221, 1220, false, false),
     (1222, "<", MACADDR, MACADDR, BOOL, 1224, 1225, false, false),
@@ -1842,6 +1857,10 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1325, ">=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1323, 1322, false, false),
     (1625, "~~*", NAME, TEXT, BOOL, 0, 1626, false, false),
     (1626, "!~~*", NAME, TEXT, BOOL, 0, 1625, false, false),
+    (1627, "~~*", TEXT, TEXT, BOOL, 0, 1628, false, false),
+    (1628, "!~~*", TEXT, TEXT, BOOL, 0, 1627, false, false),
+    (1629, "~~*", BPCHAR, TEXT, BOOL, 0, 1630, false, false),
+    (1630, "!~~*", BPCHAR, TEXT, BOOL, 0, 1629, false, false),
     (1694, "<=", BOOL, BOOL, BOOL, 1695, 59, false, false),
     (1695, ">=", BOOL, BOOL, BOOL, 1694, 58, false, false),
     (1751, "-", NONE, NUMERIC, NUMERIC, 0, 0, false, false),

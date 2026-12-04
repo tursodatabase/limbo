@@ -511,3 +511,10 @@ test varchar-array-takes-elements-that-fit-and-null {
 expect {
     ab,abc|3
 }
+
+test ilike-of-a-bpchar-keeps-its-trailing-spaces {
+    SELECT 'a  '::bpchar ILIKE 'A  ', 'a  '::bpchar ILIKE 'A', 'a  '::bpchar NOT ILIKE 'A  ', 'a  '::bpchar LIKE 'a  ', 'Ab'::char(4) ILIKE 'a%';
+}
+expect {
+    t|f|f|t|t
+}

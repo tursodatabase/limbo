@@ -4797,14 +4797,7 @@ impl PostgreSQLTranslator {
                 "Missing right expression for LIKE operator".to_string(),
             ));
         };
-        let fold_case = |expr: ast::Expr| {
-            if ignore_case {
-                function_call("lower", vec![expr])
-            } else {
-                expr
-            }
-        };
-        let lhs = fold_case(self.translate_operand(lexpr)?);
+        let lhs = self.translate_operand(lexpr)?;
 
         // The dialect chooses the function that runs `~~` for the types of the
         // operands: SQLite's own LIKE ignores case and has no default escape
@@ -4818,7 +4811,14 @@ impl PostgreSQLTranslator {
                 "CREATE INDEX does not support LIKE with ESCAPE".to_string(),
             ));
         }
-        let rhs = fold_case(rhs);
+        if ignore_case {
+            let call = function_call("~~*", vec![lhs, rhs]);
+            return Ok(if not {
+                ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
+            } else {
+                call
+            });
+        }
         Ok(ast::Expr::Like {
             lhs: Box::new(lhs),
             not,
@@ -12359,23 +12359,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ilike_translation_folds_case_of_both_sides() {
+    fn test_ilike_translation_calls_the_operator() {
         let where_expr = where_clause_of("SELECT * FROM users WHERE name ILIKE 'John%'");
-        let ast::Expr::Like {
-            lhs,
-            op: ast::LikeOperator::Like,
-            rhs,
-            ..
-        } = &where_expr
-        else {
-            panic!("Expected LIKE expression but got: {where_expr:?}");
-        };
-        for side in [lhs, rhs] {
-            assert!(
-                matches!(&**side, ast::Expr::FunctionCall { name, .. } if name.as_str() == "lower"),
-                "Expected lower() call but got: {side:?}"
-            );
-        }
+        assert!(
+            matches!(&where_expr, ast::Expr::FunctionCall { name, args, .. } if name.as_str() == "~~*" && args.len() == 2),
+            "Expected a call of ~~* but got: {where_expr:?}"
+        );
     }
 
     #[test]

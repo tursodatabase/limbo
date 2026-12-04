@@ -417,7 +417,8 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             "bigint out of range", None,
         ))?,
         "pg_cast"(FunctionArity::Exact(3), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
-        "textlike"(FunctionArity::Exact(2), true) => exec_textlike(args)?,
+        "textlike"(FunctionArity::Exact(2), true) => exec_textlike(args, false)?,
+        "~~*"(FunctionArity::Exact(2), true) => exec_textlike(args, true)?,
         "like_escape"(FunctionArity::Exact(2), true) => exec_like_escape(args)?,
         "similar_to_escape"(FunctionArity::OneOf(&[1, 2]), true) => exec_similar_to_escape(args)?,
         "booleq"(FunctionArity::Exact(2), true) => Boolean(args[0].get_value() == args[1].get_value()),
@@ -2427,13 +2428,24 @@ fn push_json_string(string: &str, out: &mut String) {
     out.push('"');
 }
 
-fn exec_textlike(args: &[Register]) -> Result<Option<Boolean>> {
+fn exec_textlike(args: &[Register], ignore_case: bool) -> Result<Option<Boolean>> {
     let (Some(text), Some(pattern)) = (
         args[0].get_value().cast_text_ref(),
         args[1].get_value().cast_text_ref(),
     ) else {
         return Ok(None);
     };
+    if ignore_case {
+        return Ok(Some(Boolean(like_matches(
+            String::from_utf8_lossy(text.as_bytes())
+                .to_lowercase()
+                .as_bytes(),
+            String::from_utf8_lossy(pattern.as_bytes())
+                .to_lowercase()
+                .as_bytes(),
+            utf8_char_len,
+        )?)));
+    }
     Ok(Some(Boolean(like_matches(
         text.as_bytes(),
         pattern.as_bytes(),

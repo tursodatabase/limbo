@@ -113,15 +113,11 @@ expect {
 }
 
 # B-12: ILIKE non-ASCII
-@compat-gap "operator:text ~~* text"
 test ilike-non-ascii {
     SELECT 'Ärger' ILIKE 'ä%';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 # B-14: NOT LIKE / NOT ILIKE
