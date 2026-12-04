@@ -1083,7 +1083,6 @@ expect @tursopg error {
     cannot compare type oid with type int4
 }
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-joins-using-integer-column {
     SELECT count(*) FROM t JOIN t2 USING (o);
@@ -1091,22 +1090,13 @@ test oid-joins-using-integer-column {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type oid with type int4
-}
 
-@compat-gap "operator:oid = int4"
 @setup oid_paths
 test oid-natural-joins-integer-column {
     SELECT count(*) FROM t NATURAL JOIN t2;
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type oid with type int4
 }
 
 @setup oid_paths

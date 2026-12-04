@@ -188,3 +188,32 @@ test union-of-json-and-jsonb-has-no-common-type {
 expect error {
     UNION could not convert type jsonb to json
 }
+
+test coalesce-of-an-enum-and-a-text-has-no-common-type {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE m (e mood, t text);
+    INSERT INTO m VALUES ('sad', 'x');
+    SELECT coalesce(e, t) FROM m;
+}
+@sqlstate 42804
+expect error {
+    COALESCE types mood and text cannot be matched
+}
+
+test a-literal-is-read-as-the-common-type {
+    CREATE TABLE d (d date, t timestamptz);
+    INSERT INTO d VALUES ('2024-01-01', '2024-01-03 10:00:00+00');
+    SELECT x FROM (SELECT '2024-01-02' AS x UNION ALL SELECT d FROM d) s ORDER BY 1;
+    SELECT x FROM (VALUES ('2024-01-02'), ('2024-01-01'::date)) v(x) ORDER BY 1;
+    SELECT coalesce('2024-01-02', d), coalesce(NULL, d, '2024-01-05') FROM d;
+    SELECT x FROM (SELECT '2024-01-02' AS x UNION ALL SELECT t FROM d) s ORDER BY 1;
+}
+expect {
+    2024-01-01
+    2024-01-02
+    2024-01-01
+    2024-01-02
+    2024-01-02|2024-01-01
+    2024-01-02 00:00:00+00
+    2024-01-03 10:00:00+00
+}
