@@ -191,11 +191,9 @@ pub enum ColumnTypeKind {
     /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
     /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
     Builtin,
-    /// A user- or built-in custom type defined with
-    /// `CREATE TYPE name BASE primitive ENCODE ...`. Has an
-    /// underlying primitive (see `base_type`) and an encode pipeline.
-    /// Built-in types like `uuid`, `boolean`, `numeric` register through
-    /// this path too.
+    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
+    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
+    /// primitive (see `base_type`) and an encode pipeline.
     Custom,
     /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
     /// Shares an underlying primitive with its base type but adds CHECK

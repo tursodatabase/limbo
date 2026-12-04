@@ -1885,23 +1885,6 @@ pub struct DomainConstraint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CreateTypeBody {
-    /// Custom type with encode (e.g., varchar, email)
-    CustomType {
-        /// type parameters, e.g. `(value text, maxlen integer)` for varchar
-        params: Vec<TypeParam>,
-        /// base storage type: "text", "integer", "real", "blob"
-        base: String,
-        /// encode expression (called on write), uses `value` placeholder for input
-        encode: Option<Box<Expr>>,
-        /// coerce expression (called on write after encode, and by a CAST with
-        /// type parameters). Rounds or rejects the encoded `value` to fit the
-        /// type parameters, which only this expression can reference.
-        coerce: Option<Box<Expr>>,
-        /// operator-to-function mappings
-        operators: Vec<TypeOperator>,
-        /// default expression for columns of this type
-        default: Option<Box<Expr>>,
-    },
     /// `CREATE TYPE name AS STRUCT(field1 type1, field2 type2, ...)`
     Struct(Vec<TypeField>),
     /// `CREATE TYPE name AS UNION(variant1 type1, variant2 type2, ...)`

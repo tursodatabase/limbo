@@ -93,12 +93,11 @@ fn custom_type_features_are_refused() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     for sql in [
-        "CREATE TYPE cents BASE integer ENCODE value * 100",
         "CREATE TYPE mood AS ENUM ('sad', 'ok')",
         "CREATE TYPE point AS STRUCT(x INT, y INT)",
         "CREATE TYPE id AS UNION(a INT, b TEXT)",
         "CREATE DOMAIN positive AS integer CHECK (value > 0)",
-        "DROP TYPE cents",
+        "DROP TYPE mood",
         "DROP DOMAIN positive",
         "CREATE TABLE t(a INTEGER[]) STRICT",
         "SELECT ARRAY[1, 2]",
@@ -116,6 +115,16 @@ fn custom_type_features_are_refused() {
 }
 
 #[test]
+fn the_base_syntax_of_create_type_is_a_syntax_error() {
+    let db = open(":memory:", DatabaseOpts::new(), Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let error = error_of(conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100"));
+    assert!(error.contains("after the type name"), "{error}");
+}
+
+#[test]
 fn a_database_with_custom_types_is_refused() {
     let temp_dir = TempDir::new().unwrap();
     let cases = [
@@ -126,7 +135,7 @@ fn a_database_with_custom_types_is_refused() {
         ),
         (
             "created_type.db",
-            "CREATE TYPE neg BASE integer ENCODE -value",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
             "the database has a table of custom types",
         ),
     ];

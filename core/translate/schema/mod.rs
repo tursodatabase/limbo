@@ -3054,38 +3054,6 @@ pub fn translate_create_type(
     }
     check_name_not_cast_to("type", &normalized_name, resolver)?;
 
-    // Validate encode and coerce expressions for safety (only for custom types)
-    if let ast::CreateTypeBody::CustomType {
-        ref params,
-        ref encode,
-        ref coerce,
-        ..
-    } = body
-    {
-        if let Some(ref encode) = encode {
-            validate_type_expr(encode, "ENCODE", &resolver.catalog)?;
-        }
-        if let Some(ref coerce) = coerce {
-            validate_type_expr(coerce, "COERCE", &resolver.catalog)?;
-        }
-        crate::schema::check_type_param_use(params, encode)?;
-        let type_def = TypeDef::from_create_type(
-            resolver.schema().enum_ranks(),
-            crate::type_ordering::RankSource::Added,
-            &normalized_name,
-            body,
-            String::new(),
-        )?;
-        resolver
-            .schema()
-            .plain_value_type(&normalized_name, type_def.value_input_type())?;
-        // A CAST to the type from its own COERCE would run that COERCE again
-        // without end.
-        if type_def_uses_type(&type_def, &type_registry_key(&normalized_name))? {
-            bail_parse_error!("cannot create type {normalized_name}: it casts to itself");
-        }
-    }
-
     // Build canonical SQL (without IF NOT EXISTS) for persistence.
     let sql = match body {
         ast::CreateTypeBody::Enum { labels, identity } => {
@@ -3158,61 +3126,7 @@ pub fn translate_create_type(
 /// Build canonical CREATE TYPE SQL from a normalized name and parsed body.
 fn build_create_type_sql(name: &str, body: &ast::CreateTypeBody) -> Result<String> {
     use crate::util::quote_identifier as quote_ident;
-    fn quote_string_literal(s: &str) -> String {
-        s.replace('\'', "''")
-    }
-
     Ok(match body {
-        ast::CreateTypeBody::CustomType {
-            params,
-            base,
-            encode,
-            coerce,
-            default,
-            operators,
-        } => {
-            let mut sql = if params.is_empty() {
-                format!(
-                    "CREATE TYPE {} BASE {}",
-                    quote_ident(name),
-                    quote_ident(base)
-                )
-            } else {
-                let param_strs: Vec<String> = params
-                    .iter()
-                    .map(|p| match &p.ty {
-                        Some(ty) => format!("{} {}", quote_ident(&p.name), ty),
-                        None => quote_ident(&p.name),
-                    })
-                    .collect();
-                format!(
-                    "CREATE TYPE {}({}) BASE {}",
-                    quote_ident(name),
-                    param_strs.join(", "),
-                    quote_ident(base)
-                )
-            };
-            if let Some(ref encode) = encode {
-                sql.push_str(&format!(" ENCODE {encode}"));
-            }
-            if let Some(ref coerce) = coerce {
-                sql.push_str(&format!(" COERCE {coerce}"));
-            }
-            if let Some(ref default) = default {
-                sql.push_str(&format!(" DEFAULT {default}"));
-            }
-            for op in operators {
-                match &op.func_name {
-                    Some(func_name) => sql.push_str(&format!(
-                        " OPERATOR '{}' {}",
-                        quote_string_literal(&op.op),
-                        quote_ident(func_name)
-                    )),
-                    None => sql.push_str(&format!(" OPERATOR '{}'", quote_string_literal(&op.op))),
-                }
-            }
-            sql
-        }
         ast::CreateTypeBody::Struct(fields) => {
             let field_strs: Vec<String> = fields
                 .iter()
