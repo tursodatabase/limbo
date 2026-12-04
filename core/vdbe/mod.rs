@@ -29,6 +29,7 @@ pub mod array;
 pub mod array_value;
 pub mod bloom_filter;
 pub mod builder;
+mod diff_trace;
 pub mod execute;
 pub mod explain;
 #[allow(dead_code)]
@@ -1154,6 +1155,8 @@ pub struct ProgramState {
     caller: Option<CallerRegisters>,
     /// Trace state: register snapshot for diffing.
     pre_op_registers: Option<Box<[String]>>,
+    /// The state of the `TURSO_VDBE_DIFF_TRACE` run of this statement.
+    diff_trace: diff_trace::DiffTrace,
     pub(crate) result_row: Option<Row>,
     last_compare: Option<std::cmp::Ordering>,
     deferred_seeks: Vec<Option<DeferredSeekState>>,
@@ -1347,7 +1350,11 @@ impl ProgramState {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
         let cursor_databases = vec![None; max_cursors];
         let cursor_seqs = vec![0i64; max_cursors];
-        let registers = registers::Registers::new(max_registers, nan_policy);
+        let mut registers = registers::Registers::new(max_registers, nan_policy);
+        let diff_trace = diff_trace::DiffTrace::new();
+        if diff_trace.is_recording() {
+            diff_trace::fill_undefined(&mut registers);
+        }
         Self {
             check_countdown: 1,
             countdown_synced: 1,
@@ -1368,6 +1375,7 @@ impl ProgramState {
             registers,
             caller: None,
             pre_op_registers: None,
+            diff_trace,
             result_row: None,
             last_compare: None,
             deferred_seeks: vec![None; max_cursors],
@@ -1644,6 +1652,7 @@ impl ProgramState {
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
         self.pending_fresh_tx = None;
+        diff_trace::restart(self);
     }
 
     /// Removes this statement from the connection's counts of reading and
@@ -2796,7 +2805,8 @@ impl Program {
         }
         let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
         let vdbe_trace = connection.get_vdbe_trace();
-        let result = if enable_tracing || vdbe_trace {
+        let diff_trace = state.diff_trace.is_recording();
+        let result = if enable_tracing || vdbe_trace || diff_trace {
             dispatch_loop_traced(
                 self,
                 state,
@@ -2809,6 +2819,13 @@ impl Program {
         } else {
             dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
         };
+        if diff_trace {
+            diff_trace::after_step(
+                state,
+                matches!(result, ProgramStep::Done),
+                matches!(result, ProgramStep::Error(_)),
+            );
+        }
         match &result {
             ProgramStep::Row => {}
             ProgramStep::Done => {
@@ -2863,6 +2880,9 @@ impl Program {
             enable_tracing: bool,
             vdbe_trace: bool,
         ) -> ProgramStep {
+            // The diff trace is read one time for each step call, so that the
+            // loop without trace does no work for it.
+            let diff_trace = TRACE && state.diff_trace.is_recording();
             // Reborrow the instruction list once: reloading it through `program`
             // every iteration defeats LLVM's hoisting because the opcode call
             // below is opaque to it.
@@ -2903,7 +2923,7 @@ impl Program {
 
                     let insn = &insns[state.pc as usize];
                     if TRACE {
-                        program.trace_step(state, insn, enable_tracing, vdbe_trace);
+                        program.trace_step(state, insn, enable_tracing, vdbe_trace, diff_trace);
                     }
 
                     // The opcodes that run once per row of a scan are matched here
@@ -2915,13 +2935,17 @@ impl Program {
                     // A finished instruction needs no metrics write: the
                     // countdown step counted it.
                     macro_rules! step_inline {
-                        ($op:path) => {
-                            match $op(program, state, insn, connection, pager) {
+                        ($op:path) => {{
+                            let result = $op(program, state, insn, connection, pager);
+                            if TRACE && diff_trace {
+                                trace_result(state, &result);
+                            }
+                            match result {
                                 Ok(InsnFunctionStepResult::Step) => continue,
                                 Ok(InsnFunctionStepResult::Row) => return ProgramStep::Row,
                                 other => other,
                             }
-                        };
+                        }};
                     }
                     let result = match insn {
                         Insn::Next { .. } => step_inline!(execute::op_next),
@@ -2942,7 +2966,14 @@ impl Program {
                         Insn::Gosub { .. } => step_inline!(execute::op_gosub),
                         Insn::Return { .. } => step_inline!(execute::op_return),
                         Insn::Integer { .. } => step_inline!(execute::op_integer),
-                        _ => insn.to_function()(program, state, insn, connection, pager),
+                        _ => {
+                            let result =
+                                insn.to_function()(program, state, insn, connection, pager);
+                            if TRACE && diff_trace {
+                                trace_result(state, &result);
+                            }
+                            result
+                        }
                     };
                     // The two outcomes of every row are tested here, one compare
                     // each; the rest settles out of line.
@@ -2959,6 +2990,21 @@ impl Program {
                         None => continue 'io_check,
                     }
                 }
+            }
+
+            #[inline(never)]
+            fn trace_result(state: &mut ProgramState, result: &execute::InsnResult) {
+                diff_trace::after_insn(
+                    state,
+                    matches!(
+                        result,
+                        Ok(InsnFunctionStepResult::Step
+                            | InsnFunctionStepResult::Row
+                            | InsnFunctionStepResult::Done)
+                    ),
+                    matches!(result, Ok(InsnFunctionStepResult::Step)),
+                    result.is_err(),
+                );
             }
 
             #[inline(never)]
@@ -3269,12 +3315,16 @@ impl Program {
         insn: &Insn,
         enable_tracing: bool,
         vdbe_trace: bool,
+        diff_trace: bool,
     ) {
         if enable_tracing {
             trace_insn(self, state.pc as InsnReference, insn);
             crate::stack::trace_remaining("program_step:opcode");
         }
         self.trace_registers(state, insn, vdbe_trace);
+        if diff_trace {
+            diff_trace::before_insn(self, state);
+        }
     }
 
     /// An instruction, or the finish of a FAIL error, that waits for IO: the

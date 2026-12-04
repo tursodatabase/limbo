@@ -2175,3 +2175,87 @@ fn command_result_kind_preserves_effects_errors_and_completion() {
     assert_eq!(schema.result_kind(), Command);
     assert!(schema.run_ignore_rows().is_err());
 }
+
+/// PostgreSQL computes the stored generated columns before it checks NOT NULL,
+/// so the DETAIL of a NOT NULL error shows their values. Before the fix, the
+/// DETAIL showed NULL or the generated value of the previous row.
+#[test]
+fn not_null_details_show_stored_generated_values() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, a numeric(10,2), \
+         g numeric(10,2) GENERATED ALWAYS AS (a * 2) STORED)",
+        "CREATE TABLE b (id int PRIMARY KEY, x int, \
+         g boolean GENERATED ALWAYS AS (x > 0) STORED, n int NOT NULL)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The details are the ones that PostgreSQL 18 gives.
+    for (sql, detail) in [
+        (
+            "INSERT INTO t (id, a) VALUES (NULL, 7.5)",
+            "Failing row contains (null, 7.50, 15.00).",
+        ),
+        (
+            "INSERT INTO t (id, a) VALUES (1, 1.5), (NULL, 7.5)",
+            "Failing row contains (null, 7.50, 15.00).",
+        ),
+        (
+            "INSERT INTO b (id, x, n) VALUES (1, 5, NULL)",
+            "Failing row contains (1, 5, t, null).",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some(detail),
+            "{sql}"
+        );
+    }
+}
+
+/// The DO UPDATE arm of an UPSERT reports its NOT NULL and primary key
+/// errors in the PostgreSQL form. Before the fix, these errors had the SQLite
+/// text, for example "NOT NULL constraint failed: t.a".
+#[test]
+fn upsert_do_update_errors_have_postgres_form() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, a int NOT NULL, b numeric(5,2), c boolean)",
+        "INSERT INTO t VALUES (1, 1, 2.5, true)",
+        "CREATE TABLE u (id int PRIMARY KEY, b text UNIQUE)",
+        "INSERT INTO u VALUES (1, 'x'), (2, 'y')",
+        "CREATE TABLE g (id int PRIMARY KEY, a int, \
+         s int GENERATED ALWAYS AS (a * 2) STORED NOT NULL)",
+        "INSERT INTO g (id, a) VALUES (1, 1)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The errors are the ones that PostgreSQL 18 gives.
+    for (sql, sqlstate, message, detail) in [
+        (
+            "INSERT INTO t VALUES (1, 5, 1, false) ON CONFLICT (id) DO UPDATE SET a = NULL",
+            "23502",
+            "null value in column \"a\" of relation \"t\" violates not-null constraint",
+            "Failing row contains (1, null, 2.50, t).",
+        ),
+        (
+            "INSERT INTO u VALUES (3, 'y') ON CONFLICT (b) DO UPDATE SET id = 1",
+            "23505",
+            "duplicate key value violates unique constraint \"u_pkey\"",
+            "Key (id)=(1) already exists.",
+        ),
+        (
+            "INSERT INTO g (id, a) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET a = NULL",
+            "23502",
+            "null value in column \"s\" of relation \"g\" violates not-null constraint",
+            "Failing row contains (1, null, null).",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        let report = constraint_violation(&e);
+        assert_eq!(report.sqlstate, sqlstate, "{sql}");
+        assert_eq!(report.message, message, "{sql}");
+        assert_eq!(report.detail.as_deref(), Some(detail), "{sql}");
+    }
+}

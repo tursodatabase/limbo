@@ -963,6 +963,30 @@ pub trait Dialect: Send + Sync + 'static {
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
         ForeignKeyColumnCountCheck::WhenParsed
     }
+
+    /// Whether INSERT computes the stored generated columns of a row before
+    /// it checks NOT NULL on the other columns.
+    ///
+    /// PostgreSQL does (ExecComputeStoredGenerated runs before
+    /// ExecConstraints), so the DETAIL of a NOT NULL error shows the
+    /// generated values. SQLite checks the other columns first, because a
+    /// NOT NULL ON CONFLICT REPLACE can change a value that a generated
+    /// column reads.
+    fn computes_generated_columns_before_not_null(&self) -> bool {
+        false
+    }
+
+    /// Fails when the DEFAULT of the column `column_name` cannot be written to
+    /// a column of the type `column_type`. `source` gives the type of the
+    /// DEFAULT.
+    fn check_column_default(
+        &self,
+        _column_name: &str,
+        _source: &dyn Fn() -> CastSource,
+        _column_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The message of the default [Dialect::undefined_operator_error].

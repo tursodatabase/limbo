@@ -624,6 +624,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn computes_generated_columns_before_not_null(&self) -> bool {
+        true
+    }
+
     fn allows_qualified_columns_in_index_terms(&self) -> bool {
         true
     }

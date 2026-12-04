@@ -1,0 +1,49 @@
+name: VDBE Lean checker
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  vdbe-lean:
+    name: Check sqltest VDBE programs with the Lean checker
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # The trace needs a debug build (core/vdbe/diff_trace.rs), so this job
+      # does not share the release build of the sqltest jobs.
+      - uses: useblacksmith/rust-cache@v3
+        with:
+          prefix-key: "v1-rust-debug"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cache elan and lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            formal/vdbe-lean/.lake
+          key: vdbe-lean-${{ runner.os }}-${{ hashFiles('formal/vdbe-lean/lean-toolchain', 'formal/vdbe-lean/lake-manifest.json', 'formal/vdbe-lean/**/*.lean') }}
+          restore-keys: |
+            vdbe-lean-${{ runner.os }}-
+      - name: Install elan
+        run: |
+          # elan v4.3.0. elan installs the toolchain of formal/vdbe-lean/lean-toolchain.
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/84d03798dd00e4f887183add4b577dac8ceebdcd/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+            sh "$RUNNER_TEMP/elan-init.sh" --default-toolchain none -y
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check programs and replay the trace
+        env:
+          VDBE_CI_DIR: ${{ runner.temp }}/vdbe-lean-ci
+        run: formal/vdbe-lean/ci.sh
