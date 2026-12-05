@@ -1294,6 +1294,12 @@ pub struct NamespaceSchema {
     incremental_views: HashMap<String, Arc<Mutex<IncrementalView>>>,
 
     views: ViewsMap,
+    /// The names of `views` in the order in which they were added. The schema
+    /// load of a SQLite database adds the views in the order of their rows in
+    /// sqlite_schema, and CREATE VIEW adds a view at the end. ALTER TABLE
+    /// tests the views in this order, as SQLite does, so the error names the
+    /// same view.
+    view_order: VecDeque<String>,
 
     /// table_name to list of triggers
     triggers: HashMap<String, VecDeque<Arc<Trigger>>>,
@@ -1829,10 +1835,18 @@ impl Schema {
 
     /// The views of the namespace, as the names they are looked up by and the views.
     pub fn views(&self, namespace: NamespaceId) -> impl Iterator<Item = (&str, &Arc<View>)> {
-        self.namespace(namespace)
-            .views
-            .iter()
-            .map(|(name, view)| (name.as_str(), view))
+        let objects = self.namespace(namespace);
+        turso_debug_assert!(
+            objects.view_order.len() == objects.views.len(),
+            "view_order has each view once"
+        );
+        objects.view_order.iter().map(|name| {
+            let view = objects
+                .views
+                .get(name)
+                .expect("each name in view_order is in views");
+            (name.as_str(), view)
+        })
     }
 
     pub fn view_mut(&mut self, namespace: NamespaceId, name: &str) -> Option<&mut Arc<View>> {
@@ -2792,6 +2806,7 @@ impl Schema {
 
         if objects.views.contains_key(&name) {
             objects.views.remove(&name);
+            objects.view_order.retain(|view| view != &name);
             Ok(())
         } else if objects.incremental_views.contains_key(&name)
             || objects
@@ -2931,9 +2946,9 @@ impl Schema {
     pub fn add_view(&mut self, namespace: NamespaceId, view: View) -> Result<()> {
         self.check_object_name_conflict(namespace, &view.name, SchemaObjectType::View)?;
         let name = normalize_ident(&view.name);
-        self.namespace_mut(namespace)
-            .views
-            .insert(name, Arc::new(view));
+        let objects = self.namespace_mut(namespace);
+        objects.view_order.try_push_back(name.clone())?;
+        objects.views.insert(name, Arc::new(view));
         Ok(())
     }
 
@@ -5519,6 +5534,7 @@ impl TryClone for NamespaceSchema {
             .iter()
             .map(|(name, view)| (name.clone(), Arc::clone(view)))
             .try_collect()?;
+        let view_order = self.view_order.iter().cloned().try_collect()?;
         let triggers = self
             .triggers
             .iter()
@@ -5537,6 +5553,7 @@ impl TryClone for NamespaceSchema {
             tables,
             incremental_views,
             views,
+            view_order,
             triggers,
             indexes,
             table_to_materialized_views: self.table_to_materialized_views.try_clone()?,
