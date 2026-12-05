@@ -3,6 +3,7 @@ use super::members::{
     emit_add_to_member, emit_exact_value_record, emit_first_member, emit_member_key,
     member_columns_width, MemberTable,
 };
+use super::operator_table_and_index;
 use super::output::{EmittedNodeOutput, NodeOutputContract};
 use super::plan::OperatorStateDef;
 use super::stream::{
@@ -10,7 +11,6 @@ use super::stream::{
 };
 use crate::ast;
 use crate::incremental::dag;
-use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::translate::collate::CollationSeq;
 use crate::turso_assert;
@@ -123,8 +123,6 @@ fn append_union_all_branch(
     let loop_label = program.allocate_label();
     let record_start = program.alloc_registers(output.record_width());
     let source_identity_start = program.alloc_registers(input.identity_width());
-    let record_reg = program.alloc_register();
-    let rowid_reg = program.alloc_register();
 
     program.emit_insn(Insn::Rewind {
         cursor_id: input.cursor_id,
@@ -179,25 +177,7 @@ fn append_union_all_branch(
         dest: record_start + output.weight_column,
         default: None,
     });
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(record_start),
-        count: to_u32(output.record_width()),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::NewRowid {
-        cursor: output.cursor_id,
-        rowid_reg,
-        prev_largest_reg: 0,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: output.cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: String::new(),
-    });
+    output.emit_append(program, record_start);
     program.emit_insn(Insn::Next {
         cursor_id: input.cursor_id,
         pc_if_next: loop_label,
@@ -334,41 +314,12 @@ fn emit_deduplicating_set_op(
     );
 
     let state_table_name = operator_state.state_table_name()?.to_string();
-    let state_table = schema
-        .get_btree_table(NamespaceId::ROOT, &state_table_name)
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "state table {state_table_name} of materialized view {view_name} not found"
-            ))
-        })?;
-    let state_index = schema
-        .get_indices(NamespaceId::ROOT, &state_table_name)
-        .next()
-        .cloned()
-        .ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "state table {state_table_name} of materialized view {view_name} has no index"
-            ))
-        })?;
+    let (state_table, state_index) =
+        operator_table_and_index(schema, "state table", &state_table_name, view_name)?;
     // Trailing UNION ALL rows preserve source identity in the auxiliary table.
     let (append_table_name, append_table, append_index) = if materializes_append {
         let name = operator_state.set_op_identity_table_name()?.to_string();
-        let table = schema
-            .get_btree_table(NamespaceId::ROOT, &name)
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "append table {name} of materialized view {view_name} not found"
-                ))
-            })?;
-        let index = schema
-            .get_indices(NamespaceId::ROOT, &name)
-            .next()
-            .cloned()
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "append table {name} of materialized view {view_name} has no index"
-                ))
-            })?;
+        let (table, index) = operator_table_and_index(schema, "append table", &name, view_name)?;
         (name, table, index)
     } else {
         (
