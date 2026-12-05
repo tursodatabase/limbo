@@ -7,5 +7,6 @@
 //! can translate it to Lean.
 #![cfg_attr(not(test), no_std)]
 
+pub mod wal_checkpoint;
 pub mod wal_commit;
 pub mod wal_read;
