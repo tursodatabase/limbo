@@ -218,6 +218,7 @@ pub fn translate_create_index(
         .as_deref()
         .map(|expr| bind(expr, SelfReference::PartialIndexWhere))
         .transpose()?;
+    let mut bound_terms = Vec::new();
     for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
         let (_, base_expr) = extract_collation(&term.expr, Some(&resolver.catalog))?;
         // SQLite's sqlite3StringToId: a string alone names a column.
@@ -235,6 +236,21 @@ pub fn translate_create_index(
             SelfReference::IndexExpression,
             resolver,
         )?;
+        bound_terms.push(expr);
+    }
+    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
+    // As in PostgreSQL's DefineIndex, the WHERE clause is checked first, and
+    // both are checked only when all the names are bound.
+    let predicate = bound_where_clause
+        .iter()
+        .map(|expr| (expr, SelfReference::PartialIndexWhere));
+    let terms = bound_terms
+        .iter()
+        .map(|expr| (expr, SelfReference::IndexExpression));
+    for (expr, kind) in predicate.chain(terms) {
+        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
+            expr, &tbl, kind, resolver,
+        )?;
     }
     let columns = resolver.with_schema(database_id, |schema| {
         resolve_sorted_columns_with_catalog(
@@ -246,26 +262,6 @@ pub fn translate_create_index(
             resolver.catalog.dialect.as_ref(),
         )
     })?;
-
-    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
-    for expr in columns.iter().filter_map(|col| col.expression()) {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            expr,
-            &tbl,
-            namespace,
-            SelfReference::IndexExpression,
-            resolver,
-        )?;
-    }
-    if let Some(where_clause) = &where_clause {
-        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-            where_clause,
-            &tbl,
-            namespace,
-            SelfReference::PartialIndexWhere,
-            resolver,
-        )?;
-    }
 
     // Block CREATE INDEX on STRUCT/UNION columns, on types that can't be sorted
     // and on lossy types
