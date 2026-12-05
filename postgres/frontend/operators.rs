@@ -828,13 +828,18 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Result<Option<Op
         unknown_array(right, left, row.right),
     ];
     let function = row_function(row);
+    // An operand of unknown type is read as the type of its place in the row,
+    // which a function of the frontend needs: it takes the stored form.
+    let reads_unknown = |operand: &Option<Checked>| function.is_some() && operand.is_none();
     let cast_operands = vec![
         casts(left.as_ref(), row.left)
             || array_of_the_other[0].is_some()
-            || converts_stored_form(left.as_ref(), row.left),
+            || converts_stored_form(left.as_ref(), row.left)
+            || reads_unknown(left),
         casts(right.as_ref(), row.right)
             || array_of_the_other[1].is_some()
-            || converts_stored_form(right.as_ref(), row.right),
+            || converts_stored_form(right.as_ref(), row.right)
+            || reads_unknown(right),
     ];
     if !cast_operands.contains(&true) && function.is_none() {
         return Ok(None);
@@ -2680,19 +2685,19 @@ mod tests {
         let names = |left: &str, right: &str| vec![left.to_string(), right.to_string()];
         assert_eq!(
             choice("+", &[registered("timestamp"), literal()]).unwrap(),
-            Some((2066, names("timestamp", "interval"), vec![false, false]))
+            Some((2066, names("timestamp", "interval"), vec![false, true]))
         );
         assert_eq!(
             choice("+", &[literal(), registered("timestamptz")]).unwrap(),
-            Some((2554, names("interval", "timestamptz"), vec![false, false]))
+            Some((2554, names("interval", "timestamptz"), vec![true, false]))
         );
         assert_eq!(
             choice("-", &[registered("timestamp"), literal()]).unwrap(),
-            Some((2067, names("timestamp", "timestamp"), vec![false, false]))
+            Some((2067, names("timestamp", "timestamp"), vec![false, true]))
         );
         assert_eq!(
             choice("*", &[registered("interval"), literal()]).unwrap(),
-            Some((1583, names("interval", "float8"), vec![false, false]))
+            Some((1583, names("interval", "float8"), vec![false, true]))
         );
         let error = choice("+", &[registered("date"), literal()]).expect_err("two rows take it");
         assert!(error
