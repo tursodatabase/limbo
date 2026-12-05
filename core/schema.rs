@@ -7974,6 +7974,11 @@ pub fn create_table(
         None
     };
 
+    // Of two sets that make the same automatic index, keep the first one, for
+    // example of PRIMARY KEY (a, b) and UNIQUE (a DESC, b). PRIMARY KEY (a, b)
+    // and UNIQUE (b, a) make two indexes.
+    remove_duplicate_unique_sets(&mut unique_sets, |a, b| a.has_same_columns(b))?;
+
     let mut table = BTreeTable {
         root_page,
         name: Ident::new(tbl_name.to_string()),
@@ -7984,47 +7989,7 @@ pub fn create_table(
         columns: cols,
         is_strict,
         foreign_keys,
-        unique_sets: {
-            // If there are any unique sets that have identical column names in the same order (even if they are PRIMARY KEY and UNIQUE and have different sort orders), remove the duplicates.
-            // Examples:
-            // PRIMARY KEY (a, b) and UNIQUE (a desc, b) are the same
-            // PRIMARY KEY (a, b) and UNIQUE (b, a) are not the same
-            // Using a n^2 monkey algorithm here because n is small, CPUs are fast, life is short, and most importantly:
-            // we want to preserve the order of the sets -- automatic index names in sqlite_schema must be in definition order.
-            let mut i = 0;
-            while i < unique_sets.len() {
-                let mut j = i + 1;
-                while j < unique_sets.len() {
-                    let lengths_equal =
-                        unique_sets[i].columns.len() == unique_sets[j].columns.len();
-                    if lengths_equal
-                        && unique_sets[i]
-                            .columns
-                            .iter()
-                            .zip(unique_sets[j].columns.iter())
-                            .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name))
-                    {
-                        // SQLite rejects duplicate constraints on the same columns when both
-                        // specify ON CONFLICT with different resolve types.
-                        if let (Some(a), Some(b)) = (
-                            unique_sets[i].conflict_clause,
-                            unique_sets[j].conflict_clause,
-                        ) {
-                            if a != b {
-                                crate::bail_parse_error!(
-                                    "conflicting ON CONFLICT clauses specified"
-                                );
-                            }
-                        }
-                        unique_sets.remove(j);
-                    } else {
-                        j += 1;
-                    }
-                }
-                i += 1;
-            }
-            unique_sets
-        },
+        unique_sets,
         check_constraints,
         rowid_alias_conflict_clause,
         primary_key_constraint_name,
@@ -8068,6 +8033,53 @@ pub fn create_table(
         table.has_rowid,
     );
     Ok(table)
+}
+
+/// Removes each UNIQUE or PRIMARY KEY set for which `same` says that it makes
+/// the same automatic index as an earlier set, as SQLite does in
+/// sqlite3CreateIndex. The other sets keep their order, because the automatic
+/// indexes in sqlite_schema are numbered in definition order.
+fn remove_duplicate_unique_sets(
+    unique_sets: &mut Vec<UniqueSet>,
+    same: impl Fn(&UniqueSet, &UniqueSet) -> bool,
+) -> Result<()> {
+    // A table has few sets, so compare each pair.
+    let mut i = 0;
+    while i < unique_sets.len() {
+        let mut j = i + 1;
+        while j < unique_sets.len() {
+            if same(&unique_sets[i], &unique_sets[j]) {
+                // SQLite refuses two such sets when both have an ON CONFLICT
+                // clause and the clauses differ.
+                if let (Some(a), Some(b)) = (
+                    unique_sets[i].conflict_clause,
+                    unique_sets[j].conflict_clause,
+                ) {
+                    if a != b {
+                        crate::bail_parse_error!("conflicting ON CONFLICT clauses specified");
+                    }
+                }
+                unique_sets.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+impl UniqueSet {
+    /// Whether `other` has the same columns as this set, in the same order.
+    /// The sort orders do not count.
+    pub fn has_same_columns(&self, other: &UniqueSet) -> bool {
+        self.columns.len() == other.columns.len()
+            && self
+                .columns
+                .iter()
+                .zip(&other.columns)
+                .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name))
+    }
 }
 
 /// SQLite treats bare identifiers in DEFAULT clauses as string literals.
