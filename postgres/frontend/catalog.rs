@@ -656,6 +656,40 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    fn check_column_type(
+        &self,
+        column: &str,
+        type_def: &turso_core::schema::TypeDef,
+        array_dimensions: u32,
+    ) -> Result<()> {
+        if !type_def.is_pseudo {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            turso_pg_parser::sqlstate::SQLSTATE_INVALID_TABLE_DEFINITION,
+            format!(
+                "column \"{column}\" has pseudo-type {}{}",
+                type_def.name,
+                "[]".repeat(array_dimensions as usize)
+            ),
+            None,
+        ))
+    }
+
+    fn check_domain_base_type(&self, type_def: &turso_core::schema::TypeDef) -> Result<()> {
+        if !type_def.is_pseudo {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "\"{}\" is not a valid base type for a domain",
+                type_def.name
+            ),
+            None,
+        ))
+    }
+
     fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
         let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
         Err(match type_name {
