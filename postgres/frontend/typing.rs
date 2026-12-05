@@ -521,32 +521,25 @@ fn declared_return_type(
 }
 
 /// The type of a value that comes from one of several expressions, such as the
-/// branches of a CASE or the arguments of COALESCE, under SQLite's rules. The
-/// PostgreSQL frontend will choose its own common type through the dialect.
-///
-/// NULLs don't count. An array wins over anything else, as main has always decoded
-/// such a value as an array. Two arrays give an array of the common type of
-/// their elements, where elements of unknown type take the other array's
-/// element type. Numbers widen as in arithmetic, except that a decimal
-/// written in the statement mixed with an integer stays a decimal: both are
-/// exact, as in PostgreSQL. String literals count
-/// as text. The same custom type with different parameters, such as numeric(10,2)
-/// and numeric(5,1), is that type without parameters. A type that computes with
-/// exact numbers, such as numeric, mixed with an integer or a decimal is that
-/// type without parameters. A custom type mixed with any other type counts as
-/// the type it is stored as. Any other mix is `Any`.
+/// branches of a CASE or the arguments of COALESCE. The dialect chooses the
+/// type when the inputs have different types. When it chooses none, they have
+/// one type.
 fn common_type<'e>(exprs: impl Iterator<Item = &'e ast::Expr>, typer: &ExprTyper) -> Typed {
     let exprs: Vec<&ast::Expr> = exprs.collect();
     if let Some(ty) = typer.chosen_common_type(&exprs) {
         return Typed::from_core(ty);
     }
-    common_of_types(
+    same_type(
         exprs.into_iter().map(|expr| sub(typer, expr)),
         typer.schema(),
     )
 }
 
-fn common_of_types(types: impl Iterator<Item = Typed>, schema: &Schema) -> Typed {
+/// The type that inputs of one type have. NULLs do not count. An array wins
+/// over anything else, and two arrays give an array of the type of their
+/// elements. A string literal is a value of the type it is next to. Inputs of
+/// different types have no type.
+fn same_type(types: impl Iterator<Item = Typed>, schema: &Schema) -> Typed {
     let mut common: Option<Typed> = None;
     for ty in types {
         common = Some(match (common, ty) {
@@ -562,57 +555,32 @@ fn common_of_types(types: impl Iterator<Item = Typed>, schema: &Schema) -> Typed
                     dimensions: b_dimensions,
                 },
             ) => Typed::array(
-                common_element_type(*a, *b, schema),
+                same_element_type(*a, *b, schema),
                 a_dimensions.max(b_dimensions),
             ),
             (Some(common @ Typed::Array { .. }), _) => common,
             (_, ty @ Typed::Array { .. }) => ty,
-            (Some(common), ty) => common_scalar_type(common, ty, schema),
+            (Some(common), ty) => same_scalar_type(common, ty, schema),
         });
     }
     common.unwrap_or(Typed::Null)
 }
 
-fn common_element_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
+fn same_element_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
     match (a, b) {
         (a, b) if a.is_unknown_element() => b,
         (a, b) if b.is_unknown_element() => a,
-        (a, b) => common_scalar_type(a, b, schema),
+        (a, b) => same_scalar_type(a, b, schema),
     }
 }
 
-fn common_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
-    use BuiltinType::{Decimal, Integer, Numeric, Real, Text};
+fn same_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
     match (a, b) {
         (Typed::Unknown | Typed::RowValue, _) | (_, Typed::Unknown | Typed::RowValue) => {
             Typed::Unknown
         }
         (Typed::NotKnownYet, _) | (_, Typed::NotKnownYet) => Typed::NotKnownYet,
         (Typed::Untyped, Typed::Untyped) => Typed::Untyped,
-        (Typed::Untyped | Typed::Engine(Text), Typed::Untyped | Typed::Engine(Text)) => {
-            Typed::Engine(Text)
-        }
-        (Typed::Engine(a), Typed::Engine(b)) if a == b => Typed::Engine(a),
-        // The result of a comparison mixed with a value of the schema's type
-        // for conditions is a value of that type: `coalesce(a < b, flag)`.
-        (Typed::Engine(BuiltinType::Boolean), conditions @ Typed::Registered { .. })
-        | (conditions @ Typed::Registered { .. }, Typed::Engine(BuiltinType::Boolean))
-            if matches!(&conditions, Typed::Registered { type_def, .. } if type_def.is_type_of_conditions) =>
-        {
-            conditions
-        }
-        // Mixed with another type it is an integer, as it is to SQLite:
-        // `CASE WHEN c THEN a < b ELSE 5 END`.
-        (Typed::Engine(BuiltinType::Boolean), other)
-        | (other, Typed::Engine(BuiltinType::Boolean)) => {
-            common_scalar_type(Typed::Engine(Integer), other, schema)
-        }
-        (Typed::Engine(Decimal), Typed::Engine(Integer))
-        | (Typed::Engine(Integer), Typed::Engine(Decimal)) => Typed::Engine(Decimal),
-        (
-            a @ Typed::Engine(Integer | Real | Decimal | Numeric),
-            b @ Typed::Engine(Integer | Real | Decimal | Numeric),
-        ) => arithmetic_type(&sqlite_operand_type(a), &sqlite_operand_type(b)),
         (
             Typed::Registered {
                 type_def,
@@ -630,45 +598,12 @@ fn common_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
                 Vec::new()
             },
         },
-        // A string literal is a value of the custom type it is mixed with, as in
-        // PostgreSQL: coalesce(date_column, '2024-01-01') is a date.
         (custom @ Typed::Registered { .. }, Typed::Untyped)
         | (Typed::Untyped, custom @ Typed::Registered { .. }) => custom,
-        // As in PostgreSQL, a domain mixed with any other type is a value of the
-        // type it is based on: with `CREATE DOMAIN money AS numeric`,
-        // coalesce(money_column, 2) is a numeric.
         (a, b) if a.is_domain() || b.is_domain() => {
-            common_scalar_type(a.without_domain(schema), b.without_domain(schema), schema)
+            same_scalar_type(a.without_domain(schema), b.without_domain(schema), schema)
         }
-        // A number mixed with a type that computes with exact numbers is a value
-        // of that type without parameters: coalesce(numeric_column, 0) is a
-        // numeric, and in `SELECT n FROM t UNION SELECT 10` and `SELECT n FROM t
-        // UNION SELECT real_column` the column compares in numeric order. Its
-        // stored form, a blob, would not compare with the other SELECT's numbers.
-        (Typed::Registered { type_def, .. }, Typed::Engine(Integer | Decimal | Real | Numeric))
-        | (Typed::Engine(Integer | Decimal | Real | Numeric), Typed::Registered { type_def, .. })
-            if type_def.computes_with_exact_numbers() =>
-        {
-            Typed::Registered {
-                type_def,
-                params: Vec::new(),
-            }
-        }
-        // Mixed with anything else, a custom type that does not compute with
-        // exact numbers is a value of the kind its type reads as:
-        // coalesce(smallint_column, 0) is an integer, and
-        // coalesce(numeric_column, bigint_column) is a numeric.
-        (a, b) if lacks_exact_numbers(&a) || lacks_exact_numbers(&b) => common_scalar_type(
-            stored_type_unless_exact_numbers(a),
-            stored_type_unless_exact_numbers(b),
-            schema,
-        ),
-        // Two different types that compute with exact numbers.
-        (Typed::Registered { type_def, .. }, other)
-        | (other, Typed::Registered { type_def, .. }) => {
-            common_scalar_type(stored_type(&type_def), other, schema)
-        }
-        _ => Typed::Engine(BuiltinType::Any),
+        _ => Typed::Unknown,
     }
 }
 
@@ -698,84 +633,4 @@ fn call_result_type(type_name: &ast::Type, typer: &ExprTyper) -> Typed {
         ),
         None => Typed::Unknown,
     }
-}
-
-/// The result of SQLite's arithmetic: `INTEGER + INTEGER` is an integer, an
-/// integer or real mixed with a real is a real, and any other mix of built-in
-/// values is some number. With an array, a row value or an unknown value on
-/// either side the result is unknown. Otherwise, with a value whose type is
-/// not known yet on either side, the result's type is not known yet either.
-fn arithmetic_type(lhs: &Typed, rhs: &Typed) -> Typed {
-    use BuiltinType::{Integer, Numeric, Real};
-    let is_custom_or_decimal = |ty: &Typed| {
-        matches!(
-            ty,
-            Typed::Registered { .. } | Typed::Engine(BuiltinType::Decimal)
-        )
-    };
-    assert!(
-        !is_custom_or_decimal(lhs) && !is_custom_or_decimal(rhs),
-        "operands of SQLite arithmetic must be typed as SQLite sees them first"
-    );
-    let has_no_number_type =
-        |ty: &Typed| matches!(ty, Typed::Array { .. } | Typed::RowValue | Typed::Unknown);
-    if has_no_number_type(lhs) || has_no_number_type(rhs) {
-        return Typed::Unknown;
-    }
-    if matches!(lhs, Typed::NotKnownYet) || matches!(rhs, Typed::NotKnownYet) {
-        return Typed::NotKnownYet;
-    }
-    Typed::Engine(match (lhs, rhs) {
-        (Typed::Engine(Integer), Typed::Engine(Integer)) => Integer,
-        (Typed::Engine(Integer | Real), Typed::Engine(Integer | Real)) => Real,
-        _ => Numeric,
-    })
-}
-
-/// The type an operand has for SQLite's own arithmetic. A custom value that no
-/// function of its type runs goes to SQLite's operator as the kind of value its
-/// type stores: `smallint * 2` is an integer. A decimal written in the
-/// statement is a REAL to SQLite.
-fn sqlite_operand_type(ty: Typed) -> Typed {
-    operand_type(ty, stored_type)
-}
-
-/// The type an operand has for SQLite's own arithmetic, where `custom_type`
-/// gives the type of a custom value.
-fn operand_type(ty: Typed, custom_type: impl FnOnce(&TypeDef) -> Typed) -> Typed {
-    match &ty {
-        Typed::Registered { type_def, .. } => custom_type(type_def),
-        Typed::Engine(BuiltinType::Decimal) => Typed::Engine(BuiltinType::Real),
-        Typed::Engine(BuiltinType::Boolean) => Typed::Engine(BuiltinType::Integer),
-        Typed::Engine(_)
-        | Typed::Array { .. }
-        | Typed::Untyped
-        | Typed::Null
-        | Typed::Unknown
-        | Typed::NotKnownYet
-        | Typed::RowValue => ty,
-    }
-}
-
-fn stored_type_unless_exact_numbers(ty: Typed) -> Typed {
-    match &ty {
-        Typed::Registered { type_def, .. } if lacks_exact_numbers(&ty) => stored_type(type_def),
-        Typed::Registered { .. }
-        | Typed::Engine(_)
-        | Typed::Array { .. }
-        | Typed::Untyped
-        | Typed::Null
-        | Typed::Unknown
-        | Typed::NotKnownYet
-        | Typed::RowValue => ty,
-    }
-}
-
-fn lacks_exact_numbers(ty: &Typed) -> bool {
-    matches!(ty, Typed::Registered { type_def, .. } if !type_def.computes_with_exact_numbers())
-}
-
-/// The built-in type of the values a custom type stores.
-fn stored_type(type_def: &TypeDef) -> Typed {
-    Typed::Engine(type_def.stored_type())
 }
