@@ -134,7 +134,7 @@ pub use utils::{
     as_binary_components, maybe_apply_affinity, sanitize_string, skip_parens_and_collate,
     truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
-pub use vectors::expr_vector_size;
+pub use vectors::{check_compared_row_value_sizes, expr_vector_size};
 pub(crate) use walk::expression_can_fail_on_input;
 pub use walk::{
     expr_contains_function_that_changes_within_statement,

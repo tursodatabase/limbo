@@ -125,6 +125,29 @@ impl Dialect for PostgresDialect {
         Ok((cmd, parser.offset()))
     }
 
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<turso_core::ast::Cmd>> {
+        Ok(turso_parser::parser::Parser::new_for_rename(sql.as_bytes()).next_cmd()?)
+    }
+
+    fn rename_keeps_view_column_names(&self) -> bool {
+        // FIXME(pg-catalog): PostgreSQL stores a view as a query tree with the
+        // result column names fixed at CREATE VIEW. After a rename,
+        // pg_get_viewdef shows `SELECT m AS c`. A stored query tree would
+        // replace the `AS c` that the rename adds to the view text.
+        true
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> Result<String> {
+        // FIXME(pg-catalog): PostgreSQL keeps CHECK constraints and defaults
+        // as expression trees in pg_constraint and pg_attrdef, so a rename
+        // changes no text. The row keeps the PostgreSQL text, which has no
+        // name positions, so a rename edits the SQLite text of the table.
+        if decode_stored_pg_schema_sql(sql).is_none() {
+            return Ok(sql.to_string());
+        }
+        self.format_rewritten_table_sql(&self.parse_table_sql_ast(sql)?)
+    }
+
     fn parse_internal_column_definition(
         &self,
         sql: &str,

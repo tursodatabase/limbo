@@ -208,9 +208,21 @@ pub(crate) struct NameUses {
     pub(crate) column: Option<usize>,
     /// The `ast::Name::pos` of each name that refers to the target, maybe twice.
     pub(crate) positions: Vec<u32>,
-    /// An unused CTE body failed to bind. Then a later body gives only the
-    /// tables of its FROM clauses. See `CteScope::bind_unused_for_rename`.
-    pub(crate) cte_failed: bool,
+    /// What the binder does with the body of a CTE that no query reads. See
+    /// `CteScope::bind_unused_for_rename`.
+    pub(crate) unused_ctes: UnusedCtes,
+}
+
+/// What a rename does with the body of a CTE that no query reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnusedCtes {
+    /// Bind the body, as SQLite's renameWalkWith does.
+    Bind,
+    /// An earlier body failed to bind. Only look up the tables of the FROM
+    /// clauses, as SQLite does after an error.
+    LookUpTables,
+    /// Do nothing with the body, as SQLite's renameTestSchema.
+    Skip,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -580,13 +592,19 @@ impl<'a> Resolver<'a> {
         column: Option<usize>,
     ) {
         let mut name_uses = self.name_uses.borrow_mut();
-        let (Some(uses), Table::BTree(btree)) = (name_uses.as_mut(), table) else {
+        // A view can read a virtual table, and SQLite renames it there too.
+        let name = match table {
+            Table::BTree(btree) => btree.name.as_str(),
+            Table::Virtual(vtab) => vtab.name.as_str(),
+            _ => return,
+        };
+        let Some(uses) = name_uses.as_mut() else {
             return;
         };
         if pos != 0
             && uses.namespace == namespace
             && uses.column == column
-            && btree.name.eq_ignore_ascii_case(&uses.table)
+            && name.eq_ignore_ascii_case(&uses.table)
         {
             uses.positions.push(pos);
         }

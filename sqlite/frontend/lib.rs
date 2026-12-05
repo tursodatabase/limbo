@@ -41,6 +41,10 @@ impl Dialect for SqliteDialect {
         Ok((cmd, parser.offset()))
     }
 
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        Ok(Parser::new_for_rename(sql.as_bytes()).next_cmd()?)
+    }
+
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition> {
         Ok(Parser::new(sql.as_bytes()).parse_column_definition(true)?)
     }
