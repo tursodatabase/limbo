@@ -38,13 +38,16 @@ use turso_core::{
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum};
+use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum, PgNamespace};
 use turso_sqlite::SqliteDialect;
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 2]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 3]> = LazyLock::new(|| {
     [
+        // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
+        // reads it.
+        Catalog::with_rows::<PgNamespace>(&*crate::namespaces::BUILTIN_ROWS),
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
@@ -131,6 +134,13 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
+        Self::with_rows::<C>(C::ROWS)
+    }
+
+    /// The catalog `C` with `rows` as its built-in rows in place of the
+    /// rows of `postgres.bki`.
+    /// of a new database.
+    fn with_rows<C: CatalogTable>(rows: &'static dyn BuiltinRows) -> Self {
         // FIXME(registered-types): see parse_catalog_sql.
         let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
             .unwrap_or_else(|error| {
@@ -144,7 +154,7 @@ impl Catalog {
             C::NAME
         );
         let declared_types = C::COLUMN_TYPES.iter().map(|ty| declared_type(ty)).collect();
-        let key = C::ROWS.key_columns();
+        let key = rows.key_columns();
         let create_sql = std::iter::once(table.to_sql_as(C::NAME))
             .chain(C::INDEX_SQL.iter().map(|sql| index_sql(sql, C::NAME)))
             .collect();
@@ -168,7 +178,7 @@ impl Catalog {
             table,
             declared_types,
             table_oid: i64::from(C::OID),
-            rows: C::ROWS,
+            rows,
             create_sql,
             select_sql,
         }

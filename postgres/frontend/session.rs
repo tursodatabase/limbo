@@ -2670,6 +2670,11 @@ fn drop_schema_commands(
         }
         return Err(undefined_schema(&name));
     }
+    // `public` is a built-in row of pg_namespace, and only stored rows can
+    // be deleted. PostgreSQL drops it like any other schema.
+    if name == "public" {
+        return Err(not_supported("DROP SCHEMA public"));
+    }
 
     let objects = schema_objects(conn, &name);
     if !stmt.cascade && !objects.is_empty() {
@@ -3173,13 +3178,32 @@ mod tests {
 
     #[test]
     fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
-        let db = Database::open(
-            Arc::new(MemoryIO::new()),
-            ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect))
-                .db_opts(DatabaseOpts::new().with_views(true)),
-        )
-        .unwrap();
+        // Materialized views do not work under MVCC, which
+        // `open_database_with_io` turns on.
+        let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
+        let file = io
+            .open_file(":memory:", turso_core::OpenFlags::default(), true)
+            .unwrap();
+        let options = OpenOptions::new(Arc::new(PostgresDialect))
+            .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                file,
+            )))
+            .db_opts(DatabaseOpts::new().with_views(true));
+        let mut state = crate::OpenDatabaseState::default();
+        let db = loop {
+            match crate::open_database_async(
+                &mut state,
+                io.clone(),
+                ":memory:",
+                &options,
+                turso_core::ConnectOpts::new(SessionRole::Superuser),
+            )
+            .unwrap()
+            {
+                turso_core::IOResult::Done(db) => break db,
+                turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
+            }
+        };
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute(
             "CREATE SCHEMA app; \
@@ -3212,11 +3236,11 @@ mod tests {
 
     #[test]
     fn a_view_of_a_schema_reads_catalog_tables_with_aliases_and_using() {
-        let db = Database::open(
+        let db = open_database_with_io(
             Arc::new(MemoryIO::new()),
             ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect))
-                .db_opts(DatabaseOpts::new().with_views(true)),
+            turso_core::OpenFlags::default(),
+            DatabaseOpts::new().with_views(true),
         )
         .unwrap();
         let conn = PgConnection::connect(&db).unwrap();
@@ -3237,7 +3261,8 @@ mod tests {
             };
             assert_eq!(
                 *rows.row().unwrap().get_value(0),
-                turso_core::Value::from_i64(4),
+                // pg_catalog, pg_toast, information_schema, public and app.
+                turso_core::Value::from_i64(5),
                 "{view}"
             );
         }
@@ -3292,10 +3317,11 @@ mod tests {
     #[test]
     fn create_schema_on_an_in_memory_database_stores_the_schema_in_it() {
         for path in [":memory:", ":memory:named", "file::memory:"] {
-            let db = Database::open(
+            let db = open_database_with_io(
                 Arc::new(MemoryIO::new()),
                 path,
-                OpenOptions::new(Arc::new(PostgresDialect)),
+                turso_core::OpenFlags::default(),
+                DatabaseOpts::new(),
             )
             .unwrap();
             let conn = PgConnection::connect(&db).unwrap();
@@ -3319,7 +3345,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_public_schema_stays_dropped_for_later_connections() {
+    fn drop_schema_public_is_refused_and_drops_nothing() {
         let db = open_database_with_io(
             Arc::new(MemoryIO::new()),
             ":memory:",
@@ -3329,17 +3355,14 @@ mod tests {
         .unwrap();
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute("CREATE TABLE t (x int)").unwrap();
-        conn.execute("DROP SCHEMA public CASCADE").unwrap();
+        for sql in ["DROP SCHEMA public", "DROP SCHEMA public CASCADE"] {
+            let error = conn.execute(sql).unwrap_err();
+            assert_eq!(error.sqlstate, "0A000", "{sql}");
+        }
 
         let later = PgConnection::connect(&db).unwrap();
-        assert!(later.inner().qualifier("public").is_none());
-        let error = later
-            .execute("CREATE TABLE t (x int)")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no schema has been selected"), "{error}");
-        later.execute("CREATE SCHEMA public").unwrap();
-        later.execute("CREATE TABLE t (x int)").unwrap();
+        assert!(later.inner().qualifier("public").is_some());
+        later.execute("INSERT INTO t VALUES (1)").unwrap();
     }
 
     #[test]

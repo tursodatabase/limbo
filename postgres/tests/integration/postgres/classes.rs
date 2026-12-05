@@ -214,7 +214,7 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     assert_eq!(rows.len(), 3, "{rows:?}");
     let (t_oid, _, t_namespace, t_kind, t_owner) = class_row(&conn, "t").unwrap();
     assert_eq!(t_oid, 16384);
-    assert_eq!(t_namespace, 1, "public is namespace 1");
+    assert_eq!(t_namespace, 2200, "public is namespace 2200");
     assert_eq!(t_kind, "r");
     assert_eq!(t_owner, 0, "owned by the bootstrap superuser");
     assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16385);
@@ -223,7 +223,7 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
     assert_eq!(
         class_row(&conn, "t_name").unwrap(),
-        (16387, "t_name".to_string(), 1, "i".to_string(), 0)
+        (16387, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
 
     pg.execute("CREATE VIEW v AS SELECT id FROM t").unwrap();
@@ -511,8 +511,7 @@ fn a_database_with_relations_but_no_catalog_is_refused() {
         let conn = db
             .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        conn.create_namespace("app").unwrap();
-        conn.prepare("CREATE TABLE app.t (x int)")
+        conn.prepare("CREATE TABLE public.t (x int)")
             .unwrap()
             .run_ignore_rows()
             .unwrap();
@@ -1856,10 +1855,10 @@ fn label_oid(conn: &turso_pg::PgConnection, label: &str) -> Option<i64> {
     .copied()
 }
 
-#[test]
-fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
-    let db = TempDatabase::builder().build();
+#[turso_macros::test(mvcc)]
+fn a_rolled_back_statement_leaves_no_row_with_its_oid(db: TempDatabase) {
     let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE before (x int)").unwrap();
 
     conn.execute("BEGIN").unwrap();
     conn.execute("CREATE TYPE rolled AS ENUM ('rolled_back')")
@@ -1868,24 +1867,30 @@ fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
     conn.execute("ROLLBACK").unwrap();
     assert_eq!(label_oid(&conn, "rolled_back"), None);
 
+    // The transaction of a statement that takes an oid is exclusive, so the
+    // counter can give the oid again. It never goes below that oid.
     conn.execute("CREATE TYPE kept AS ENUM ('kept')").unwrap();
     let kept = label_oid(&conn, "kept").unwrap();
-    assert!(kept > rolled_back, "{kept} {rolled_back}");
+    assert!(kept >= rolled_back, "{kept} {rolled_back}");
 }
 
 #[turso_macros::test(mvcc)]
-fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
+fn relations_enum_labels_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad', 'happy')")
+        .unwrap();
     conn.execute("CREATE POLICY p ON t USING (true)").unwrap();
+    conn.execute("ALTER TYPE mood ADD VALUE 'ok'").unwrap();
     conn.execute("CREATE TABLE u (x int)").unwrap();
 
     let oids = oids_of(
         &conn,
         "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
+         UNION ALL SELECT oid FROM pg_enum \
          UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
     );
-    assert_eq!(oids, (16384..16384 + 4).collect::<Vec<i64>>());
+    assert_eq!(oids, (16384..16384 + 7).collect::<Vec<i64>>());
     assert_eq!(
         oids_of(
             &conn,

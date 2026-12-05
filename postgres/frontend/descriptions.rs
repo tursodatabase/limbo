@@ -35,11 +35,11 @@ use turso_pg_parser::translator::{
     is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
 };
 
-use crate::catalog::namespace_oid;
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::classes::{class_catalog, RelationClass, FIRST_NORMAL_OBJECT_ID};
 use crate::error::{not_supported, sqlstate_error};
+use crate::namespaces::namespace_oid;
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
 
@@ -94,7 +94,7 @@ pub(crate) fn delete_schema_comment_statements(
         return Ok(Vec::new());
     }
     let comment = DescribedObject {
-        objoid: namespace_oid(schema, namespace),
+        objoid: namespace_oid(namespace),
         classoid: PG_NAMESPACE_OID,
         objsubid: 0,
     };
@@ -191,7 +191,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 ));
             }
             Ok(DescribedObject {
-                objoid: namespace_oid(&schema, namespace.target.id),
+                objoid: namespace_oid(namespace.target.id),
                 classoid: PG_NAMESPACE_OID,
                 objsubid: 0,
             })

@@ -4,8 +4,7 @@
 use crate::connection::Connection;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_NAMESPACES_TABLE_NAME,
-    TURSO_TYPES_TABLE_NAME,
+    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_TYPES_TABLE_NAME,
 };
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
@@ -321,7 +320,7 @@ impl LoadStep for SchemaRows {
     }
 }
 
-/// Reads the names of the namespaces from the namespaces table.
+/// Reads the names of the namespaces that the catalog of the dialect stores.
 pub(crate) struct NamespaceNames {
     conn: Arc<Connection>,
     queried: bool,
@@ -346,16 +345,16 @@ impl LoadStep for NamespaceNames {
             return Ok(None);
         }
         self.queried = true;
-        // Under a dialect without namespaces, a table of that name is an
-        // ordinary table.
-        if load.schema().supports_namespaces()
-            && load
-                .schema()
-                .has_table(NamespaceId::ROOT, TURSO_NAMESPACES_TABLE_NAME)
-        {
-            return Ok(Some(LoadQuery::internal_helper(format!(
-                "SELECT id, name FROM {TURSO_NAMESPACES_TABLE_NAME}"
-            ))));
+        if load.schema().supports_namespaces() {
+            let query = self
+                .conn
+                .db
+                .dialect()
+                .catalog()
+                .namespace_rows_query(load.schema());
+            if let Some(query) = query {
+                return Ok(Some(LoadQuery::internal_helper(query)));
+            }
         }
         load.schema_mut()?
             .load_namespace_names(self.conn.db.dialect().as_ref(), &[])?;

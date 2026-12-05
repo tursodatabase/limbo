@@ -225,8 +225,6 @@ fn drop_schema_deletes_its_comment(db: TempDatabase) {
     );
     assert!(stored_rows(&conn).is_empty());
 
-    conn.execute("DROP SCHEMA public").unwrap();
-    conn.execute("CREATE SCHEMA public").unwrap();
     assert_eq!(schema_comment(&conn, PUBLIC), ["standard public schema"]);
     assert_eq!(comment_count(&conn), builtin_count());
 }

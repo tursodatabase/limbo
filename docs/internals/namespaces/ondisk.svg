@@ -24,16 +24,16 @@
   <rect class="box" x="40" y="30" width="780" height="120"/>
   <text class="title" x="56" y="54">Schema in memory, keyed by (namespace id, name)</text>
   <rect class="ns" x="56" y="70" width="370" height="64"/>
-  <text class="title" x="70" y="92">namespace 1: public</text>
+  <text class="title" x="70" y="92">namespace 2200: public</text>
   <text class="mono" x="70" y="118">users</text>
   <rect class="ns" x="442" y="70" width="362" height="64"/>
-  <text class="title" x="456" y="92">namespace 2: app</text>
+  <text class="title" x="456" y="92">namespace 16384: app</text>
   <text class="mono" x="456" y="118">users</text>
 
   <!-- encode / decode -->
   <path class="arrow" d="M 230 150 L 230 238"/>
   <text class="label" x="244" y="186">DDL writers encode</text>
-  <text class="mono" x="244" y="206">(2, "users") → __turso_ns2_users</text>
+  <text class="mono" x="244" y="206">(16384, "users") → __turso_ns16384_users</text>
 
   <path class="arrow" d="M 640 238 L 640 150"/>
   <text class="label" x="654" y="186">Loader decodes</text>
@@ -57,43 +57,43 @@
   <text class="head" x="740" y="291">meaning</text>
 
   <text class="mono" x="52" y="319">table</text>
-  <text class="mono" x="122" y="319">__turso_internal_namespaces</text>
+  <text class="mono" x="122" y="319">pg_namespace</text>
   <text class="mono" x="360" y="319">2</text>
-  <text class="mono" x="437" y="319">CREATE TABLE __turso_internal_...</text>
-  <text class="label" x="740" y="319">namespaces</text>
+  <text class="mono" x="437" y="319">CREATE TABLE pg_namespace (...)</text>
+  <text class="label" x="740" y="319">schemas</text>
 
   <text class="mono" x="52" y="347">table</text>
-  <text class="mono" x="122" y="347">__turso_ns1_users</text>
+  <text class="mono" x="122" y="347">__turso_ns2200_users</text>
   <text class="mono" x="360" y="347">3</text>
-  <text class="mono" x="437" y="347">CREATE TABLE __turso_ns1_users (...)</text>
+  <text class="mono" x="437" y="347">CREATE TABLE __turso_ns2200_users (...)</text>
   <text class="label" x="740" y="347">public.users</text>
 
   <text class="mono" x="52" y="375">table</text>
-  <text class="mono" x="122" y="375">__turso_ns2_users</text>
+  <text class="mono" x="122" y="375">__turso_ns16384_users</text>
   <text class="mono" x="360" y="375">4</text>
-  <text class="mono" x="437" y="375">CREATE TABLE __turso_ns2_users (...)</text>
+  <text class="mono" x="437" y="375">CREATE TABLE __turso_ns16384_users (...)</text>
   <text class="label" x="740" y="375">app.users</text>
 
-  <!-- the namespaces table on disk -->
-  <text class="title" x="40" y="420">__turso_internal_namespaces on disk</text>
+  <!-- pg_namespace on disk -->
+  <text class="title" x="40" y="420">pg_namespace on disk (PostgreSQL frontend)</text>
   <rect class="table" x="40" y="430" width="400" height="84"/>
   <rect class="header" x="40" y="430" width="400" height="28"/>
   <line class="line" x1="40" y1="458" x2="440" y2="458"/>
   <line class="line" x1="40" y1="486" x2="440" y2="486"/>
   <line class="line" x1="110" y1="430" x2="110" y2="514"/>
   <line class="line" x1="240" y1="430" x2="240" y2="514"/>
-  <text class="head" x="52" y="449">id</text>
-  <text class="head" x="122" y="449">name</text>
+  <text class="head" x="52" y="449">oid</text>
+  <text class="head" x="122" y="449">nspname</text>
   <text class="head" x="252" y="449">meaning</text>
 
-  <text class="mono" x="52" y="477">1</text>
+  <text class="mono" x="52" y="477">2200</text>
   <text class="mono" x="122" y="477">public</text>
-  <text class="label" x="252" y="477">public has id 1</text>
+  <text class="label" x="252" y="477">public has id 2200</text>
 
-  <text class="mono" x="52" y="505">2</text>
+  <text class="mono" x="52" y="505">16384</text>
   <text class="mono" x="122" y="505">app</text>
-  <text class="label" x="252" y="505">app has id 2</text>
+  <text class="label" x="252" y="505">app has id 16384</text>
 
-  <text class="label" x="40" y="558">A row of __turso_internal_namespaces records a namespace: its id and its name.</text>
-  <text class="label" x="40" y="578">The objects of namespace 2 are stored under names that start with __turso_ns2_.</text>
+  <text class="label" x="40" y="558">A row of pg_namespace records a namespace: its oid is the id, and nspname is the name.</text>
+  <text class="label" x="40" y="578">The objects of namespace 16384 are stored under names that start with __turso_ns16384_.</text>
 </svg>

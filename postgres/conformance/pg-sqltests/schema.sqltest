@@ -22,6 +22,8 @@ expect error {
     because other objects depend on it
 }
 
+# tursopg does not drop public, which is a built-in row of pg_namespace.
+@compat-gap "syntax:drop-schema"
 test drop-schema-public-with-only-views-errors {
     CREATE VIEW v AS SELECT 1 AS x;
     DROP SCHEMA public;
@@ -29,6 +31,10 @@ test drop-schema-public-with-only-views-errors {
 @sqlstate 2BP01
 expect error {
     because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP SCHEMA public is not supported
 }
 
 test drop-schema-cascade-drops-its-objects {
@@ -49,6 +55,8 @@ expect {
     0
 }
 
+# tursopg does not drop public, which is a built-in row of pg_namespace.
+@compat-gap "syntax:drop-schema"
 test drop-schema-public-cascade-drops-its-objects {
     CREATE TABLE t (x int);
     CREATE VIEW v AS SELECT x FROM t;
@@ -62,6 +70,10 @@ test drop-schema-public-cascade-drops-its-objects {
 }
 expect {
     0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP SCHEMA public is not supported
 }
 
 test create-schema-creates-its-elements-in-the-new-schema {

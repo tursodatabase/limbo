@@ -562,13 +562,11 @@ pub trait Dialect: Send + Sync + 'static {
         &[]
     }
 
-    /// The namespaces of a database that has never created or dropped one.
-    /// They have ids from 1 in this order and no rows until the first
-    /// CREATE SCHEMA or DROP SCHEMA creates the namespaces table, which then
-    /// stores them with the change.
+    /// The namespaces that every database has. The catalog stores no row
+    /// for them, and DROP SCHEMA refuses them.
     ///
     /// PostgreSQL has the schema public. SQLite has no namespaces.
-    fn default_namespaces(&self) -> &'static [&'static str] {
+    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
         &[]
     }
 

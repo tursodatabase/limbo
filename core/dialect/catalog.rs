@@ -76,6 +76,19 @@ pub trait Catalog: Send + Sync {
         ))
     }
 
+    /// The query that reads the `(id, name)` row of each namespace that the
+    /// database of `schema` stores. The database has these namespaces and
+    /// the default namespaces of the dialect. None when the database stores
+    /// no namespaces.
+    ///
+    /// The engine has no table for namespaces, so the default is None. A
+    /// catalog that accepts [`CatalogCmd::CreateSchema`] stores the
+    /// namespaces in a table of its own and reads them here.
+    fn namespace_rows_query(&self, schema: &Schema) -> Option<String> {
+        let _ = schema;
+        None
+    }
+
     /// Steps that read this catalog's own tables while a schema is loaded.
     /// The loader runs them after its own steps, at open and at reload.
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
@@ -545,10 +558,11 @@ pub struct DropType<'a> {
     pub name: &'a str,
 }
 
-/// A new namespace of the main database, with the id that it gets.
+/// A new namespace of the main database. The catalog stores the namespace
+/// and puts its id, which is not 0, into the register `id_reg`.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateSchema<'a> {
-    pub id: NamespaceId,
+    pub id_reg: usize,
     pub name: &'a str,
 }
 
