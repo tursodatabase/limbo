@@ -7690,6 +7690,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "shuttle",
+ "sql_generation",
  "tempfile",
  "tokio",
  "tracing-appender",
