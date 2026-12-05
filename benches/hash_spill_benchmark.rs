@@ -450,10 +450,45 @@ fn bench_large_payload_spill(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark: Spilled DISTINCT with many buffered entries per partition
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_spilled_distinct(c: &mut Criterion) {
+    let mut group = c.benchmark_group("HashTable Spilled Distinct");
+
+    for count in [10_000, 50_000] {
+        group.throughput(Throughput::Elements(count as u64));
+
+        group.bench_with_input(
+            BenchmarkId::new("relaxed_budget", count),
+            &count,
+            |b, &count| {
+                b.iter(|| {
+                    let mut ht = create_hash_table(256 * 1024);
+                    let mut inserted = 0usize;
+                    for i in 0..count {
+                        let key_refs = [turso_core::ValueRef::from_i64((i / 2) as i64)];
+                        loop {
+                            if let Ok(IOResult::Done(added)) = ht.insert_distinct(&key_refs, None) {
+                                if added {
+                                    inserted += 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    black_box(inserted)
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = bench_build_tight_budget, bench_build_relaxed_budget, bench_build_and_probe, bench_text_key_hashing, bench_large_payload_spill, bench_in_memory, bench_in_memory_key_shapes
+    targets = bench_build_tight_budget, bench_build_relaxed_budget, bench_build_and_probe, bench_text_key_hashing, bench_large_payload_spill, bench_in_memory, bench_in_memory_key_shapes, bench_spilled_distinct
 }
 
 criterion_main!(benches);
