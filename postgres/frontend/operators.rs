@@ -140,7 +140,7 @@ fn row_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
     let row = find(OPERATORS).or_else(|| find(generated_operators()))?;
     Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
-        result: type_of_oid(row.result)?,
+        result: resolved_result(row, types)?,
         operands: vec![],
         cast_operands: vec![],
         function: None,
@@ -282,6 +282,80 @@ fn generated_operators() -> &'static [Operator] {
             .collect()
     });
     &ROWS
+}
+
+/// The type that `row` gives for operands of these types. A row whose result
+/// is a polymorphic pseudo-type gives the type that the pseudo-type stands for,
+/// as PostgreSQL resolves it from the operands: the type of the anyarray
+/// operand, the element of it, or the common type of the anycompatible ones.
+fn resolved_result(row: &Operator, types: &[Option<Checked>]) -> Option<ast::Type> {
+    if !is_polymorphic(row.result) {
+        return type_of_oid(row.result);
+    }
+    let slots: &[i64] = if types.len() == 1 {
+        &[row.right]
+    } else {
+        &[row.left, row.right]
+    };
+    let at_slot = |wanted: &[i64]| {
+        slots
+            .iter()
+            .zip(types)
+            .find(|(slot, _)| wanted.contains(slot))
+            .and_then(|(_, ty)| ty.as_ref())
+    };
+    let element_of = |array: i64| {
+        if array == ENUM_ARRAY {
+            return Some(ANYENUM);
+        }
+        built_in_array_element(array).map(|ty| ty.oid)
+    };
+    let compatible = || {
+        let oids: Vec<Option<i64>> = slots
+            .iter()
+            .zip(types)
+            .filter_map(|(slot, ty)| {
+                let oid = ty.as_ref().map(|ty| ty.oid);
+                match *slot {
+                    ANYCOMPATIBLE => Some(oid),
+                    ANYCOMPATIBLEARRAY => Some(oid.and_then(element_of)),
+                    _ => None,
+                }
+            })
+            .collect();
+        select_common_type(&oids).ok()
+    };
+    match row.result {
+        ANYARRAY => at_slot(&[ANYARRAY]).map(|ty| ty.cast_to.clone()),
+        ANYELEMENT => at_slot(&[ANYELEMENT])
+            .map(|ty| ty.cast_to.clone())
+            .or_else(|| type_of_oid(element_of(at_slot(&[ANYARRAY])?.oid)?)),
+        ANYNONARRAY | ANYENUM | ANYCOMPATIBLENONARRAY => {
+            at_slot(&[ANYNONARRAY, ANYENUM, ANYCOMPATIBLENONARRAY]).map(|ty| ty.cast_to.clone())
+        }
+        ANYCOMPATIBLE | ANYCOMPATIBLEARRAY => {
+            let common = compatible()?;
+            let element = if common == ANYENUM {
+                // The enum is the type of the operand that is one, or an array of one.
+                let operand = types
+                    .iter()
+                    .flatten()
+                    .find(|ty| ty.oid == ANYENUM || ty.oid == ENUM_ARRAY)?;
+                ast::Type {
+                    array_dimensions: 0,
+                    ..operand.cast_to.clone()
+                }
+            } else {
+                type_of_oid(common)?
+            };
+            let dimensions = u32::from(row.result == ANYCOMPATIBLEARRAY);
+            Some(ast::Type {
+                array_dimensions: dimensions,
+                ..element
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The type with the pg_type oid `oid`, when tursopg has the type.
@@ -1041,7 +1115,7 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Result<Option<Op
     let [left_array, right_array] = array_of_the_other;
     Ok(Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
-        result: result_of(row),
+        result: resolved_result(row, types).unwrap_or_else(|| result_of(row)),
         operands: vec![wanted(row.left, left_array), wanted(row.right, right_array)],
         cast_operands,
         function: None,
@@ -2698,6 +2772,31 @@ mod tests {
         assert_eq!(chosen_id("<", &[registered("text"), unnamed()]), Some(664));
         assert_eq!(chosen_id("+", &[unnamed(), registered("int4")]), None);
         assert_eq!(chosen_id("=", &[unnamed(), unnamed()]), Some(98));
+    }
+
+    #[test]
+    fn a_polymorphic_row_gives_the_type_that_its_operands_make() {
+        let array = |name: &str| {
+            OperandType::Registered(ast::Type {
+                name: name.to_string(),
+                size: None,
+                array_dimensions: 1,
+            })
+        };
+        let result = |operands: &[OperandType]| {
+            let Ok(OperatorChoice::Chosen(chosen)) = choose_operator("||", operands) else {
+                panic!("a row takes {operands:?}");
+            };
+            (chosen.result.name, chosen.result.array_dimensions)
+        };
+        let int4 = || ("int4".to_string(), 1);
+        assert_eq!(result(&[array("int4"), array("int4")]), int4());
+        assert_eq!(result(&[array("int4"), registered("int4")]), int4());
+        assert_eq!(result(&[registered("int4"), array("int4")]), int4());
+        assert_eq!(
+            result(&[array("text"), array("varchar")]),
+            ("text".to_string(), 1)
+        );
     }
 
     #[test]
