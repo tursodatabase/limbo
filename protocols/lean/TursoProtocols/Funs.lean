@@ -1933,4 +1933,687 @@ def wal_commit.CommitCore.abort
       }
   else ok self
 
+/-- [turso_protocols::wal_read::READ_SLOTS]
+    Source: 'protocols/src/wal_read.rs', lines 13:0-13:32
+    Visibility: public -/
+@[global_simps, irreducible] def wal_read.READ_SLOTS : Std.Usize := 5#usize
+
+/-- [turso_protocols::wal_read::READMARK_NOT_USED]
+    Source: 'protocols/src/wal_read.rs', lines 16:0-16:47
+    Visibility: public -/
+@[global_simps, irreducible]
+def wal_read.READMARK_NOT_USED : Std.U32 := 4294967295#u32
+
+/-- [turso_protocols::wal_read::{impl core::fmt::Debug for turso_protocols::wal_read::ReadSlot}::fmt]:
+    Source: 'protocols/src/wal_read.rs', lines 19:9-19:14
+    Visibility: public -/
+def wal_read.ReadSlot.Insts.CoreFmtDebug.fmt
+  (self : wal_read.ReadSlot) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_read.ReadSlot.DbFile => core.fmt.Formatter.write_str f (toStr "DbFile")
+  | wal_read.ReadSlot.Mark __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugUsize) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Mark") __self_01
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::fmt::Debug for turso_protocols::wal_read::ReadSlot}]
+    Source: 'protocols/src/wal_read.rs', lines 19:9-19:14 -/
+@[reducible]
+def wal_read.ReadSlot.Insts.CoreFmtDebug : core.fmt.Debug wal_read.ReadSlot
+  := {
+  fmt := wal_read.ReadSlot.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_read::{impl core::clone::Clone for turso_protocols::wal_read::ReadSlot}::clone]:
+    Source: 'protocols/src/wal_read.rs', lines 19:16-19:21
+    Visibility: public -/
+def wal_read.ReadSlot.Insts.CoreCloneClone.clone
+  (self : wal_read.ReadSlot) : Result wal_read.ReadSlot := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::clone::Clone for turso_protocols::wal_read::ReadSlot}]
+    Source: 'protocols/src/wal_read.rs', lines 19:16-19:21 -/
+@[reducible]
+def wal_read.ReadSlot.Insts.CoreCloneClone : core.clone.Clone wal_read.ReadSlot
+  := {
+  clone := wal_read.ReadSlot.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::marker::Copy for turso_protocols::wal_read::ReadSlot}]
+    Source: 'protocols/src/wal_read.rs', lines 19:23-19:27 -/
+@[reducible]
+def wal_read.ReadSlot.Insts.CoreMarkerCopy : core.marker.Copy wal_read.ReadSlot
+  := {
+  cloneInst := wal_read.ReadSlot.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_read::{impl core::cmp::PartialEq<turso_protocols::wal_read::ReadSlot> for turso_protocols::wal_read::ReadSlot}::eq]:
+    Source: 'protocols/src/wal_read.rs', lines 19:29-19:38
+    Visibility: public -/
+def wal_read.ReadSlot.Insts.CoreCmpPartialEqReadSlot.eq
+  (self : wal_read.ReadSlot) (other : wal_read.ReadSlot) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_read.ReadSlot.DbFile => ok true
+    | wal_read.ReadSlot.Mark __self_0 =>
+      match other with
+      | wal_read.ReadSlot.DbFile => ok true
+      | wal_read.ReadSlot.Mark __arg1_0 =>
+        lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::cmp::PartialEq<turso_protocols::wal_read::ReadSlot> for turso_protocols::wal_read::ReadSlot}]
+    Source: 'protocols/src/wal_read.rs', lines 19:29-19:38 -/
+@[reducible]
+def wal_read.ReadSlot.Insts.CoreCmpPartialEqReadSlot : core.cmp.PartialEq
+  wal_read.ReadSlot wal_read.ReadSlot := {
+  eq := wal_read.ReadSlot.Insts.CoreCmpPartialEqReadSlot.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::marker::StructuralPartialEq for turso_protocols::wal_read::ReadSlot}]
+    Source: 'protocols/src/wal_read.rs', lines 19:29-19:38 -/
+@[reducible]
+def wal_read.ReadSlot.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_read.ReadSlot := {
+}
+
+/-- [turso_protocols::wal_read::{impl core::cmp::Eq for turso_protocols::wal_read::ReadSlot}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_read.rs', lines 19:40-19:42
+    Visibility: public -/
+def wal_read.ReadSlot.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_read.ReadSlot) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::cmp::Eq for turso_protocols::wal_read::ReadSlot}]
+    Source: 'protocols/src/wal_read.rs', lines 19:40-19:42 -/
+@[reducible]
+def wal_read.ReadSlot.Insts.CoreCmpEq : core.cmp.Eq wal_read.ReadSlot := {
+  partialEqInst := wal_read.ReadSlot.Insts.CoreCmpPartialEqReadSlot
+  assert_fields_are_eq :=
+    wal_read.ReadSlot.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop body 0:
+    Source: 'protocols/src/wal_read.rs', lines 85:4-93:5
+    Visibility: public -/
+@[rust_loop_body]
+def wal_read.claim_read_slot_loop0.body
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S)
+  (max_mark : Std.U32) (sh : S) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (ControlFlow (S × Bool × Std.Usize × Std.U32 × Std.Usize) (S ×
+    Bool × Std.Usize × Std.U32))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (mark, sh1) ← ReadSlotsSharedInst.slot_mark sh idx
+    let (sh2, found1, best_idx1, best_mark1) ←
+      if mark != wal_read.READMARK_NOT_USED
+      then
+        if mark <= max_mark
+        then
+          if found
+          then
+            do
+            let (b, i, i1) ←
+              if mark > best_mark
+              then ok (true, idx, mark)
+              else ok (found, best_idx, best_mark)
+            ok (sh1, b, i, i1)
+          else ok (sh1, true, idx, mark)
+        else ok (sh1, found, best_idx, best_mark)
+      else ok (sh1, found, best_idx, best_mark)
+    let idx1 ← idx + 1#usize
+    ok (cont (sh2, found1, best_idx1, best_mark1, idx1))
+  else ok (done (sh, found, best_idx, best_mark))
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop 0:
+    Source: 'protocols/src/wal_read.rs', lines 85:4-93:5
+    Visibility: public -/
+@[rust_loop]
+def wal_read.claim_read_slot_loop0
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S) (sh : S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (S × Bool × Std.Usize × Std.U32)
+  := do
+  loop
+    (fun (sh1, found1, best_idx1, best_mark1, idx1) =>
+      wal_read.claim_read_slot_loop0.body ReadSlotsSharedInst max_mark sh1
+      found1 best_idx1 best_mark1 idx1)
+    (sh, found, best_idx, best_mark, idx)
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop body 1:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop_body]
+def wal_read.claim_read_slot_loop1.body
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (sh : S) (idx : Std.Usize) :
+  Result (ControlFlow (S × Std.Usize) (S × Bool × Std.Usize × Std.U32))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (b, sh1) ← ReadSlotsSharedInst.try_write_slot sh idx
+    if b
+    then
+      let sh2 ← ReadSlotsSharedInst.set_slot_mark sh1 idx max_mark
+      let sh3 ← ReadSlotsSharedInst.unlock_slot sh2 idx
+      ok (done (sh3, true, idx, max_mark))
+    else let idx1 ← idx + 1#usize
+         ok (cont (sh1, idx1))
+  else ok (done (sh, found, best_idx, best_mark))
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop 1:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop]
+def wal_read.claim_read_slot_loop1
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S) (sh : S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (S × Bool × Std.Usize × Std.U32)
+  := do
+  loop
+    (fun (sh1, idx1) => wal_read.claim_read_slot_loop1.body ReadSlotsSharedInst
+      max_mark found best_idx best_mark sh1 idx1)
+    (sh, idx)
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop body 2:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop_body]
+def wal_read.claim_read_slot_loop2.body
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (sh : S) (idx : Std.Usize) :
+  Result (ControlFlow (S × Std.Usize) (S × Bool × Std.Usize × Std.U32))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (b, sh1) ← ReadSlotsSharedInst.try_write_slot sh idx
+    if b
+    then
+      let sh2 ← ReadSlotsSharedInst.set_slot_mark sh1 idx max_mark
+      let sh3 ← ReadSlotsSharedInst.unlock_slot sh2 idx
+      ok (done (sh3, true, idx, max_mark))
+    else let idx1 ← idx + 1#usize
+         ok (cont (sh1, idx1))
+  else ok (done (sh, found, best_idx, best_mark))
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop 2:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop]
+def wal_read.claim_read_slot_loop2
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S) (sh : S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (S × Bool × Std.Usize × Std.U32)
+  := do
+  loop
+    (fun (sh1, idx1) => wal_read.claim_read_slot_loop2.body ReadSlotsSharedInst
+      max_mark found best_idx best_mark sh1 idx1)
+    (sh, idx)
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop body 3:
+    Source: 'protocols/src/wal_read.rs', lines 85:4-93:5
+    Visibility: public -/
+@[rust_loop_body]
+def wal_read.claim_read_slot_loop3.body
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S)
+  (max_mark : Std.U32) (sh : S) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (ControlFlow (S × Bool × Std.Usize × Std.U32 × Std.Usize) (S ×
+    Bool × Std.Usize × Std.U32))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (mark, sh1) ← ReadSlotsSharedInst.slot_mark sh idx
+    let (sh2, found1, best_idx1, best_mark1) ←
+      if mark != wal_read.READMARK_NOT_USED
+      then
+        if mark <= max_mark
+        then
+          if found
+          then
+            do
+            let (b, i, i1) ←
+              if mark > best_mark
+              then ok (true, idx, mark)
+              else ok (found, best_idx, best_mark)
+            ok (sh1, b, i, i1)
+          else ok (sh1, true, idx, mark)
+        else ok (sh1, found, best_idx, best_mark)
+      else ok (sh1, found, best_idx, best_mark)
+    let idx1 ← idx + 1#usize
+    ok (cont (sh2, found1, best_idx1, best_mark1, idx1))
+  else ok (done (sh, found, best_idx, best_mark))
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop 3:
+    Source: 'protocols/src/wal_read.rs', lines 85:4-93:5
+    Visibility: public -/
+@[rust_loop]
+def wal_read.claim_read_slot_loop3
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S) (sh : S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (S × Bool × Std.Usize × Std.U32)
+  := do
+  loop
+    (fun (sh1, found1, best_idx1, best_mark1, idx1) =>
+      wal_read.claim_read_slot_loop3.body ReadSlotsSharedInst max_mark sh1
+      found1 best_idx1 best_mark1 idx1)
+    (sh, found, best_idx, best_mark, idx)
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop body 4:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop_body]
+def wal_read.claim_read_slot_loop4.body
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (sh : S) (idx : Std.Usize) :
+  Result (ControlFlow (S × Std.Usize) (S × Bool × Std.Usize × Std.U32))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (b, sh1) ← ReadSlotsSharedInst.try_write_slot sh idx
+    if b
+    then
+      let sh2 ← ReadSlotsSharedInst.set_slot_mark sh1 idx max_mark
+      let sh3 ← ReadSlotsSharedInst.unlock_slot sh2 idx
+      ok (done (sh3, true, idx, max_mark))
+    else let idx1 ← idx + 1#usize
+         ok (cont (sh1, idx1))
+  else ok (done (sh, found, best_idx, best_mark))
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop 4:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop]
+def wal_read.claim_read_slot_loop4
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S) (sh : S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (S × Bool × Std.Usize × Std.U32)
+  := do
+  loop
+    (fun (sh1, idx1) => wal_read.claim_read_slot_loop4.body ReadSlotsSharedInst
+      max_mark found best_idx best_mark sh1 idx1)
+    (sh, idx)
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop body 5:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop_body]
+def wal_read.claim_read_slot_loop5.body
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (sh : S) (idx : Std.Usize) :
+  Result (ControlFlow (S × Std.Usize) (S × Bool × Std.Usize × Std.U32))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (b, sh1) ← ReadSlotsSharedInst.try_write_slot sh idx
+    if b
+    then
+      let sh2 ← ReadSlotsSharedInst.set_slot_mark sh1 idx max_mark
+      let sh3 ← ReadSlotsSharedInst.unlock_slot sh2 idx
+      ok (done (sh3, true, idx, max_mark))
+    else let idx1 ← idx + 1#usize
+         ok (cont (sh1, idx1))
+  else ok (done (sh, found, best_idx, best_mark))
+
+/-- [turso_protocols::wal_read::claim_read_slot]: loop 5:
+    Source: 'protocols/src/wal_read.rs', lines 98:8-108:9
+    Visibility: public -/
+@[rust_loop]
+def wal_read.claim_read_slot_loop5
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S) (sh : S)
+  (max_mark : Std.U32) (found : Bool) (best_idx : Std.Usize)
+  (best_mark : Std.U32) (idx : Std.Usize) :
+  Result (S × Bool × Std.Usize × Std.U32)
+  := do
+  loop
+    (fun (sh1, idx1) => wal_read.claim_read_slot_loop5.body ReadSlotsSharedInst
+      max_mark found best_idx best_mark sh1 idx1)
+    (sh, idx)
+
+/-- [turso_protocols::wal_read::claim_read_slot]:
+    Source: 'protocols/src/wal_read.rs', lines 51:0-124:1
+    Visibility: public -/
+def wal_read.claim_read_slot
+  {S : Type _} (ReadSlotsSharedInst : wal_read.ReadSlotsShared S) (sh : S)
+  (max_frame : Std.U64) (nbackfills : Std.U64) :
+  Result ((Option wal_read.ReadSlot) × S)
+  := do
+  let i ← lift (UScalar.cast .U64 core.num.U32.MAX)
+  massert (max_frame <= i)
+  let max_mark ← lift (UScalar.cast .U32 max_frame)
+  if max_frame = nbackfills
+  then
+    let (b, sh1) ← ReadSlotsSharedInst.try_read_slot sh 0#usize
+    if b
+    then
+      let (b1, sh2) ← ReadSlotsSharedInst.snapshot_unchanged sh1
+      if b1
+      then
+        let (b2, sh3) ← ReadSlotsSharedInst.register_reader sh2 0#usize
+        if b2
+        then ok (some wal_read.ReadSlot.DbFile, sh3)
+        else ok (none, sh3)
+      else
+        let sh3 ← ReadSlotsSharedInst.unlock_slot sh2 0#usize
+        ok (none, sh3)
+    else
+      let (sh2, found, best_idx, best_mark) ←
+        wal_read.claim_read_slot_loop0 ReadSlotsSharedInst sh1 max_mark false
+          0#usize 0#u32 1#usize
+      if found
+      then
+        if best_mark < max_mark
+        then
+          let (sh3, found1, best_idx1, best_mark1) ←
+            wal_read.claim_read_slot_loop1 ReadSlotsSharedInst sh2 max_mark
+              found best_idx best_mark 1#usize
+          if found1
+          then
+            let (b1, sh4) ← ReadSlotsSharedInst.try_read_slot sh3 best_idx1
+            if b1
+            then
+              let (i1, sh5) ← ReadSlotsSharedInst.slot_mark sh4 best_idx1
+              if i1 != best_mark1
+              then
+                let sh6 ← ReadSlotsSharedInst.unlock_slot sh5 best_idx1
+                ok (none, sh6)
+              else
+                let (b2, sh6) ← ReadSlotsSharedInst.snapshot_unchanged sh5
+                if b2
+                then
+                  let (b3, sh7) ←
+                    ReadSlotsSharedInst.register_reader sh6 best_idx1
+                  if b3
+                  then ok (some (wal_read.ReadSlot.Mark best_idx1), sh7)
+                  else ok (none, sh7)
+                else
+                  let sh7 ← ReadSlotsSharedInst.unlock_slot sh6 best_idx1
+                  ok (none, sh7)
+            else ok (none, sh4)
+          else ok (none, sh3)
+        else
+          if found
+          then
+            let (b1, sh3) ← ReadSlotsSharedInst.try_read_slot sh2 best_idx
+            if b1
+            then
+              let (i1, sh4) ← ReadSlotsSharedInst.slot_mark sh3 best_idx
+              if i1 != best_mark
+              then
+                let sh5 ← ReadSlotsSharedInst.unlock_slot sh4 best_idx
+                ok (none, sh5)
+              else
+                let (b2, sh5) ← ReadSlotsSharedInst.snapshot_unchanged sh4
+                if b2
+                then
+                  let (b3, sh6) ←
+                    ReadSlotsSharedInst.register_reader sh5 best_idx
+                  if b3
+                  then ok (some (wal_read.ReadSlot.Mark best_idx), sh6)
+                  else ok (none, sh6)
+                else
+                  let sh6 ← ReadSlotsSharedInst.unlock_slot sh5 best_idx
+                  ok (none, sh6)
+            else ok (none, sh3)
+          else ok (none, sh2)
+      else
+        let (sh3, found1, best_idx1, best_mark1) ←
+          wal_read.claim_read_slot_loop2 ReadSlotsSharedInst sh2 max_mark found
+            best_idx best_mark 1#usize
+        if found1
+        then
+          let (b1, sh4) ← ReadSlotsSharedInst.try_read_slot sh3 best_idx1
+          if b1
+          then
+            let (i1, sh5) ← ReadSlotsSharedInst.slot_mark sh4 best_idx1
+            if i1 != best_mark1
+            then
+              let sh6 ← ReadSlotsSharedInst.unlock_slot sh5 best_idx1
+              ok (none, sh6)
+            else
+              let (b2, sh6) ← ReadSlotsSharedInst.snapshot_unchanged sh5
+              if b2
+              then
+                let (b3, sh7) ←
+                  ReadSlotsSharedInst.register_reader sh6 best_idx1
+                if b3
+                then ok (some (wal_read.ReadSlot.Mark best_idx1), sh7)
+                else ok (none, sh7)
+              else
+                let sh7 ← ReadSlotsSharedInst.unlock_slot sh6 best_idx1
+                ok (none, sh7)
+          else ok (none, sh4)
+        else ok (none, sh3)
+  else
+    let (sh1, found, best_idx, best_mark) ←
+      wal_read.claim_read_slot_loop3 ReadSlotsSharedInst sh max_mark false
+        0#usize 0#u32 1#usize
+    if found
+    then
+      if best_mark < max_mark
+      then
+        let (sh2, found1, best_idx1, best_mark1) ←
+          wal_read.claim_read_slot_loop4 ReadSlotsSharedInst sh1 max_mark found
+            best_idx best_mark 1#usize
+        if found1
+        then
+          let (b, sh3) ← ReadSlotsSharedInst.try_read_slot sh2 best_idx1
+          if b
+          then
+            let (i1, sh4) ← ReadSlotsSharedInst.slot_mark sh3 best_idx1
+            if i1 != best_mark1
+            then
+              let sh5 ← ReadSlotsSharedInst.unlock_slot sh4 best_idx1
+              ok (none, sh5)
+            else
+              let (b1, sh5) ← ReadSlotsSharedInst.snapshot_unchanged sh4
+              if b1
+              then
+                let (b2, sh6) ←
+                  ReadSlotsSharedInst.register_reader sh5 best_idx1
+                if b2
+                then ok (some (wal_read.ReadSlot.Mark best_idx1), sh6)
+                else ok (none, sh6)
+              else
+                let sh6 ← ReadSlotsSharedInst.unlock_slot sh5 best_idx1
+                ok (none, sh6)
+          else ok (none, sh3)
+        else ok (none, sh2)
+      else
+        if found
+        then
+          let (b, sh2) ← ReadSlotsSharedInst.try_read_slot sh1 best_idx
+          if b
+          then
+            let (i1, sh3) ← ReadSlotsSharedInst.slot_mark sh2 best_idx
+            if i1 != best_mark
+            then
+              let sh4 ← ReadSlotsSharedInst.unlock_slot sh3 best_idx
+              ok (none, sh4)
+            else
+              let (b1, sh4) ← ReadSlotsSharedInst.snapshot_unchanged sh3
+              if b1
+              then
+                let (b2, sh5) ←
+                  ReadSlotsSharedInst.register_reader sh4 best_idx
+                if b2
+                then ok (some (wal_read.ReadSlot.Mark best_idx), sh5)
+                else ok (none, sh5)
+              else
+                let sh5 ← ReadSlotsSharedInst.unlock_slot sh4 best_idx
+                ok (none, sh5)
+          else ok (none, sh2)
+        else ok (none, sh1)
+    else
+      let (sh2, found1, best_idx1, best_mark1) ←
+        wal_read.claim_read_slot_loop5 ReadSlotsSharedInst sh1 max_mark found
+          best_idx best_mark 1#usize
+      if found1
+      then
+        let (b, sh3) ← ReadSlotsSharedInst.try_read_slot sh2 best_idx1
+        if b
+        then
+          let (i1, sh4) ← ReadSlotsSharedInst.slot_mark sh3 best_idx1
+          if i1 != best_mark1
+          then
+            let sh5 ← ReadSlotsSharedInst.unlock_slot sh4 best_idx1
+            ok (none, sh5)
+          else
+            let (b1, sh5) ← ReadSlotsSharedInst.snapshot_unchanged sh4
+            if b1
+            then
+              let (b2, sh6) ←
+                ReadSlotsSharedInst.register_reader sh5 best_idx1
+              if b2
+              then ok (some (wal_read.ReadSlot.Mark best_idx1), sh6)
+              else ok (none, sh6)
+            else
+              let sh6 ← ReadSlotsSharedInst.unlock_slot sh5 best_idx1
+              ok (none, sh6)
+        else ok (none, sh3)
+      else ok (none, sh2)
+
+/-- [turso_protocols::wal_read::{impl core::fmt::Debug for turso_protocols::wal_read::RetryAction}::fmt]:
+    Source: 'protocols/src/wal_read.rs', lines 127:9-127:14
+    Visibility: public -/
+def wal_read.RetryAction.Insts.CoreFmtDebug.fmt
+  (self : wal_read.RetryAction) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_read.RetryAction.Now => core.fmt.Formatter.write_str f (toStr "Now")
+  | wal_read.RetryAction.Yield =>
+    core.fmt.Formatter.write_str f (toStr "Yield")
+  | wal_read.RetryAction.Sleep __self_0 =>
+    let __self_01 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU64) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Sleep") __self_01
+  | wal_read.RetryAction.Busy => core.fmt.Formatter.write_str f (toStr "Busy")
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::fmt::Debug for turso_protocols::wal_read::RetryAction}]
+    Source: 'protocols/src/wal_read.rs', lines 127:9-127:14 -/
+@[reducible]
+def wal_read.RetryAction.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_read.RetryAction := {
+  fmt := wal_read.RetryAction.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_read::{impl core::clone::Clone for turso_protocols::wal_read::RetryAction}::clone]:
+    Source: 'protocols/src/wal_read.rs', lines 127:16-127:21
+    Visibility: public -/
+def wal_read.RetryAction.Insts.CoreCloneClone.clone
+  (self : wal_read.RetryAction) : Result wal_read.RetryAction := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::clone::Clone for turso_protocols::wal_read::RetryAction}]
+    Source: 'protocols/src/wal_read.rs', lines 127:16-127:21 -/
+@[reducible]
+def wal_read.RetryAction.Insts.CoreCloneClone : core.clone.Clone
+  wal_read.RetryAction := {
+  clone := wal_read.RetryAction.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::marker::Copy for turso_protocols::wal_read::RetryAction}]
+    Source: 'protocols/src/wal_read.rs', lines 127:23-127:27 -/
+@[reducible]
+def wal_read.RetryAction.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_read.RetryAction := {
+  cloneInst := wal_read.RetryAction.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_read::{impl core::cmp::PartialEq<turso_protocols::wal_read::RetryAction> for turso_protocols::wal_read::RetryAction}::eq]:
+    Source: 'protocols/src/wal_read.rs', lines 127:29-127:38
+    Visibility: public -/
+def wal_read.RetryAction.Insts.CoreCmpPartialEqRetryAction.eq
+  (self : wal_read.RetryAction) (other : wal_read.RetryAction) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_read.RetryAction.Now => ok true
+    | wal_read.RetryAction.Yield => ok true
+    | wal_read.RetryAction.Sleep __self_0 =>
+      match other with
+      | wal_read.RetryAction.Now => ok true
+      | wal_read.RetryAction.Yield => ok true
+      | wal_read.RetryAction.Sleep __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | wal_read.RetryAction.Busy => ok true
+    | wal_read.RetryAction.Busy => ok true
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::cmp::PartialEq<turso_protocols::wal_read::RetryAction> for turso_protocols::wal_read::RetryAction}]
+    Source: 'protocols/src/wal_read.rs', lines 127:29-127:38 -/
+@[reducible]
+def wal_read.RetryAction.Insts.CoreCmpPartialEqRetryAction : core.cmp.PartialEq
+  wal_read.RetryAction wal_read.RetryAction := {
+  eq := wal_read.RetryAction.Insts.CoreCmpPartialEqRetryAction.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::marker::StructuralPartialEq for turso_protocols::wal_read::RetryAction}]
+    Source: 'protocols/src/wal_read.rs', lines 127:29-127:38 -/
+@[reducible]
+def wal_read.RetryAction.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_read.RetryAction := {
+}
+
+/-- [turso_protocols::wal_read::{impl core::cmp::Eq for turso_protocols::wal_read::RetryAction}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_read.rs', lines 127:40-127:42
+    Visibility: public -/
+def wal_read.RetryAction.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_read.RetryAction) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_read::{impl core::cmp::Eq for turso_protocols::wal_read::RetryAction}]
+    Source: 'protocols/src/wal_read.rs', lines 127:40-127:42 -/
+@[reducible]
+def wal_read.RetryAction.Insts.CoreCmpEq : core.cmp.Eq wal_read.RetryAction
+  := {
+  partialEqInst := wal_read.RetryAction.Insts.CoreCmpPartialEqRetryAction
+  assert_fields_are_eq :=
+    wal_read.RetryAction.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_read::MAX_READ_RETRIES]
+    Source: 'protocols/src/wal_read.rs', lines 140:0-140:38
+    Visibility: public -/
+@[global_simps, irreducible] def wal_read.MAX_READ_RETRIES : Std.U32 := 100#u32
+
+/-- [turso_protocols::wal_read::retry_action]:
+    Source: 'protocols/src/wal_read.rs', lines 145:0-156:1
+    Visibility: public -/
+def wal_read.retry_action (retry : Std.U32) : Result wal_read.RetryAction := do
+  if retry > wal_read.MAX_READ_RETRIES
+  then ok wal_read.RetryAction.Busy
+  else
+    if retry <= 5#u32
+    then ok wal_read.RetryAction.Now
+    else
+      if retry < 10#u32
+      then ok wal_read.RetryAction.Yield
+      else
+        let i ← retry - 9#u32
+        let n ← lift (UScalar.cast .U64 i)
+        let i1 ← n * n
+        let i2 ← i1 * 39#u64
+        ok (wal_read.RetryAction.Sleep i2)
+
 end turso_protocols

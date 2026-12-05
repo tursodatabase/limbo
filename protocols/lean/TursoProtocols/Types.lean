@@ -175,4 +175,34 @@ structure wal_commit.CommitCore where
   pages : Std.U32
   result : Option wal_commit.EffectResult
 
+/-- [turso_protocols::wal_read::ReadSlot]
+    Source: 'protocols/src/wal_read.rs', lines 20:0-25:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_read.ReadSlot where
+| DbFile : wal_read.ReadSlot
+| Mark : Std.Usize → wal_read.ReadSlot
+
+/-- Trait declaration: [turso_protocols::wal_read::ReadSlotsShared]
+    Source: 'protocols/src/wal_read.rs', lines 30:0-44:1
+    Visibility: public -/
+structure wal_read.ReadSlotsShared (Self : Type _) where
+  try_read_slot : Self → Std.Usize → Result (Bool × Self)
+  try_write_slot : Self → Std.Usize → Result (Bool × Self)
+  unlock_slot : Self → Std.Usize → Result Self
+  slot_mark : Self → Std.Usize → Result (Std.U32 × Self)
+  set_slot_mark : Self → Std.Usize → Std.U32 → Result Self
+  snapshot_unchanged : Self → Result (Bool × Self)
+  register_reader : Self → Std.Usize → Result (Bool × Self)
+
+/-- [turso_protocols::wal_read::RetryAction]
+    Source: 'protocols/src/wal_read.rs', lines 128:0-137:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_read.RetryAction where
+| Now : wal_read.RetryAction
+| Yield : wal_read.RetryAction
+| Sleep : Std.U64 → wal_read.RetryAction
+| Busy : wal_read.RetryAction
+
 end turso_protocols
