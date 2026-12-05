@@ -68,52 +68,58 @@ fn result_of(row: &Operator) -> ast::Type {
 /// 6. An operand is of type macaddr or macaddr8: the row of the type takes the
 ///    operands, and a string literal is read as the type. An operand of
 ///    another type finds no operator.
-/// 7. Otherwise the engine runs its own operator.
+/// 7. Otherwise the rows of `pg_operator` choose: `OPERATORS`, then the rows
+///    of PostgreSQL 18, and an operator that no row takes is refused.
 ///
 /// `~~` is LIKE, and always has a function of the frontend that runs it: see
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
-    match choose_special_operator(op, operands)? {
-        OperatorChoice::LeftToTheEngine => {
-            let Some(types) = row_operand_types(operands) else {
-                return Ok(OperatorChoice::LeftToTheEngine);
-            };
-            let has_untyped_operand = operands
-                .iter()
-                .any(|operand| matches!(operand, OperandType::Unnamed));
-            match row_choice(op, &types) {
-                // An operand that has no type yet is taken as the type of the
-                // other operand, and the result is only decided when every row
-                // that takes the other operand gives the same type.
-                Some(OperatorChoice::Chosen(chosen))
-                    if has_untyped_operand && !result_is_decided(op, &types, &chosen) =>
-                {
-                    return Ok(OperatorChoice::LeftToTheEngine);
-                }
-                Some(choice) => return Ok(choice),
-                None => {}
-            }
-            // Only a type that is known, or a string literal, decides that no
-            // operator exists: the engine only guesses the type of the other
-            // operands, and a parameter has none yet.
-            let is_known = operands.iter().all(|operand| {
-                !matches!(
-                    operand,
-                    OperandType::Untyped | OperandType::Unnamed | OperandType::Engine { .. }
-                )
-            });
-            // FIXME(registered-types): The types of the operands are not known yet
-            // when core asks, so the engine runs the operator. An operand that is a
-            // subquery has its type when the statement is planned, which is after
-            // this choice. Once core asks again after planning, this is an error
-            // like the rest.
-            if !is_known {
-                return Ok(OperatorChoice::LeftToTheEngine);
-            }
-            Err(no_operator_error(op, &types))
-        }
-        chosen => Ok(chosen),
+    if let Some(chosen) = choose_special_operator(op, operands)? {
+        return Ok(chosen);
     }
+    let Some(types) = row_operand_types(operands) else {
+        return Ok(operand_without_type());
+    };
+    let has_untyped_operand = operands
+        .iter()
+        .any(|operand| matches!(operand, OperandType::Unnamed));
+    match row_choice(op, &types) {
+        // An operand that has no type is taken as the type of the other
+        // operand, and the result is only decided when every row that takes
+        // the other operand gives the same type.
+        Some(OperatorChoice::Chosen(chosen))
+            if has_untyped_operand && !result_is_decided(op, &types, &chosen) =>
+        {
+            return Ok(operand_without_type());
+        }
+        Some(choice) => return Ok(choice),
+        None => {}
+    }
+    // Only a type that is known, or a string literal, decides that no operator
+    // exists: the engine only guesses the type of the other operands, and a
+    // parameter has none.
+    let is_known = operands.iter().all(|operand| {
+        !matches!(
+            operand,
+            OperandType::Untyped | OperandType::Unnamed | OperandType::Engine { .. }
+        )
+    });
+    if !is_known {
+        return Ok(operand_without_type());
+    }
+    Err(no_operator_error(op, &types))
+}
+
+/// The choice of an operator that has an operand with no type, which the
+/// engine runs.
+///
+/// FIXME(registered-types): The typing rules give no type to the operand: a
+/// function that pg_proc has no row for, a column of a table function, or an
+/// operator that this one is the operand of and that has no choice either. The
+/// operand has a type once the rules have one for each of these, and an operand
+/// that has none is an error like the rest.
+fn operand_without_type() -> OperatorChoice {
+    OperatorChoice::LeftToTheEngine
 }
 
 /// The choice of the row of `pg_operator` that `op` takes for these operands,
@@ -287,21 +293,23 @@ fn type_of_oid(oid: i64) -> Option<ast::Type> {
     })
 }
 
-fn choose_special_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
+/// The choice that a rule of the frontend makes for these operands, or `None`
+/// when no rule applies and the rows of `pg_operator` decide.
+fn choose_special_operator(op: &str, operands: &[OperandType]) -> Result<Option<OperatorChoice>> {
     check_enum_operands(op, operands)?;
     if matches!(op, "~~" | "~~*") {
-        return choose_like(op, operands);
+        return choose_like(op, operands).map(Some);
     }
     if let Some(choice) = jsonb_operator_choice(op, operands) {
-        return choice;
+        return choice.map(Some);
     }
     if op == "||" {
         if let Some(choice) = enum_concatenation(operands) {
-            return Ok(choice);
+            return Ok(Some(choice));
         }
     }
     let Some(types) = checked_operand_types(operands) else {
-        return Ok(OperatorChoice::LeftToTheEngine);
+        return Ok(None);
     };
     // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb, `jsonb || jsonb` and the rows of `jsonb - x`, which `jsonb_operator_choice` decides, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text` and `jsonb ? text`. Until it has them all, the engine runs every other operator on an operand of these types, and `||` when the engine's text may be a jsonb value.
     let has_json = types
@@ -312,7 +320,7 @@ fn choose_special_operator(op: &str, operands: &[OperandType]) -> Result<Operato
         .iter()
         .any(|row| row.name == op && (row.left == JSONB || row.right == JSONB));
     if has_json && !COMPARISONS.contains(&op) && (!has_row_of_json || text_is_a_guess(&types)) {
-        return Ok(OperatorChoice::LeftToTheEngine);
+        return Ok(None);
     }
     // `bytea_operator_choice` decides `||` with a bytea, and refuses it with
     // 42883 when the other operand does not cast to text implicitly.
@@ -326,29 +334,29 @@ fn choose_special_operator(op: &str, operands: &[OperandType]) -> Result<Operato
     }
     if has_bytea(&types) {
         if let Some(choice) = bytea_operator_choice(op, &types) {
-            return choice;
+            return choice.map(Some);
         }
     }
     if has_mac_address(&types) {
         if let Some(choice) = mac_address_operator_choice(op, &types) {
-            return choice;
+            return choice.map(Some);
         }
     }
     if let Some(choice) = date_and_timestamp_comparison(op, &types) {
-        return Ok(choice);
+        return Ok(Some(choice));
     }
     let is_operator_of_inet = OPERATORS
         .iter()
         .any(|row| row.name == op && (row.left == INET || row.right == INET));
     if has_network(&types) && is_operator_of_inet {
-        return network_operator_choice(op, &types);
+        return network_operator_choice(op, &types).map(Some);
     }
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
         _ => {
             let choice = implicit_cast_choice(op, &types)?;
-            return Ok(choice.unwrap_or_else(|| operator_function_choice(op, &types)));
+            return Ok(choice.or_else(|| operator_function_choice(op, &types)));
         }
     };
     let as_oid;
@@ -369,23 +377,23 @@ fn choose_special_operator(op: &str, operands: &[OperandType]) -> Result<Operato
     // The engine reads a literal next to a value of another type as that
     // type already, with the input function of the type.
     if pg_type_category(ty.oid) != Some("N") {
-        return Ok(implicit_cast_choice(op, &types)?.unwrap_or(OperatorChoice::LeftToTheEngine));
+        return implicit_cast_choice(op, &types);
     }
     let takes_two = |row: &&Operator| row.name == op && row.left == ty.oid && row.right == ty.oid;
     let Some(row) = OPERATORS.iter().find(takes_two) else {
-        return Ok(implicit_cast_choice(op, &types)?.unwrap_or(OperatorChoice::LeftToTheEngine));
+        return implicit_cast_choice(op, &types);
     };
     if is_spelling_left_to_the_engine(literal, ty) {
-        return Ok(OperatorChoice::LeftToTheEngine);
+        return Ok(None);
     }
     check_number_literal(literal, ty)?;
-    Ok(OperatorChoice::Chosen(ChosenOperator {
+    Ok(Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         result: result_of(row),
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
         cast_operands: vec![],
         function: operator_function(op, &[ty, ty]),
-    }))
+    })))
 }
 
 /// Fails with 42883 when an operand is an enum and the operator has no row for it. An enum has the
@@ -1214,13 +1222,12 @@ fn casts_to_float(operand: Option<&Checked>, wanted: i64) -> bool {
 /// The choice of the operator that runs `op` on operands that are all
 /// integers, one of them at least of a registered integer type, or that are
 /// all of registered float types.
-fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoice {
-    let Some(types) = types.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
-        return OperatorChoice::LeftToTheEngine;
-    };
-    let Some(function) = operator_function(op, &types) else {
-        return OperatorChoice::LeftToTheEngine;
-    };
+fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
+    let types = types
+        .iter()
+        .map(Option::as_ref)
+        .collect::<Option<Vec<_>>>()?;
+    let function = operator_function(op, &types)?;
     let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
     let takes_these = |row: &&Operator| match oids[..] {
         [right] => row.name == op && row.left == NONE && row.right == right,
@@ -1231,13 +1238,13 @@ fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoi
         .iter()
         .find(takes_these)
         .expect("an operator function is the oprcode of a row");
-    OperatorChoice::Chosen(ChosenOperator {
+    Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         result: result_of(row),
         operands: types.iter().map(|ty| ty.cast_to.clone()).collect(),
         cast_operands: vec![],
         function: Some(function),
-    })
+    }))
 }
 
 /// The function that runs `op` on operands of exactly these types.
