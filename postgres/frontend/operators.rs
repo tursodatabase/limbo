@@ -116,9 +116,6 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     if has_network(&types) && is_operator_of_inet {
         return network_operator_choice(op, &types);
     }
-    if let Some(choice) = time_operator_with_unknown_operand(op, &types) {
-        return choice;
-    }
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
@@ -567,132 +564,6 @@ fn same_type_comparison(
     }))
 }
 
-/// The choice of `+`, `-`, `*` or `/` when one operand is a string literal or a
-/// parameter and the other is a date, a timestamp, a timestamptz or an
-/// interval: a row that takes two operands of the type of the known one reads
-/// the other as that type, and otherwise the row with the most operands of the
-/// known type takes the operands. Two rows that take it equally are ambiguous
-/// (42725).
-///
-/// FIXME(pg-catalog): This hand-codes `oper_select` of parse_oper.c for these
-/// types, with the implicit casts of `casts_implicitly`. The resolver that the
-/// frontend gets from `pg_operator` and `pg_cast` replaces it.
-fn time_operator_with_unknown_operand(
-    op: &str,
-    types: &[Option<Checked>],
-) -> Option<Result<OperatorChoice>> {
-    if !["+", "-", "*", "/"].contains(&op) {
-        return None;
-    }
-    let (known, unknown_is_left) = match types {
-        [Some(known), None] => (known, false),
-        [None, Some(known)] => (known, true),
-        _ => return None,
-    };
-    if known.engine.is_some()
-        || ![DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL].contains(&known.oid)
-    {
-        return None;
-    }
-    let known_side = |row: &Operator| if unknown_is_left { row.right } else { row.left };
-    let unknown_side = |row: &Operator| if unknown_is_left { row.left } else { row.right };
-    let rows = || {
-        OPERATORS
-            .iter()
-            .filter(|row| row.name == op && row.left != NONE)
-    };
-    let same_type = rows().find(|row| row.left == known.oid && row.right == known.oid);
-    let row = match same_type {
-        Some(row) => row,
-        None => {
-            let candidates: Vec<&Operator> = rows()
-                .filter(|row| implicitly_casts(known.oid, known_side(row)))
-                .collect();
-            let most = candidates
-                .iter()
-                .filter(|row| known_side(row) == known.oid)
-                .count();
-            let exact: Vec<&Operator> = if most > 0 {
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|row| known_side(row) == known.oid)
-                    .collect()
-            } else {
-                candidates
-            };
-            let categories: Vec<Option<&str>> = exact
-                .iter()
-                .map(|row| pg_type_category(unknown_side(row)))
-                .collect();
-            let wanted_category = if categories.contains(&Some("S")) {
-                Some("S")
-            } else if categories.windows(2).all(|pair| pair[0] == pair[1]) {
-                categories.first().copied().flatten()
-            } else {
-                None
-            };
-            let rest: Vec<&Operator> = if exact.len() > 1 && wanted_category.is_none() {
-                exact.clone()
-            } else {
-                exact
-                    .iter()
-                    .copied()
-                    .filter(|row| pg_type_category(unknown_side(row)) == wanted_category)
-                    .collect()
-            };
-            let rest = if rest.len() > 1 {
-                let accepting: Vec<&Operator> = rest
-                    .iter()
-                    .copied()
-                    .filter(|row| implicitly_casts(known.oid, unknown_side(row)))
-                    .collect();
-                if accepting.is_empty() {
-                    rest
-                } else {
-                    accepting
-                }
-            } else {
-                rest
-            };
-            match rest[..] {
-                [row] => row,
-                [] => return None,
-                _ => {
-                    let known_name = format_type(known.oid, None);
-                    let names = if unknown_is_left {
-                        ["unknown", known_name.as_str()]
-                    } else {
-                        [known_name.as_str(), "unknown"]
-                    };
-                    return Some(Err(not_unique_operator(op, &names)));
-                }
-            }
-        }
-    };
-    let converts_date = converts_stored_form(Some(known), known_side(row));
-    let (left_casts, right_casts) = if unknown_is_left {
-        (true, converts_date)
-    } else {
-        (converts_date, true)
-    };
-    Some(Ok(OperatorChoice::Chosen(ChosenOperator {
-        id: row.oid,
-        operands: vec![row_type(row.left), row_type(row.right)],
-        cast_operands: vec![left_casts, right_casts],
-        function: row_function(row),
-    })))
-}
-
-/// The error of an operator that two rows take equally well, SQLSTATE 42725.
-fn not_unique_operator(op: &str, types: &[&str]) -> turso_core::LimboError {
-    sqlstate_error_with_hint(
-        SQLSTATE_AMBIGUOUS_FUNCTION,
-        format!("operator is not unique: {} {op} {}", types[0], types[1]),
-        "Could not choose a best candidate operator. You might need to add explicit type casts.",
-    )
-}
-
 /// The choice of the operator `op` when an operand is of type macaddr or
 /// macaddr8: the row of the type takes the operands, and a string literal or
 /// parameter is read as the type. An operand of another type finds no
@@ -1044,7 +915,7 @@ fn select_candidate(
                 let known_type = known.first().copied();
                 (0..2).filter(|&slot| given[slot].is_none()).all(|slot| {
                     let ty = slot_type(row, slot);
-                    Some(ty) == known_type
+                    known_type.is_some_and(|known| ty == known || implicitly_casts(known, ty))
                         || (is_polymorphic(ty) && polymorphic_takes(ty, known_type))
                 }) && polymorphic_types_agree(row, [known_type; 2], guesses)
             };
@@ -2809,19 +2680,19 @@ mod tests {
         let names = |left: &str, right: &str| vec![left.to_string(), right.to_string()];
         assert_eq!(
             choice("+", &[registered("timestamp"), literal()]).unwrap(),
-            Some((2066, names("timestamp", "interval"), vec![false, true]))
+            Some((2066, names("timestamp", "interval"), vec![false, false]))
         );
         assert_eq!(
             choice("+", &[literal(), registered("timestamptz")]).unwrap(),
-            Some((2554, names("interval", "timestamptz"), vec![true, false]))
+            Some((2554, names("interval", "timestamptz"), vec![false, false]))
         );
         assert_eq!(
             choice("-", &[registered("timestamp"), literal()]).unwrap(),
-            Some((2067, names("timestamp", "timestamp"), vec![false, true]))
+            Some((2067, names("timestamp", "timestamp"), vec![false, false]))
         );
         assert_eq!(
             choice("*", &[registered("interval"), literal()]).unwrap(),
-            Some((1583, names("interval", "float8"), vec![false, true]))
+            Some((1583, names("interval", "float8"), vec![false, false]))
         );
         let error = choice("+", &[registered("date"), literal()]).expect_err("two rows take it");
         assert!(error
