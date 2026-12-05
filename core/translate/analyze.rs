@@ -148,13 +148,9 @@ fn find_index_target(
     resolver: &CatalogContext,
 ) -> Option<AnalyzeTarget> {
     resolver.with_schema(namespace.database_id, |schema| {
-        schema.indexes(namespace.id).find_map(|index| {
-            if !index.name.eq_ignore_ascii_case(name) {
-                return None;
-            }
-            let table = schema.get_btree_table(namespace.id, &index.table_name)?;
-            Some((table, Some(index.clone())))
-        })
+        let index = schema.get_index_by_name(namespace.id, name)?;
+        let table = schema.get_btree_table(namespace.id, &index.table_name)?;
+        Some((table, Some(index.clone())))
     })
 }
 
