@@ -340,6 +340,57 @@ fn test_commits_survive_power_loss_after_a_new_attach() {
     assert_rows_survive_power_loss(&unreliable, aux_path);
 }
 
+/// In-place VACUUM makes page 1 durable before it fsyncs the WAL, also when
+/// it is the first write of a process.
+#[test]
+fn test_vacuum_makes_page1_durable_before_it_fsyncs_the_wal() {
+    let path = "page1-vacuum.db";
+    let unreliable = Arc::new(UnreliableIo::new());
+    let (db, conn) = open(unreliable.clone(), path);
+    unreliable.fail_next_sync(path);
+    assert!(conn.execute("CREATE TABLE t(x)").is_err());
+    kill(db, conn);
+
+    let (db, conn) = open(unreliable.clone(), path);
+    unreliable.arm_crash_on_sync(&format!("{path}-wal"));
+    limbo_exec_rows(&conn, "VACUUM");
+    kill(db, conn);
+    let snapshot = unreliable
+        .take_crash_snapshot()
+        .expect("VACUUM fsyncs the WAL");
+    let file = snapshot.files.get(path).map_or(&[][..], Vec::as_slice);
+    assert_that!(file.len()).is_at_least(4096);
+    assert_that!(&file[..16]).is_equal_to(&b"SQLite format 3\0"[..]);
+}
+
+/// A VACUUM that stops during the page 1 step must not keep the checkpoint
+/// lock.
+#[test]
+fn test_a_vacuum_stopped_during_the_page1_step_releases_the_checkpoint_lock() {
+    for kind in [
+        QueuedIoOpKind::Pread,
+        QueuedIoOpKind::Pwrite,
+        QueuedIoOpKind::Sync,
+    ] {
+        let path = format!("page1-vacuum-stopped-{kind:?}.db");
+        let unreliable = Arc::new(UnreliableIo::new());
+        commit_rows_with_an_empty_wal(&unreliable, &path);
+
+        let queued = Arc::new(QueuedIo::new_with_io(unreliable.clone()));
+        let (db, conn) = open(queued.clone(), &path);
+        let mut vacuum = conn.prepare("VACUUM").unwrap();
+        step_until_request(&mut vacuum, &queued, kind, &path);
+        drop(vacuum);
+
+        let other = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        limbo_exec_rows(&other, "INSERT INTO t VALUES (5)");
+        assert_that!(limbo_exec_rows(&other, "PRAGMA wal_checkpoint(TRUNCATE)"))
+            .is_equal_to(vec![row![0, 0, 0]]);
+    }
+}
+
 /// With encryption, the new write of page 1 writes the bytes that the file
 /// has. A new encryption of the page gives different bytes, and a power loss
 /// can then tear the write: some sectors of page 1 are new and the others are
@@ -506,10 +557,11 @@ fn assert_rows_survive_power_loss(unreliable: &Arc<UnreliableIo>, path: &str) {
     ]);
 }
 
-/// Opens the database as a new process does. ATTACH is on for the ATTACH test.
+/// Opens the database as a new process does. VACUUM and ATTACH are on for the
+/// tests that use them.
 fn open(io: Arc<dyn IO>, path: &str) -> (Arc<Database>, Arc<Connection>) {
-    let options =
-        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_attach(true));
+    let options = OpenOptions::new(Arc::new(SqliteDialect))
+        .db_opts(DatabaseOpts::new().with_vacuum(true).with_attach(true));
     let db = Database::do_open(io, path, options).unwrap();
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))

@@ -3572,8 +3572,8 @@ impl Pager {
 
     /// Writes page 1 to the database file again, with the bytes that the file
     /// has now, and fsyncs the file. It runs before the first write
-    /// transaction of each `Database` object, until it succeeds once. It does
-    /// not run if [`Pager::allocate_page1`] of the same
+    /// transaction or in-place VACUUM of each `Database` object, until it
+    /// succeeds once. It does not run if [`Pager::allocate_page1`] of the same
     /// `Database` object wrote and fsynced page 1. A write that finds the
     /// checkpoint lock taken can leave the step to a later write.
     ///
@@ -3932,9 +3932,9 @@ impl Pager {
             return;
         };
         // The page 1 step of a write runs inside the read transaction, except
-        // in the `Transaction` instruction, which stops it itself. So a step
-        // that is not done when the read transaction ends is abandoned, and a
-        // skip of the step ends here.
+        // in VACUUM and in the `Transaction` instruction, which stop it
+        // themselves. So a step that is not done when the read transaction
+        // ends is abandoned, and a skip of the step ends here.
         self.abandon_page1_step();
         wal.end_read_tx();
     }
