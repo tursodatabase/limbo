@@ -1,7 +1,7 @@
 use crate::functions::validate_pg_input;
 use crate::pg_type::{
     built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
-    InformationSchemaFacts, Support, BUILT_IN_TYPES,
+    InformationSchemaFacts, BUILT_IN_TYPES,
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -904,13 +904,10 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
     lowered.or_else(|| {
         BUILT_IN_TYPES
             .iter()
-            .find(|ty| match ty.support {
-                Support::Registered(registered) => {
-                    ty.name == name
-                        || registered.name() == name
-                        || registered.aliases().contains(&name.as_str())
-                }
-                Support::Pseudo(_) => false,
+            .find(|ty| {
+                ty.name == name
+                    || ty.support.name() == name
+                    || ty.support.aliases().contains(&name.as_str())
             })
             .map(|ty| ty.oid)
     })
