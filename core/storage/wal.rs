@@ -50,6 +50,9 @@ use crate::{
     Result, SyncMode,
 };
 use turso_macros::spec;
+use turso_protocols::wal_read::{
+    claim_read_slot, retry_action, ReadSlot, ReadSlotsShared, RetryAction,
+};
 
 /// this contains the frame to rollback to and its associated checksum.
 #[derive(Debug, Clone)]
@@ -245,6 +248,15 @@ impl ReadGuardKind {
         }
     }
 
+    fn from_read_slot(slot: ReadSlot) -> Self {
+        match slot {
+            ReadSlot::DbFile => Self::DbFile,
+            ReadSlot::Mark(idx) => {
+                Self::ReadMark(NonZeroUsize::new(idx).expect("a read mark slot is not slot 0"))
+            }
+        }
+    }
+
     /// Convert the semantic guard kind back into the legacy lock index representation.
     fn lock_index(self) -> usize {
         match self {
@@ -252,6 +264,39 @@ impl ReadGuardKind {
             Self::DbFile => 0,
             Self::ReadMark(idx) => idx.into(),
         }
+    }
+}
+
+/// The read-mark slots of one coordination, as `turso_protocols::wal_read` sees them.
+struct ReadLockSlots<'a, U: FnMut() -> bool, R: FnMut(usize) -> bool> {
+    locks: &'a [TursoRwLock; 5],
+    /// The shared WAL snapshot is still the snapshot that the reader loaded.
+    snapshot_unchanged: U,
+    /// Register the reader of the held slot. On false, it released the slot.
+    register_reader: R,
+}
+
+impl<U: FnMut() -> bool, R: FnMut(usize) -> bool> ReadSlotsShared for ReadLockSlots<'_, U, R> {
+    fn try_read_slot(&mut self, idx: usize) -> bool {
+        self.locks[idx].read()
+    }
+    fn try_write_slot(&mut self, idx: usize) -> bool {
+        self.locks[idx].write()
+    }
+    fn unlock_slot(&mut self, idx: usize) {
+        self.locks[idx].unlock()
+    }
+    fn slot_mark(&mut self, idx: usize) -> u32 {
+        self.locks[idx].get_value()
+    }
+    fn set_slot_mark(&mut self, idx: usize, mark: u32) {
+        self.locks[idx].set_value_exclusive(mark)
+    }
+    fn snapshot_unchanged(&mut self) -> bool {
+        (self.snapshot_unchanged)()
+    }
+    fn register_reader(&mut self, idx: usize) -> bool {
+        (self.register_reader)(idx)
     }
 }
 
@@ -301,7 +346,7 @@ impl WalConnectionState {
 /// - The embedded value can be atomically read without holding any lock
 pub struct TursoRwLock(AtomicU64);
 
-pub const READMARK_NOT_USED: u32 = 0xffffffff;
+pub const READMARK_NOT_USED: u32 = turso_protocols::wal_read::READMARK_NOT_USED;
 const NO_LOCK_HELD: usize = usize::MAX;
 
 impl TursoRwLock {
@@ -1125,78 +1170,18 @@ impl WalCoordination for InProcessWalCoordination {
     }
 
     fn try_begin_read_tx(&self, snapshot: WalSnapshot) -> Option<ReadGuardKind> {
-        turso_assert!(
-            snapshot.max_frame <= u32::MAX as u64,
-            "max_frame exceeds u32 read mark range"
-        );
         // One read lock on the shared state for the whole slot selection.
         // The read marks are atomics inside it, so taking the lock once
         // instead of once per access changes nothing about their ordering,
         // and it saves about eight lock round trips per read transaction.
         let shared = self.shared.read();
-        let read_locks = &shared.runtime.read_locks;
-        // A fully backfilled WAL can be ignored: read straight from the
-        // database file under read-mark 0. A checkpoint holds read-mark 0
-        // exclusively for as long as it runs, though, and that can be several
-        // milliseconds. Like SQLite, a reader that cannot get it does not
-        // wait for the checkpoint; it falls through and pins its snapshot
-        // with one of the read marks below, which the checkpoint does not
-        // touch. Every frame it could want is already in the database file,
-        // so the read mark only keeps a later checkpoint from restarting
-        // the WAL underneath it.
-        if snapshot.max_frame == snapshot.nbackfills && read_locks[0].read() {
-            if Self::snapshot_of(&shared) != snapshot {
-                read_locks[0].unlock();
-                return None;
-            }
-            return Some(ReadGuardKind::DbFile);
-        }
-
-        let mut best_idx: i64 = -1;
-        let mut best_mark: u32 = 0;
-        for (idx, read_lock) in read_locks.iter().enumerate().skip(1) {
-            let mark = read_lock.get_value();
-            // `best_idx == -1` and not `mark > best_mark` alone: a mark
-            // pinned at frame 0 is a valid candidate (the empty snapshot
-            // in the tail of a RESTART/TRUNCATE checkpoint), and readers
-            // must share it rather than exhaust the slots.
-            if mark != READMARK_NOT_USED
-                && mark <= snapshot.max_frame as u32
-                && (best_idx == -1 || mark > best_mark)
-            {
-                best_mark = mark;
-                best_idx = idx as i64;
-            }
-        }
-
-        if best_idx == -1 || (best_mark as u64) < snapshot.max_frame {
-            for (idx, read_lock) in read_locks.iter().enumerate().skip(1) {
-                if !read_lock.write() {
-                    continue;
-                }
-                read_lock.set_value_exclusive(snapshot.max_frame as u32);
-                best_idx = idx as i64;
-                best_mark = snapshot.max_frame as u32;
-                read_lock.unlock();
-                break;
-            }
-        }
-
-        if best_idx == -1 || !read_locks[best_idx as usize].read() {
-            return None;
-        }
-
-        let snapshot_after_lock = Self::snapshot_of(&shared);
-        let current_slot_mark = read_locks[best_idx as usize].get_value();
-        if current_slot_mark != best_mark || snapshot_after_lock != snapshot {
-            read_locks[best_idx as usize].unlock();
-            return None;
-        }
-
-        Some(ReadGuardKind::ReadMark(
-            NonZeroUsize::new(best_idx as usize)
-                .expect("best_idx checked to be non-negative and non-zero"),
-        ))
+        let mut slots = ReadLockSlots {
+            locks: &shared.runtime.read_locks,
+            snapshot_unchanged: || Self::snapshot_of(&shared) == snapshot,
+            register_reader: |_| true,
+        };
+        claim_read_slot(&mut slots, snapshot.max_frame, snapshot.nbackfills)
+            .map(ReadGuardKind::from_read_slot)
     }
 
     fn end_read_tx(&self, guard: ReadGuardKind) {
@@ -2258,70 +2243,15 @@ impl WalCoordination for ShmWalCoordination {
     }
 
     fn try_begin_read_tx(&self, snapshot: WalSnapshot) -> Option<ReadGuardKind> {
-        turso_assert!(
-            snapshot.max_frame <= u32::MAX as u64,
-            "max_frame exceeds u32 read mark range"
-        );
         let shared = self.shared.read();
         let read_locks = &shared.runtime.read_locks;
-
-        // See the in-process coordination: a checkpoint holding read-mark 0
-        // must not make readers wait, so fall through to the other marks.
-        if snapshot.max_frame == snapshot.nbackfills && read_locks[0].read() {
-            if self.load_snapshot() != snapshot {
-                read_locks[0].unlock();
-                return None;
-            }
-            if !self.publish_shared_reader(read_locks, snapshot, 0) {
-                return None;
-            }
-            return Some(ReadGuardKind::DbFile);
-        }
-
-        let mut best_idx: i64 = -1;
-        let mut best_mark: u32 = 0;
-        for (idx, lock) in read_locks.iter().enumerate().take(5).skip(1) {
-            let mark = lock.get_value();
-            // See the in-process scan: a mark pinned at frame 0 must be
-            // shareable, so "found" is tracked explicitly.
-            if mark != READMARK_NOT_USED
-                && mark <= snapshot.max_frame as u32
-                && (best_idx == -1 || mark > best_mark)
-            {
-                best_mark = mark;
-                best_idx = idx as i64;
-            }
-        }
-
-        if best_idx == -1 || (best_mark as u64) < snapshot.max_frame {
-            for (idx, lock) in read_locks.iter().enumerate().take(5).skip(1) {
-                if !lock.write() {
-                    continue;
-                }
-                lock.set_value_exclusive(snapshot.max_frame as u32);
-                best_idx = idx as i64;
-                best_mark = snapshot.max_frame as u32;
-                read_locks[idx].unlock();
-                break;
-            }
-        }
-
-        if best_idx == -1 || !read_locks[best_idx as usize].read() {
-            return None;
-        }
-
-        let current_slot_mark = read_locks[best_idx as usize].get_value();
-        if current_slot_mark != best_mark || self.load_snapshot() != snapshot {
-            read_locks[best_idx as usize].unlock();
-            return None;
-        }
-
-        let read_mark_index =
-            NonZeroUsize::new(best_idx as usize).expect("best_idx checked to be positive");
-        if !self.publish_shared_reader(read_locks, snapshot, best_idx as usize) {
-            return None;
-        }
-        Some(ReadGuardKind::ReadMark(read_mark_index))
+        let mut slots = ReadLockSlots {
+            locks: read_locks,
+            snapshot_unchanged: || self.load_snapshot() == snapshot,
+            register_reader: |idx| self.publish_shared_reader(read_locks, snapshot, idx),
+        };
+        claim_read_slot(&mut slots, snapshot.max_frame, snapshot.nbackfills)
+            .map(ReadGuardKind::from_read_slot)
     }
 
     fn end_read_tx(&self, guard: ReadGuardKind) {
@@ -3710,37 +3640,24 @@ impl WalFile {
 
 impl Wal for WalFile {
     fn begin_read_tx(&self) -> Result<bool> {
-        // Implement progressive backoff because transient lock contention
-        // should resolve quickly, but under heavy contention busy-spinning wastes
-        // CPU. SQLite uses quadratic backoff after 5 retries, with total delay
-        // up to ~10 seconds before giving up, so we just mirror SQLite's implementation
-        // here.
-        let mut cnt = 0u32;
+        // `retry_action` has the backoff schedule of SQLite.
+        let mut retry = 0u32;
         loop {
-            tracing::trace!("begin_read_tx: cnt={cnt}");
+            tracing::trace!("begin_read_tx: retry={retry}");
             match self.try_begin_read_tx() {
                 TryBeginReadResult::Ok(changed) => return Ok(changed),
                 TryBeginReadResult::Err(err) => return Err(err),
                 TryBeginReadResult::Busy => return Err(LimboError::Busy),
                 TryBeginReadResult::Retry => {
-                    cnt += 1;
-                    if cnt > 100 {
-                        return Err(LimboError::Busy);
-                    }
-                    // Progressive backoff: first 5 retries are immediate, then we
-                    // start yielding/sleeping with increasing delays.
-                    if cnt > 5 {
-                        if cnt < 10 {
-                            // Retries 6-9: yield to scheduler (minimal delay)
-                            self.io.yield_now();
-                        } else {
-                            // Retries 10+: quadratic backoff in microseconds
-                            // Formula matches SQLite: (cnt-9)^2 * 39 microseconds
-                            let delay_us = ((cnt - 9) * (cnt - 9) * 39) as u64;
-                            self.io.sleep(std::time::Duration::from_micros(delay_us));
+                    retry += 1;
+                    match retry_action(retry) {
+                        RetryAction::Busy => return Err(LimboError::Busy),
+                        RetryAction::Now => {}
+                        RetryAction::Yield => self.io.yield_now(),
+                        RetryAction::Sleep(micros) => {
+                            self.io.sleep(std::time::Duration::from_micros(micros))
                         }
                     }
-                    continue;
                 }
             }
         }
