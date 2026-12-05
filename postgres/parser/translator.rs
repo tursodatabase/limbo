@@ -451,6 +451,13 @@ impl PostgreSQLTranslator {
         if !create.inh_relations.is_empty() {
             return Err(ParseError::not_supported("CREATE TABLE ... INHERITS"));
         }
+        if create
+            .table_elts
+            .iter()
+            .any(|elt| matches!(elt.node, Some(Node::TableLikeClause(_))))
+        {
+            return Err(ParseError::not_supported("CREATE TABLE ... (LIKE ...)"));
+        }
         if create.of_typename.is_some() {
             return Err(ParseError::not_supported("CREATE TABLE ... OF type"));
         }
@@ -502,6 +509,15 @@ impl PostgreSQLTranslator {
             }
         }
 
+        let column_names: Vec<&str> = create
+            .table_elts
+            .iter()
+            .filter_map(|elt| match &elt.node {
+                Some(Node::ColumnDef(col)) => Some(col.colname.as_str()),
+                _ => None,
+            })
+            .collect();
+
         // Check for table-level PK (to suppress column-level PK emission)
         let mut has_table_pk = false;
         for elt in &create.table_elts {
@@ -544,6 +560,7 @@ impl PostgreSQLTranslator {
                     match contype {
                         ConstrType::ConstrPrimary => {
                             let pk_cols = extract_key_columns(&constraint.keys)?;
+                            check_key_columns(&pk_cols, &column_names, "primary key constraint")?;
                             table_constraints.push(ast::NamedTableConstraint {
                                 name: if constraint.conname.is_empty() {
                                     None
@@ -566,6 +583,7 @@ impl PostgreSQLTranslator {
                         }
                         ConstrType::ConstrUnique => {
                             let unique_cols = extract_key_columns(&constraint.keys)?;
+                            check_key_columns(&unique_cols, &column_names, "unique constraint")?;
                             table_constraints.push(ast::NamedTableConstraint {
                                 name: if constraint.conname.is_empty() {
                                     None
@@ -613,9 +631,6 @@ impl PostgreSQLTranslator {
                             )))
                         }
                     }
-                }
-                Node::TableLikeClause(_) => {
-                    return Err(ParseError::not_supported("CREATE TABLE ... (LIKE ...)"))
                 }
                 other => {
                     return Err(ParseError::not_supported(format!(
@@ -7275,6 +7290,38 @@ fn reject_duplicate_columns<'a>(
                 format!("column \"{name}\" specified more than once in {what}"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Refuses a PRIMARY KEY or UNIQUE table constraint that names a column the table
+/// does not have, names a column twice, or names a system column. PostgreSQL
+/// (transformIndexConstraint) checks the keys in order, and for each key checks
+/// that the column exists before it looks for a repeat, so a missing column that
+/// comes before a repeat is the error that is reported. A system column such as
+/// ctid passes both checks there and is refused later, when the index is built,
+/// so it is refused here after the loop.
+fn check_key_columns(keys: &[String], column_names: &[&str], what: &str) -> Result<(), ParseError> {
+    let mut seen = std::collections::HashSet::new();
+    for key in keys {
+        if !column_names.contains(&key.as_str()) && !is_system_column(key) {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_UNDEFINED_COLUMN,
+                format!("column \"{key}\" named in key does not exist"),
+            ));
+        }
+        if !seen.insert(key.as_str()) {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_DUPLICATE_COLUMN,
+                format!("column \"{key}\" appears twice in {what}"),
+            ));
+        }
+    }
+    if keys.iter().any(|key| is_system_column(key)) {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "index creation on system columns is not supported",
+        ));
     }
     Ok(())
 }
