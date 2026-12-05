@@ -8090,7 +8090,8 @@ pub fn create_table(
 /// Removes each UNIQUE or PRIMARY KEY set for which `same` says that it makes
 /// the same automatic index as an earlier set, as SQLite does in
 /// sqlite3CreateIndex. The other sets keep their order, because the automatic
-/// indexes in sqlite_schema are numbered in definition order.
+/// indexes in sqlite_schema are numbered in definition order. A kept set
+/// without an ON CONFLICT clause takes the clause of a set that it removes.
 fn remove_duplicate_unique_sets(
     unique_sets: &mut Vec<UniqueSet>,
     same: impl Fn(&UniqueSet, &UniqueSet) -> bool,
@@ -8111,7 +8112,12 @@ fn remove_duplicate_unique_sets(
                         crate::bail_parse_error!("conflicting ON CONFLICT clauses specified");
                     }
                 }
-                unique_sets.remove(j);
+                let removed = unique_sets.remove(j);
+                // The kept set uses the clause of the removed one when it has
+                // none, as in SQLite.
+                if unique_sets[i].conflict_clause.is_none() {
+                    unique_sets[i].conflict_clause = removed.conflict_clause;
+                }
             } else {
                 j += 1;
             }
