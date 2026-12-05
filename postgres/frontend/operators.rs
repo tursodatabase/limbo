@@ -159,9 +159,13 @@ fn no_operator_error(op: &str, types: &[Option<Checked>]) -> LimboError {
         .iter()
         .map(|ty| ty.as_ref().map(|ty| ty.oid))
         .collect();
-    let names: Vec<String> = oids
+    let names: Vec<String> = types
         .iter()
-        .map(|oid| oid.map_or_else(|| "unknown".to_string(), |oid| format_type(oid, None)))
+        .map(|ty| match ty {
+            None => "unknown".to_string(),
+            Some(ty) if ty.oid == ANYENUM => ty.cast_to.name.clone(),
+            Some(ty) => format_type(ty.oid, None),
+        })
         .collect();
     let has_row = turso_pg_catalog::PG_OPERATOR.iter().any(|row| {
         let takes = |given: Option<i64>, slot: i64| {
@@ -213,6 +217,12 @@ fn row_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>>> {
                 ty,
                 array_dimensions,
             } => checked_engine_type(*ty, *array_dimensions).map(Some),
+            // An enum takes the rows of anyenum, which all take one enum type.
+            OperandType::Enum(ty) if ty.array_dimensions == 0 => Some(Some(Checked {
+                oid: ANYENUM,
+                cast_to: ty.clone(),
+                engine: None,
+            })),
             OperandType::Enum(_) | OperandType::Unnamed => None,
         })
         .collect()
@@ -1947,6 +1957,7 @@ fn is_polymorphic(oid: i64) -> bool {
         oid,
         ANYARRAY
             | ANYELEMENT
+            | ANYENUM
             | ANYNONARRAY
             | ANYCOMPATIBLE
             | ANYCOMPATIBLEARRAY
@@ -2113,6 +2124,7 @@ const UUID: i64 = 2950;
 const JSONB: i64 = 3802;
 const BPCHAR: i64 = 1042;
 const ANYNONARRAY: i64 = 2776;
+const ANYENUM: i64 = 3500;
 const ANYARRAY: i64 = 2277;
 const ANYELEMENT: i64 = 2283;
 const ANYCOMPATIBLE: i64 = 5077;
@@ -2609,6 +2621,32 @@ mod tests {
             message("-", &[registered("timestamptz"), registered("timestamptz")])
                 .contains("is not supported")
         );
+    }
+
+    #[test]
+    fn an_enum_takes_the_rows_of_anyenum() {
+        let mood = || {
+            OperandType::Enum(ast::Type {
+                name: "mood".to_string(),
+                size: None,
+                array_dimensions: 0,
+            })
+        };
+        let literal = || OperandType::StringLiteral("sad".to_string());
+        for (op, operands) in [
+            ("=", [mood(), mood()]),
+            ("<", [mood(), literal()]),
+            (">=", [literal(), mood()]),
+        ] {
+            let Ok(OperatorChoice::Chosen(chosen)) = choose_operator(op, &operands) else {
+                panic!("a row of anyenum takes {op} of {operands:?}");
+            };
+            let row = generated_operators()
+                .iter()
+                .find(|row| row.oid == chosen.id)
+                .expect("the id is the oid of a row");
+            assert_eq!((row.name, row.left, row.right), (op, ANYENUM, ANYENUM));
+        }
     }
 
     #[test]
