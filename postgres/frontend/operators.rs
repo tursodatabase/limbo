@@ -78,14 +78,29 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
             let Some(types) = row_operand_types(operands) else {
                 return Ok(OperatorChoice::LeftToTheEngine);
             };
-            if let Some(choice) = row_choice(op, &types) {
-                return Ok(choice);
+            let has_untyped_operand = operands
+                .iter()
+                .any(|operand| matches!(operand, OperandType::Unnamed));
+            match row_choice(op, &types) {
+                // An operand that has no type yet is taken as the type of the
+                // other operand, and the result is only decided when every row
+                // that takes the other operand gives the same type.
+                Some(OperatorChoice::Chosen(chosen))
+                    if has_untyped_operand && !result_is_decided(op, &types, &chosen) =>
+                {
+                    return Ok(OperatorChoice::LeftToTheEngine);
+                }
+                Some(choice) => return Ok(choice),
+                None => {}
             }
             // Only a type that is known, or a string literal, decides that no
             // operator exists: the engine only guesses the type of the other
             // operands, and a parameter has none yet.
             let is_known = operands.iter().all(|operand| {
-                !matches!(operand, OperandType::Untyped | OperandType::Engine { .. })
+                !matches!(
+                    operand,
+                    OperandType::Untyped | OperandType::Unnamed | OperandType::Engine { .. }
+                )
             });
             // FIXME(pg-catalog): A row that tursopg has takes these types, but the
             // candidate selection chose none: the operands of a polymorphic row
@@ -123,6 +138,29 @@ fn row_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
         cast_operands: vec![],
         function: None,
     }))
+}
+
+/// Whether every row that takes the operands that have a type gives the type
+/// of `chosen`, so that an operand that has none yet does not change it.
+fn result_is_decided(op: &str, types: &[Option<Checked>], chosen: &ChosenOperator) -> bool {
+    let oids: Vec<Option<i64>> = types
+        .iter()
+        .map(|ty| ty.as_ref().map(|ty| ty.oid))
+        .collect();
+    let takes = |given: Option<i64>, slot: i64| {
+        given.is_none_or(|oid| oid == slot || implicitly_casts(oid, slot))
+    };
+    let chosen_result = pg_type_oid(&chosen.result.name);
+    OPERATORS
+        .iter()
+        .chain(generated_operators())
+        .filter(|row| row.name == op)
+        .filter(|row| match oids[..] {
+            [right] => row.left == NONE && takes(right, row.right),
+            [left, right] => row.left != NONE && takes(left, row.left) && takes(right, row.right),
+            _ => false,
+        })
+        .all(|row| Some(row.result) == chosen_result)
 }
 
 /// Whether a row of `pg_operator` that tursopg has takes operands of these
@@ -223,7 +261,8 @@ fn row_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>>> {
                 cast_to: ty.clone(),
                 engine: None,
             })),
-            OperandType::Enum(_) | OperandType::Unnamed => None,
+            OperandType::Unnamed => Some(None),
+            OperandType::Enum(_) => None,
         })
         .collect()
 }
@@ -2647,6 +2686,15 @@ mod tests {
                 .expect("the id is the oid of a row");
             assert_eq!((row.name, row.left, row.right), (op, ANYENUM, ANYENUM));
         }
+    }
+
+    #[test]
+    fn an_operand_with_no_type_yet_decides_only_a_result_that_every_row_gives() {
+        let unnamed = || OperandType::Unnamed;
+        assert_eq!(chosen_id("=", &[unnamed(), registered("int4")]), Some(96));
+        assert_eq!(chosen_id("<", &[registered("text"), unnamed()]), Some(664));
+        assert_eq!(chosen_id("+", &[unnamed(), registered("int4")]), None);
+        assert_eq!(chosen_id("=", &[unnamed(), unnamed()]), Some(98));
     }
 
     #[test]
