@@ -73,7 +73,13 @@ impl Typed {
                 | Typed::Unknown
                 | Typed::NotKnownYet
                 | Typed::RowValue
-        )
+        ) || self.is_pseudo()
+    }
+
+    /// Whether the type is a pseudo-type, which a value has while nothing gives
+    /// it a type, such as a parameter.
+    fn is_pseudo(&self) -> bool {
+        matches!(self, Typed::Registered { type_def, .. } if type_def.is_pseudo)
     }
 
     fn is_domain(&self) -> bool {
@@ -86,8 +92,8 @@ impl Typed {
 
     /// This type with each engine type replaced by the registered type that
     /// PostgreSQL gives the same values. An engine integer is int4, the integer
-    /// that the engine described before. A value of any kind stays `Any`, which
-    /// core reads as untyped.
+    /// that the engine described before. A value of any kind, such as a
+    /// parameter, is unknown.
     fn registered_equivalent(self, typer: &ExprTyper) -> Typed {
         match self {
             Typed::Engine(builtin) => match builtin {
@@ -98,7 +104,7 @@ impl Typed {
                 BuiltinType::Text => registered(typer, "text"),
                 BuiltinType::Blob => registered(typer, "bytea"),
                 BuiltinType::Numeric => Typed::Unknown,
-                BuiltinType::Any => self,
+                BuiltinType::Any => registered(typer, "unknown"),
             },
             Typed::Array {
                 element,
@@ -600,6 +606,7 @@ fn same_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
         },
         (custom @ Typed::Registered { .. }, Typed::Untyped)
         | (Typed::Untyped, custom @ Typed::Registered { .. }) => custom,
+        (known, pseudo) | (pseudo, known) if pseudo.is_pseudo() => known,
         (a, b) if a.is_domain() || b.is_domain() => {
             same_scalar_type(a.without_domain(schema), b.without_domain(schema), schema)
         }
