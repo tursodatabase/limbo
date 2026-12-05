@@ -1,8 +1,7 @@
+use crate::common::TempDatabase;
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::alter_table::{
-    rewrite_select_table_refs, rewrite_view_sql_for_column_rename,
-};
+use turso_core::schema::alter_table::rewrite_select_table_refs;
 use turso_core::schema::view::ViewColumnSchema;
 use turso_core::schema::BTreeTable;
 use turso_core::schema::Schema;
@@ -65,180 +64,6 @@ pub(crate) fn column_names(columns: &ViewColumnSchema) -> Vec<String> {
         .iter()
         .map(|column| column.name.clone().unwrap())
         .collect()
-}
-
-#[test]
-fn rename_column_rewrites_a_view_against_the_table_of_its_namespace() {
-    let (schema, other) = schema_with_a_table_t_in_two_namespaces();
-    let view_sql = "CREATE VIEW v AS SELECT b FROM t";
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        other,
-        "t",
-        "main",
-        "b",
-        "x",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-    assert!(
-        rewritten.sql.contains("SELECT x FROM t"),
-        "{}",
-        rewritten.sql
-    );
-}
-
-#[test]
-fn test_rewrite_view_sql_select_table_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT s.x FROM (SELECT b AS x FROM t) AS s";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(rewritten.sql.contains("SELECT c AS x FROM t"));
-}
-
-#[test]
-fn test_rewrite_view_sql_sub_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT s.b FROM (t) AS s";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(!rewritten.sql.contains("s.b"), "{}", rewritten.sql);
-}
-
-#[test]
-fn test_rewrite_view_sql_table_call_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT j.value FROM t JOIN json_each(json_array(t.b)) AS j";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(!rewritten.sql.contains("t.b"), "{}", rewritten.sql);
-}
-
-#[test]
-fn test_rewrite_view_sql_compound_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT b FROM t UNION ALL SELECT b FROM t ORDER BY b";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert_eq!(rewritten.sql.matches("SELECT c FROM t").count(), 2);
-    assert!(!rewritten.sql.contains("ORDER BY b"), "{}", rewritten.sql);
-    assert!(rewritten.sql.contains("ORDER BY c"), "{}", rewritten.sql);
-}
-
-#[test]
-fn test_rewrite_view_sql_cte_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS WITH cte AS (SELECT b FROM t) SELECT b FROM cte";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(
-        rewritten.sql.contains("WITH cte AS (SELECT c FROM t)"),
-        "{}",
-        rewritten.sql
-    );
-    assert!(
-        rewritten.sql.contains("SELECT c FROM cte"),
-        "{}",
-        rewritten.sql
-    );
-}
-
-#[test]
-fn test_rewrite_view_sql_cte_branch_with_explicit_columns() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS WITH cte(x) AS (SELECT b FROM t) SELECT x FROM cte";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(
-        rewritten.sql.contains("WITH cte(x)") || rewritten.sql.contains("WITH cte (x)"),
-        "{}",
-        rewritten.sql
-    );
-    assert!(
-        rewritten.sql.contains("AS (SELECT c FROM t)"),
-        "{}",
-        rewritten.sql
-    );
-    assert!(
-        rewritten.sql.contains("SELECT x FROM cte"),
-        "{}",
-        rewritten.sql
-    );
 }
 
 #[test]
@@ -319,158 +144,106 @@ fn test_rewrite_trigger_cmd_table_refs_expr_subquery_branch() {
     assert_eq!(tbl_name.name.as_str(), "new");
 }
 
-#[test]
-fn test_rewrite_view_sql_join_on_branch() {
-    let schema = schema_with_tables(&["CREATE TABLE t (a, b)", "CREATE TABLE u (b)"]);
-    let view_sql = "CREATE VIEW v AS SELECT t.a FROM t JOIN u ON t.b = u.b";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(!rewritten.sql.contains("t.b"), "{}", rewritten.sql);
-    assert!(rewritten.sql.contains("t.c = u.b"), "{}", rewritten.sql);
-}
-
-#[test]
-fn test_rewrite_view_sql_join_using_branch() {
-    let schema = schema_with_tables(&["CREATE TABLE t (a, b)", "CREATE TABLE u (b)"]);
-    let view_sql = "CREATE VIEW v AS SELECT t.a FROM t JOIN u USING (b)";
-
-    // Renaming t.b breaks the USING join no matter what: u has no c, and
-    // after the rename t has no b. SQLite refuses the ALTER, so the
-    // rewrite must error rather than emit a view that can never be
-    // queried again.
-    let err = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("cannot join using column"),
-        "{err}"
-    );
-}
-
-#[test]
-fn test_rewrite_view_sql_group_by_having_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT b FROM t GROUP BY b HAVING b > 0";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(
-        rewritten
-            .sql
-            .contains("SELECT c FROM t GROUP BY c HAVING c > 0"),
-        "{}",
-        rewritten.sql
-    );
-}
-
-#[test]
-fn test_rewrite_view_sql_window_clause_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT sum(a) OVER (PARTITION BY b ORDER BY b) FROM t";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(
-        !rewritten.sql.contains("PARTITION BY b"),
-        "{}",
-        rewritten.sql
-    );
-    assert!(!rewritten.sql.contains("ORDER BY b"), "{}", rewritten.sql);
-    assert!(
-        rewritten.sql.contains("PARTITION BY c"),
-        "{}",
-        rewritten.sql
-    );
-    assert!(rewritten.sql.contains("ORDER BY c"), "{}", rewritten.sql);
-}
-
-#[test]
-fn test_rewrite_view_sql_limit_offset_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS SELECT a FROM t LIMIT b OFFSET b";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(!rewritten.sql.contains("LIMIT b"), "{}", rewritten.sql);
-    assert!(!rewritten.sql.contains("OFFSET b"), "{}", rewritten.sql);
-    assert!(rewritten.sql.contains("LIMIT c"), "{}", rewritten.sql);
-    assert!(rewritten.sql.contains("OFFSET c"), "{}", rewritten.sql);
-}
-
-#[test]
-fn test_rewrite_view_sql_values_branch() {
-    let schema = schema_with_table("CREATE TABLE t (a, b)");
-    let view_sql = "CREATE VIEW v AS VALUES ((SELECT b FROM t LIMIT 1))";
-
-    let rewritten = rewrite_view_sql_for_column_rename(
-        &turso_sqlite::SqliteDialect,
-        view_sql,
-        &schema,
-        NamespaceId::ROOT,
-        "t",
-        "main",
-        "b",
-        "c",
-    )
-    .unwrap()
-    .expect("view should be rewritten");
-
-    assert!(
-        rewritten.sql.contains("VALUES ((SELECT c FROM t LIMIT 1))"),
-        "{}",
-        rewritten.sql
-    );
+/// An ALTER TABLE that breaks a view fails after it loaded the schema again.
+/// Inside a transaction only the statement rolls back, so the connection
+/// must go back to the schema from before the statement. Each case is an
+/// ALTER TABLE statement, the view that it breaks and the error.
+#[turso_macros::test(mvcc)]
+fn failed_alter_in_transaction_keeps_the_schema_from_before_it(tmp_db: TempDatabase) {
+    let cases = [
+        (
+            "ALTER TABLE t RENAME COLUMN a TO z",
+            "CREATE VIEW v AS SELECT a FROM t, u",
+            "error in view v after rename: ambiguous column name: z",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN a TO z",
+            "CREATE VIEW v AS SELECT 1 FROM t JOIN t AS t2 USING (a)",
+            "cannot join using column a - column not present in both tables",
+        ),
+        (
+            "ALTER TABLE t RENAME TO w",
+            "CREATE VIEW v AS SELECT x.a FROM t x WHERE a IN t",
+            "error in view v after rename: no such table: main.t",
+        ),
+        (
+            "ALTER TABLE t DROP COLUMN b",
+            "CREATE VIEW v AS SELECT b FROM t",
+            "cannot drop column \"b\": referenced in VIEW v",
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN a TO z",
+            "CREATE VIEW v AS SELECT 1 FROM t JOIN t AS t2 USING (a)",
+            "cannot join using column a - column not present in both tables",
+        ),
+    ];
+    let transactions = [("BEGIN", "COMMIT"), ("SAVEPOINT s", "RELEASE s")];
+    for (alter, view, error) in cases {
+        for (begin, end) in transactions {
+            let db = TempDatabase::builder()
+                .with_mvcc(tmp_db.enable_mvcc)
+                .build();
+            let conn = db.connect_limbo();
+            for sql in [
+                "CREATE TABLE t (a, b)",
+                "CREATE TABLE u (z)",
+                view,
+                "INSERT INTO t VALUES (1, 2)",
+                begin,
+            ] {
+                conn.execute(sql)
+                    .unwrap_or_else(|e| panic!("{sql} failed: {e}"));
+            }
+            let err = conn.execute(alter).unwrap_err();
+            assert!(
+                err.to_string().contains(error),
+                "{begin}; {alter}: wrong error: {err}"
+            );
+            let run = |sql: &str| {
+                let rows = crate::common::limbo_exec_rows_fallible(&db, &conn, sql)
+                    .map_err(|e| e.to_string());
+                format!("{rows:?}")
+            };
+            let schema_sql =
+                "SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE '__turso%' ORDER BY name";
+            let expected_schema = format!(
+                "{:?}",
+                Ok::<_, String>(vec![
+                    vec![
+                        rusqlite::types::Value::Text("t".into()),
+                        rusqlite::types::Value::Text("CREATE TABLE t (a, b)".into()),
+                    ],
+                    vec![
+                        rusqlite::types::Value::Text("u".into()),
+                        rusqlite::types::Value::Text("CREATE TABLE u (z)".into()),
+                    ],
+                    vec![
+                        rusqlite::types::Value::Text("v".into()),
+                        rusqlite::types::Value::Text(view.into()),
+                    ],
+                ])
+            );
+            let rows = |values: &[(i64, i64)]| {
+                format!(
+                    "{:?}",
+                    Ok::<_, String>(
+                        values
+                            .iter()
+                            .map(|(a, b)| vec![
+                                rusqlite::types::Value::Integer(*a),
+                                rusqlite::types::Value::Integer(*b),
+                            ])
+                            .collect::<Vec<_>>()
+                    )
+                )
+            };
+            let context = format!("{begin}; {alter}");
+            assert_eq!(run(schema_sql), expected_schema, "{context}");
+            assert_eq!(run("SELECT * FROM t"), rows(&[(1, 2)]), "{context}");
+            assert_eq!(run("INSERT INTO t VALUES (3, 4)"), "Ok([])", "{context}");
+            assert_eq!(run(end), "Ok([])", "{context}");
+            assert_eq!(run("SELECT * FROM t"), rows(&[(1, 2), (3, 4)]), "{context}");
+            assert_eq!(run(schema_sql), expected_schema, "{context}");
+        }
+    }
 }

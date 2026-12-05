@@ -34,6 +34,10 @@ impl Dialect for DialectThatCannotParse {
         Err(asked_to_parse(sql))
     }
 
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        Err(asked_to_parse(sql))
+    }
+
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition> {
         Err(asked_to_parse(sql))
     }

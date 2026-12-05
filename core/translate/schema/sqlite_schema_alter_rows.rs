@@ -112,8 +112,8 @@ pub(super) fn emit_rename_table_rows(
 }
 
 /// Renames a column in every row of `sqlite_schema` of the table's
-/// database, and stores the new text of the triggers and views that name
-/// the column.
+/// database and in the temp views, and stores the new text of the triggers
+/// that name the column.
 pub(super) fn emit_rename_column_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -124,6 +124,8 @@ pub(super) fn emit_rename_column_rows(
         database_id: ctx.database_id,
         id: column.namespace,
     };
+    // The definition keeps the quotes of the new name, which say how the
+    // rows write it.
     let new_definition = ast::ColumnDefinition {
         col_name: column.new_name.clone(),
         col_type: None,
@@ -152,22 +154,6 @@ pub(super) fn emit_rename_column_rows(
                 name_for_errors: &trigger.name,
                 name: &stored_name,
                 sql: &trigger.sql,
-                new_tbl_name: None,
-                statement: column.statement,
-            },
-        )?;
-    }
-    for view in column.views {
-        let stored_name = resolver.mangle_name(view.namespace, &view.name);
-        emit_update_of_stored_sql(
-            program,
-            ctx,
-            &StoredSqlUpdate {
-                database_id: view.namespace.database_id,
-                object_type: "view",
-                name_for_errors: &stored_name,
-                name: &stored_name,
-                sql: &view.sql,
                 new_tbl_name: None,
                 statement: column.statement,
             },
@@ -236,8 +222,10 @@ pub(super) fn emit_drop_column_rows(
 }
 
 /// Emits a loop over every row of `sqlite_schema` of the database the
-/// statement changes. `func` gets the five columns of a row and then
-/// `arguments`, and gives the five columns to store in place of the row.
+/// statement changes, and over the rows of the temp database when it has a
+/// view, which can name a table of another database. `func` gets the five
+/// columns of a row, the database of the row and of the altered table, and
+/// then `arguments`. It gives the five columns to store in place of the row.
 /// `written_table_name` is the table the statement alters, as the statement
 /// spells it.
 fn emit_rewrite_of_every_row(
@@ -247,11 +235,42 @@ fn emit_rewrite_of_every_row(
     arguments: &[String],
     written_table_name: &str,
 ) {
-    let cursor_id = ctx.sqlite_schema_cursor(program);
+    let mut databases = vec![(ctx.sqlite_schema_cursor(program), ctx.database_id)];
+    if temp_database_has_views(ctx.resolver, ctx.database_id) {
+        let cursor_id = open_sqlite_schema_for_write(program, ctx.resolver, TEMP_DB_ID);
+        databases.push((cursor_id, TEMP_DB_ID));
+    }
+    for database in databases {
+        emit_rewrite_of_rows(program, ctx, database, &func, arguments, written_table_name);
+    }
+}
+
+/// Whether ALTER TABLE on a table of database `database_id` also rewrites
+/// the rows of the temp database: it does when the temp database has a
+/// view, as SQLite's renameColumnFunc and renameTableFunc do.
+pub(crate) fn temp_database_has_views(resolver: &Resolver, database_id: usize) -> bool {
+    database_id != TEMP_DB_ID
+        && resolver.with_schema(TEMP_DB_ID, |s| s.views(NamespaceId::ROOT).next().is_some())
+}
+
+/// Emits the loop of [emit_rewrite_of_every_row] over the rows of database
+/// `row_db`, open on `cursor_id`.
+fn emit_rewrite_of_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    (cursor_id, row_db): (usize, usize),
+    func: &AlterTableFunc,
+    arguments: &[String],
+    written_table_name: &str,
+) {
     program.cursor_loop(cursor_id, |program, rowid| {
         let first_column = program.alloc_registers(SQLITE_SCHEMA_COLUMN_COUNT);
         for i in 0..SQLITE_SCHEMA_COLUMN_COUNT {
             program.emit_column_or_rowid(cursor_id, i, first_column + i);
+        }
+        for database_id in [row_db, ctx.database_id] {
+            let reg = program.alloc_register();
+            program.emit_int(database_id as i64, reg);
         }
         for argument in arguments {
             program.emit_string8_new_reg(argument.clone());
@@ -264,8 +283,8 @@ fn emit_rewrite_of_every_row(
             start_reg: crate::vdbe::insn::to_u32(first_column),
             dest: crate::vdbe::insn::to_u32(out),
             func: FuncCtx::new(
-                Func::AlterTable(func),
-                SQLITE_SCHEMA_COLUMN_COUNT + arguments.len(),
+                Func::AlterTable(func.clone()),
+                SQLITE_SCHEMA_COLUMN_COUNT + 2 + arguments.len(),
             ),
         });
 
@@ -280,7 +299,7 @@ fn emit_rewrite_of_every_row(
 
         // In MVCC mode, we need to delete before insert to properly
         // end the old version (Hekaton-style UPDATE = DELETE + INSERT)
-        if database_uses_mvcc(ctx.connection, ctx.database_id) {
+        if database_uses_mvcc(ctx.connection, row_db) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
                 table_name: SQLITE_TABLEID.to_string(),

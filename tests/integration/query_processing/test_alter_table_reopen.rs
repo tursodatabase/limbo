@@ -534,3 +534,74 @@ fn test_drop_column_names_the_view_of_sqlite_after_reopen() {
         conn.close().unwrap();
     }
 }
+
+/// A schema row that is not a CREATE statement, or whose CREATE statement does
+/// not match the type of the row, makes ALTER TABLE RENAME fail as corrupt.
+/// SQLite refuses such a file at open. The schema load skips such a view row,
+/// so only the rename finds it.
+#[test]
+fn test_alter_table_rename_refuses_a_row_that_is_not_create() {
+    for row_sql in [
+        "SELECT 1",
+        "",
+        "CREATE TABLE v AS SELECT 1 AS x",
+        "CREATE TABLE v(x)",
+        "CREATE TRIGGER v AFTER INSERT ON t BEGIN SELECT 1; END",
+    ] {
+        for statement in [
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            "ALTER TABLE t RENAME TO u",
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let path = temp_dir.path().join("row_not_create.db");
+            let sqlite = rusqlite::Connection::open(&path).unwrap();
+            sqlite
+                .execute_batch(&format!(
+                    "CREATE TABLE t(a);
+                     PRAGMA writable_schema = ON;
+                     INSERT INTO sqlite_schema VALUES('view', 'v', 'v', 0, '{row_sql}');"
+                ))
+                .unwrap();
+            drop(sqlite);
+
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
+            let error = conn.execute(statement).unwrap_err().to_string();
+            assert!(
+                error.contains("malformed database schema (v)"),
+                "{statement} with the row {row_sql:?}: {error}"
+            );
+        }
+    }
+}
+
+/// A table row whose name is not the name in its CREATE TABLE gives a table
+/// of another name. A rename refuses the row. SQLite 3.50.4 reports
+/// "malformed database schema (x)" for each statement on such a database.
+#[test]
+fn test_alter_table_rename_refuses_a_table_row_of_another_name() {
+    for statement in [
+        "ALTER TABLE t RENAME COLUMN a TO b",
+        "ALTER TABLE t RENAME TO u",
+    ] {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("row_of_another_name.db");
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(
+                "CREATE TABLE t(a);
+                 PRAGMA writable_schema = ON;
+                 INSERT INTO sqlite_schema VALUES('table', 'x', 'x', 2, 'CREATE TABLE y(q)');",
+            )
+            .unwrap();
+        drop(sqlite);
+
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        let error = conn.execute(statement).unwrap_err().to_string();
+        assert!(
+            error.contains("malformed database schema (x)"),
+            "{statement}: {error}"
+        );
+    }
+}

@@ -192,6 +192,37 @@ pub struct Resolver<'a> {
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
     pub(crate) origin: StatementOrigin,
+    /// Set while ALTER TABLE binds a schema object to find the names of the
+    /// renamed table or column, like SQLite's `pParse->pRename`. Forks start
+    /// with `None`, because a rename only binds.
+    pub(crate) name_uses: RefCell<Option<NameUses>>,
+}
+
+/// The target of an ALTER TABLE rename and the names that refer to it.
+#[derive(Debug)]
+pub(crate) struct NameUses {
+    pub(crate) namespace: NamespaceRef,
+    /// The normalized name of the renamed table.
+    pub(crate) table: String,
+    /// The renamed column, or `None` when the table itself is renamed.
+    pub(crate) column: Option<usize>,
+    /// The `ast::Name::pos` of each name that refers to the target, maybe twice.
+    pub(crate) positions: Vec<u32>,
+    /// What the binder does with the body of a CTE that no query reads. See
+    /// `CteScope::bind_unused_for_rename`.
+    pub(crate) unused_ctes: UnusedCtes,
+}
+
+/// What a rename does with the body of a CTE that no query reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnusedCtes {
+    /// Bind the body, as SQLite's renameWalkWith does.
+    Bind,
+    /// An earlier body failed to bind. Only look up the tables of the FROM
+    /// clauses, as SQLite does after an error.
+    LookUpTables,
+    /// Do nothing with the body, as SQLite's renameTestSchema.
+    Skip,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -439,6 +470,7 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: false,
             row_security_role,
             origin,
+            name_uses: RefCell::new(None),
         }
     }
 
@@ -492,6 +524,7 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
+            name_uses: RefCell::new(None),
         }
     }
 
@@ -515,6 +548,7 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
+            name_uses: RefCell::new(None),
         }
     }
 
@@ -540,6 +574,56 @@ impl<'a> Resolver<'a> {
         Ok(NestedQueryGuard {
             depth: &self.query_nesting_depth,
         })
+    }
+
+    /// Whether the binder binds for an ALTER TABLE rename.
+    pub(crate) fn binds_for_rename(&self) -> bool {
+        self.name_uses.borrow().is_some()
+    }
+
+    /// Keeps `pos` (an `ast::Name::pos`) when a rename binds and the name
+    /// resolved to its target: `column` of `table`, or the table itself with
+    /// `None`. A normal parse gives position 0, so then this does nothing.
+    pub(crate) fn note_name_use(
+        &self,
+        pos: u32,
+        namespace: NamespaceRef,
+        table: &Table,
+        column: Option<usize>,
+    ) {
+        let mut name_uses = self.name_uses.borrow_mut();
+        // A view can read a virtual table, and SQLite renames it there too.
+        let name = match table {
+            Table::BTree(btree) => btree.name.as_str(),
+            Table::Virtual(vtab) => vtab.name.as_str(),
+            _ => return,
+        };
+        let Some(uses) = name_uses.as_mut() else {
+            return;
+        };
+        if pos != 0
+            && uses.namespace == namespace
+            && uses.column == column
+            && name.eq_ignore_ascii_case(&uses.table)
+        {
+            uses.positions.push(pos);
+        }
+    }
+
+    /// A mark for [Resolver::forget_name_uses_since].
+    pub(crate) fn name_use_mark(&self) -> Option<usize> {
+        self.name_uses
+            .borrow()
+            .as_ref()
+            .map(|uses| uses.positions.len())
+    }
+
+    /// Drops the names kept after `mark`, when the binding that found them
+    /// does not count for the rename.
+    pub(crate) fn forget_name_uses_since(&self, mark: Option<usize>) {
+        if let (Some(mark), Some(uses)) = (mark, self.name_uses.borrow_mut().as_mut()) {
+            uses.positions.truncate(mark);
+        }
     }
 
     pub fn require_custom_types(&self, feature: &str) -> crate::Result<()> {

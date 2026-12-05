@@ -32,7 +32,7 @@ pub use catalog::{
     CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
     DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
     DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    RenameTable, RewrittenTrigger, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 
@@ -174,6 +174,34 @@ pub trait Dialect: Send + Sync + 'static {
     /// Returns the parsed command, if any, and the number of input bytes
     /// consumed.
     fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)>;
+
+    /// Parse one statement of a `sqlite_schema` row for ALTER TABLE RENAME,
+    /// as [`Dialect::parse_internal`] does, with the byte position of each
+    /// name, like SQLite's PARSE_MODE_RENAME.
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<Cmd>>;
+
+    /// Whether a view keeps the names of its result columns when a column
+    /// that a result column names is renamed. PostgreSQL fixes the names when
+    /// it creates the view. SQLite names the result column from the text, so
+    /// the name changes.
+    fn rename_keeps_view_column_names(&self) -> bool {
+        false
+    }
+
+    /// The error of ALTER TABLE RENAME when the view `view` does not compile
+    /// after the rename. `error` is the error of the view. SQLite gives
+    /// `error in view v after rename: <error>` (renameTestSchema).
+    fn view_broken_by_rename(&self, view: &str, error: LimboError) -> LimboError {
+        LimboError::ParseError(format!("error in view {view} after rename: {error}"))
+    }
+
+    /// The SQLite text of the stored table row `sql`, which
+    /// [`Dialect::parse_table_sql_ast`] reads too. ALTER TABLE RENAME edits
+    /// the names in this text. The default is for a dialect that stores
+    /// SQLite text.
+    fn table_sql_as_sqlite(&self, sql: &str) -> Result<String> {
+        Ok(sql.to_string())
+    }
 
     /// Parse the column definition that core keeps for `ALTER TABLE`, such
     /// as `b INTEGER DEFAULT 0`. The text is SQLite syntax in every dialect.
@@ -672,6 +700,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// When this is true, binding does not report such an aggregate as a
     /// misuse.
     fn sort_term_allows_aggregate(&self) -> bool {
+        false
+    }
+
+    /// Whether the names in a frame offset of a window are bound.
+    /// - SQLite's parser makes an offset that is not a constant NULL, so its
+    ///   names are not bound (window.c, sqlite3WindowOffsetExpr).
+    /// - PostgreSQL binds the offset (parse_clause.c, transformFrameOffset).
+    fn binds_frame_offsets(&self) -> bool {
         false
     }
 

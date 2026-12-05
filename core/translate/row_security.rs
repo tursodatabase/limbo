@@ -1001,6 +1001,10 @@ mod tests {
             DialectThatCannotParse.parse_internal(sql)
         }
 
+        fn parse_internal_for_rename(&self, sql: &str) -> crate::Result<Option<ast::Cmd>> {
+            DialectThatCannotParse.parse_internal_for_rename(sql)
+        }
+
         fn parse_internal_column_definition(
             &self,
             sql: &str,

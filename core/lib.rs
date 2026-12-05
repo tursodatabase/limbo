@@ -154,8 +154,8 @@ pub use dialect::{
     CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
     DependentObject, Dialect, DialectChecks, DropColumn, DropIndex, DropSchema, DropSequence,
     DropTable, DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn,
-    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog,
-    StatementTimes, TableText, TempTriggerOfRenamedTable,
+    RelationName, RenameColumn, RenameTable, RewrittenTrigger, SqliteCatalog, StatementTimes,
+    TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,

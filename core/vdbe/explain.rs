@@ -2590,14 +2590,14 @@ pub fn insn_to_row(
                 0,
                 format!("drop_column({}, {})", data.table, data.column_name),
             ),
-            Insn::AlterColumn { data } => (
-                "AlterColumn",
-                0,
+            Insn::TestViews { db } => (
+                "TestViews",
+                *db as i64,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("alter_column({}, {})", data.db, data.old_column_name),
+                format!("test_views({db})"),
             ),
             Insn::MaxPgcnt { db, dest, new_max } => (
                 "MaxPgcnt",

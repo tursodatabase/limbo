@@ -901,6 +901,13 @@ impl Dialect for SecretTableDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+    }
+
     fn parameter_marker_ranges(
         &self,
         sql: &str,

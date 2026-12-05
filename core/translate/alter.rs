@@ -3,12 +3,13 @@ use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, Dialect, DropColumn,
     DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    RewrittenTrigger, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
+use crate::translate::schema::sqlite_schema_alter_rows::temp_database_has_views;
 use crate::types::StrictType;
 use crate::{turso_assert_eq, turso_assert_ne, SymbolTable};
 
@@ -20,7 +21,6 @@ use super::{
 use crate::{
     schema::alter_table::{
         rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_cmd_table_refs,
-        rewrite_view_sql_for_column_rename,
     },
     schema::{
         collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
@@ -1375,7 +1375,9 @@ pub fn translate_alter_table(
                 }
             }
 
-            let temp_schema_version = if !temp_triggers_to_rewrite.is_empty() {
+            let temp_schema_version = if !temp_triggers_to_rewrite.is_empty()
+                || temp_database_has_views(resolver, database_id)
+            {
                 let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
                 program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
                 Some(schema_cookie)
@@ -1428,6 +1430,7 @@ pub fn translate_alter_table(
                     to: new_name.to_owned(),
                 }),
             });
+            program.emit_insn(Insn::TestViews { db: database_id });
         }
         body @ (ast::AlterTableBody::AlterColumn { .. }
         | ast::AlterTableBody::RenameColumn { .. }) => {
@@ -1734,7 +1737,6 @@ pub fn translate_alter_table(
             // If renaming, rewrite trigger SQL for all triggers that reference this column
             // We'll collect the triggers to rewrite and update them in sqlite_schema
             let mut triggers_to_rewrite: Vec<(NamespaceRef, String, String)> = Vec::new();
-            let mut views_to_rewrite: Vec<RewrittenView> = Vec::new();
             if rename {
                 // Try to rewrite every trigger's SQL for the column rename.
                 // If the rewritten SQL differs from the original, include it
@@ -1798,68 +1800,11 @@ pub fn translate_alter_table(
                         }
                     }
                 }
-                let target_db_name = resolver.namespace_name(database_id).ok_or_else(|| {
-                    LimboError::InternalError(format!(
-                        "unknown database id {database_id} during ALTER TABLE"
-                    ))
-                })?;
-                views_to_rewrite = resolver.with_schema(database_id, |s| -> Result<_> {
-                    let mut rewrites = Vec::new();
-                    for (view_name, view) in s.views(namespace.id) {
-                        if let Some(rewritten) = rewrite_view_sql_for_column_rename(
-                            connection.dialect().as_ref(),
-                            &view.sql,
-                            s,
-                            namespace.id,
-                            table_name,
-                            &target_db_name,
-                            from,
-                            col_name,
-                        )? {
-                            rewrites.push(RewrittenView {
-                                namespace,
-                                name: view_name.to_string(),
-                                sql: rewritten.sql,
-                            });
-                        }
-                    }
-                    Ok(rewrites)
-                })?;
-                // Also search temp schema for views referencing the renamed column
-                // (temp views can reference main/attached tables).
-                if database_id != crate::TEMP_DB_ID {
-                    let temp_rewrites =
-                        resolver.with_schema(crate::TEMP_DB_ID, |s| -> Result<_> {
-                            let mut rewrites = Vec::new();
-                            for (view_name, view) in s.views(NamespaceId::ROOT) {
-                                if let Some(rewritten) = rewrite_view_sql_for_column_rename(
-                                    connection.dialect().as_ref(),
-                                    &view.sql,
-                                    s,
-                                    NamespaceId::ROOT,
-                                    table_name,
-                                    &target_db_name,
-                                    from,
-                                    col_name,
-                                )? {
-                                    rewrites.push(RewrittenView {
-                                        namespace: NamespaceRef::root_of(crate::TEMP_DB_ID),
-                                        name: view_name.to_string(),
-                                        sql: rewritten.sql,
-                                    });
-                                }
-                            }
-                            Ok(rewrites)
-                        })?;
-                    views_to_rewrite.extend(temp_rewrites);
-                }
             }
             let has_temp_rewrites = triggers_to_rewrite
                 .iter()
                 .any(|(namespace, _, _)| namespace.database_id == crate::TEMP_DB_ID)
-                || views_to_rewrite
-                    .iter()
-                    .any(|view| view.namespace.database_id == crate::TEMP_DB_ID);
+                || temp_database_has_views(resolver, database_id);
             let temp_schema_version = if has_temp_rewrites {
                 let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
                 program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
@@ -1887,7 +1832,6 @@ pub fn translate_alter_table(
                     written_old_name: from,
                     new_name: &definition.col_name,
                     triggers: &rewritten_triggers,
-                    views: &views_to_rewrite,
                     statement: input,
                 })
             } else {
@@ -1985,13 +1929,10 @@ pub fn translate_alter_table(
                 p5: 0,
             });
             emit_schema_reload(program, database_id);
-            if rename && database_id != crate::MAIN_DB_ID {
-                program.emit_insn(Insn::AlterColumn {
-                    data: Box::new(crate::vdbe::insn::AlterColumnData {
-                        db: database_id,
-                        old_column_name: old_column_name.to_string(),
-                    }),
-                });
+            // An ALTER COLUMN that changes the name can break a view as a
+            // RENAME COLUMN can, so it gets the same test.
+            if rename || !col_name.eq_ignore_ascii_case(old_column_name) {
+                program.emit_insn(Insn::TestViews { db: database_id });
             }
         }
     };

@@ -443,21 +443,12 @@ pub struct RenameColumn<'a> {
     pub written_old_name: &'a str,
     pub new_name: &'a ast::Name,
     pub triggers: &'a [RewrittenTrigger],
-    pub views: &'a [RewrittenView],
     pub statement: &'a str,
 }
 
 /// A trigger whose text names a renamed column, with its new text.
 #[derive(Debug, Clone)]
 pub struct RewrittenTrigger {
-    pub namespace: NamespaceRef,
-    pub name: String,
-    pub sql: String,
-}
-
-/// A view whose text names a renamed column, with its new text.
-#[derive(Debug, Clone)]
-pub struct RewrittenView {
     pub namespace: NamespaceRef,
     pub name: String,
     pub sql: String,
