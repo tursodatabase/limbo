@@ -425,7 +425,9 @@ def PckInv (s : Sys) (k j : Nat) (c : PagerCkptCore) : Prop :=
       restarts c.cfg.mode = true ∧
       (c.phase = .TruncateWal ∨ c.phase = .Finalize → c.wal.total.val ≤ k)) ∧
     (restarts c.cfg.mode = true → c.phase ≠ .AwaitTruncateWal → c.phase ≠ .Finalize →
-      c.wal.restart_held = true))
+      c.wal.restart_held = true) ∧
+    (c.phase = .AwaitTruncateWal → c.wal.restart_held = false) ∧
+    (c.phase = .Start ∨ c.phase = .TruncateWal → c.result = none))
 
 /-- The checkpoint facts of a job. -/
 def CkJ (s : Sys) (k j : Nat) : Job → Prop
