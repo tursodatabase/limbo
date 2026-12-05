@@ -155,7 +155,7 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
                 .column_reference_type(*table, *column)
                 .unwrap_or_else(|| typer.affinity_type(expr)),
         ),
-        ast::Expr::RowId { .. } => Typed::Engine(BuiltinType::Integer),
+        ast::Expr::RowId { .. } => registered(typer, "int8"),
         ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             Typed::from_core(match typer.column_custom_type(expr) {
                 Some(ty) => ty,
@@ -253,14 +253,13 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
         // kind to a CASE or coalesce: `coalesce(CAST(value AS integer),
         // RAISE(ABORT, 'bad'))` is an integer.
         ast::Expr::Raise(..) => Typed::Null,
-        // Expressions whose value is never a custom-type value. SQLite's affinity
-        // gives their built-in type.
-        ast::Expr::FunctionCallStar { name, .. } => proc_result_type(name.as_str(), 0, typer)
-            .unwrap_or_else(|| Typed::from_core(typer.affinity_type(expr))),
+        ast::Expr::FunctionCallStar { name, .. } => {
+            proc_result_type(name.as_str(), 0, typer).unwrap_or(Typed::Unknown)
+        }
         // `CAST(x AS)`, a SQLite cast with no type name.
         ast::Expr::Cast {
             type_name: None, ..
-        } => Typed::from_core(typer.affinity_type(expr)),
+        } => Typed::Unknown,
         ast::Expr::Id(name) | ast::Expr::Name(name) => {
             Typed::from_core(typer.name_type(name.as_str()))
         }
@@ -324,13 +323,15 @@ fn binary_type(
         | Operator::Subtract
         | Operator::Multiply
         | Operator::Divide
-        | Operator::Modulus => {
+        | Operator::Modulus
+        | Operator::BitwiseAnd
+        | Operator::BitwiseOr
+        | Operator::LeftShift
+        | Operator::RightShift
+        | Operator::ArrowRight
+        | Operator::ArrowRightShift => {
             let types = [sub(typer, lhs), sub(typer, rhs)];
             custom_operator_type(expr, &types, typer).unwrap_or(Typed::Unknown)
-        }
-        Operator::BitwiseAnd | Operator::BitwiseOr | Operator::LeftShift | Operator::RightShift => {
-            custom_operator_type(expr, &[sub(typer, lhs), sub(typer, rhs)], typer)
-                .unwrap_or(Typed::Unknown)
         }
         Operator::BitwiseNot => Typed::Unknown,
         Operator::Equals
@@ -359,19 +360,8 @@ fn binary_type(
             if rhs.is_array() {
                 return rhs;
             }
-            // `||` of two blobs is a blob at runtime (`Value::exec_concat`).
-            if matches!(lhs, Typed::Engine(BuiltinType::Blob))
-                && matches!(rhs, Typed::Engine(BuiltinType::Blob))
-            {
-                return rhs;
-            }
-            Typed::Engine(BuiltinType::Text)
+            registered(typer, "text")
         }
-        // `->` gives the JSON text of what it extracts, or NULL (SQLite's
-        // json.c registers it with JSON_JSON, "Result is always JSON").
-        Operator::ArrowRight => Typed::Engine(BuiltinType::Text),
-        // `->>` gives the SQL value it extracts, whose kind varies.
-        Operator::ArrowRightShift => Typed::from_core(typer.affinity_type(expr)),
     }
 }
 
@@ -414,23 +404,20 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
         return ty;
     }
     let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
-        return Typed::Engine(BuiltinType::Any);
+        return Typed::Unknown;
     };
     match func {
         Func::Scalar(ScalarFunc::Array) => {
             Typed::array(common_type(args.iter().map(|arg| arg.as_ref()), typer), 1)
         }
-        Func::Scalar(ScalarFunc::StringToArray) => {
-            Typed::array(Typed::Engine(BuiltinType::Text), 1)
-        }
+        Func::Scalar(ScalarFunc::StringToArray) => Typed::array(registered(typer, "text"), 1),
         Func::Agg(AggFunc::ArrayAgg) => Typed::array(
-            args.first()
-                .map_or(Typed::Engine(BuiltinType::Any), |arg| sub(typer, arg)),
+            args.first().map_or(Typed::Unknown, |arg| sub(typer, arg)),
             1,
         ),
-        Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => args
-            .first()
-            .map_or(Typed::Engine(BuiltinType::Any), |arg| sub(typer, arg)),
+        Func::Window(WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue) => {
+            args.first().map_or(Typed::Unknown, |arg| sub(typer, arg))
+        }
         func => result_type(func.result_type(), args, typer),
     }
 }
@@ -438,7 +425,7 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
 /// The type of a call to a function, from the way its result type follows
 /// from its arguments.
 fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyper) -> Typed {
-    let any = Typed::Engine(BuiltinType::Any);
+    let any = Typed::Unknown;
     // A call with the wrong number of arguments is reported when it is translated.
     let first_argument = || args.first().map(|arg| sub(typer, arg));
     match result_type {
@@ -466,41 +453,28 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
             None => any,
         },
         ResultType::AbsOfTheFirstArgument => match first_argument() {
-            Some(Typed::Engine(BuiltinType::Text | BuiltinType::Blob) | Typed::Untyped) => {
-                Typed::Engine(BuiltinType::Real)
-            }
+            Some(Typed::Untyped) => registered(typer, "float8"),
             // abs of a custom type has the type of `-x`, so numeric's operators
             // still apply to `n + abs(n)`.
             Some(ty) => negated_type(ty),
             None => any,
         },
         ResultType::RealForARealArgument => {
-            let is_real =
-                |arg: &ast::Expr| matches!(sub(typer, arg), Typed::Engine(BuiltinType::Real));
-            // A text or blob is not an exact number, so it is converted to a real.
-            let first_is_not_a_number = matches!(
-                first_argument(),
-                Some(Typed::Engine(BuiltinType::Text | BuiltinType::Blob))
-            );
-            if first_is_not_a_number || args.iter().any(|arg| is_real(arg)) {
-                Typed::Engine(BuiltinType::Real)
+            let is_real = |arg: &ast::Expr| match sub(typer, arg) {
+                Typed::Registered { type_def, .. } => {
+                    matches!(type_def.name.as_str(), "float4" | "float8")
+                }
+                _ => false,
+            };
+            if args.iter().any(|arg| is_real(arg)) {
+                registered(typer, "float8")
             } else {
                 any
             }
         }
         ResultType::TextOrBlobLikeTheFirstArgument => match first_argument() {
-            Some(ty @ (Typed::Engine(BuiltinType::Blob) | Typed::Null)) => ty,
-            Some(
-                Typed::Engine(
-                    BuiltinType::Integer
-                    | BuiltinType::Boolean
-                    | BuiltinType::Real
-                    | BuiltinType::Numeric
-                    | BuiltinType::Decimal
-                    | BuiltinType::Text,
-                )
-                | Typed::Untyped,
-            ) => Typed::Engine(BuiltinType::Text),
+            Some(Typed::Null) => Typed::Null,
+            Some(Typed::Untyped) => registered(typer, "text"),
             _ => any,
         },
         ResultType::ElementOfTheFirstArgument => match first_argument() {
@@ -521,11 +495,11 @@ fn declared_return_type(
     typer: &ExprTyper,
 ) -> Typed {
     match return_type {
-        ReturnType::Integer => Typed::Engine(BuiltinType::Integer),
+        ReturnType::Integer => registered(typer, "int4"),
         ReturnType::Boolean => registered(typer, "bool"),
-        ReturnType::Real => Typed::Engine(BuiltinType::Real),
-        ReturnType::Text => Typed::Engine(BuiltinType::Text),
-        ReturnType::Blob => Typed::Engine(BuiltinType::Blob),
+        ReturnType::Real => registered(typer, "float8"),
+        ReturnType::Text => registered(typer, "text"),
+        ReturnType::Blob => registered(typer, "bytea"),
         // A function may name a type created with CREATE TYPE that this
         // schema doesn't have; then nothing is known about its values.
         ReturnType::Custom(type_name) => match typer.schema().get_type_def_unchecked(type_name) {
@@ -542,7 +516,7 @@ fn declared_return_type(
             .iter()
             .map(|arg| sub(typer, arg))
             .find(Typed::is_array)
-            .unwrap_or_else(|| Typed::array(Typed::Engine(BuiltinType::Any), 1)),
+            .unwrap_or_else(|| Typed::array(Typed::Unknown, 1)),
     }
 }
 
@@ -722,7 +696,7 @@ fn call_result_type(type_name: &ast::Type, typer: &ExprTyper) -> Typed {
             },
             type_name.array_dimensions,
         ),
-        None => Typed::from_core(cast_type(type_name, typer.schema())),
+        None => Typed::Unknown,
     }
 }
 
