@@ -228,6 +228,27 @@ pub(crate) struct SubqueryOuterReads {
 }
 
 impl BindScope<'_> {
+    /// The scope of the clause without its clause-specific fields: what a
+    /// name in any clause of a query here can find besides the tables of the
+    /// query. These are the CTEs of the WITH clauses around it. A statement
+    /// entry point takes such a scope, and a scope that starts again in the
+    /// middle of a statement starts from it.
+    pub(crate) fn root(&self) -> BindScope<'_> {
+        BindScope {
+            ctes: self.ctes,
+            ..BindScope::default()
+        }
+    }
+
+    /// The scope that a query in this clause starts from: its parent is this
+    /// clause.
+    pub(crate) fn nested(&self) -> BindScope<'_> {
+        BindScope {
+            parent: Some(self),
+            ..self.root()
+        }
+    }
+
     /// A copy of this scope that differs only in its clause, which is
     /// `clause`.
     pub(crate) fn in_clause(self, clause: SubqueryOrigin) -> Self {
@@ -2007,10 +2028,11 @@ fn bind_subquery(
         resolver,
         program,
         &outer_query_refs,
-        Some(&BindScope {
+        &BindScope {
             subquery_reads_aggregate: Some(&reads),
             ..*scope
-        }),
+        }
+        .nested(),
         query_destination,
         connection,
         false,

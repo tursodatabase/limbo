@@ -97,7 +97,7 @@ pub(super) fn expand_select(
     let from_scope = BindScope {
         ctes: scope.ctes,
         nested_from_clause: true,
-        ..scope.parent.copied().unwrap_or_default()
+        ..scope.parent.copied().unwrap_or_else(|| scope.root())
     };
     parse_from(
         from,
@@ -635,7 +635,7 @@ fn plan_cte(
             resolver,
             program,
             outer_query_refs,
-            Some(&body_scope),
+            &body_scope.nested(),
             QueryDestination::placeholder_for_subquery(),
             connection,
         )
@@ -736,7 +736,7 @@ fn prepare_recursive_cte_plan(
         resolver,
         program,
         outer_query_refs,
-        Some(body_scope),
+        &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -760,7 +760,7 @@ fn prepare_recursive_cte_plan(
         resolver,
         program,
         outer_query_refs,
-        Some(body_scope),
+        &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
         false,
@@ -773,6 +773,7 @@ fn prepare_recursive_cte_plan(
         recursive_query?,
         input_table_id,
         recursive_compound_operator,
+        body_scope,
         resolver,
         program,
         connection,
@@ -908,6 +909,7 @@ fn finish_recursive_cte_plan(
     recursive_query: Plan,
     input_table_id: TableInternalId,
     recursive_compound_operator: ast::CompoundOperator,
+    body_scope: &BindScope,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
@@ -926,6 +928,7 @@ fn finish_recursive_cte_plan(
         &select.order_by,
         &initial_query,
         &recursive_query,
+        &body_scope.root(),
         resolver,
     )?;
     // The emitter of a recursive CTE has no place to evaluate a subquery.
@@ -938,7 +941,7 @@ fn finish_recursive_cte_plan(
         }
     }
     let (limit, offset) = select.limit.clone().map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &BindScope::default(), resolver, program, connection)
+        parse_limit(limit, &body_scope.root(), resolver, program, connection)
     })?;
 
     Ok(Plan::RecursiveCte(Box::new(
@@ -1201,7 +1204,7 @@ fn prepare_subquery_plan(
             resolver,
             program,
             table_references.outer_query_refs(),
-            Some(from_scope),
+            &from_scope.nested(),
             QueryDestination::placeholder_for_subquery(),
             connection,
         )
@@ -1228,10 +1231,9 @@ fn prepare_lateral_subquery_plan(
     let lateral_scope = BindScope {
         parent: Some(from_scope),
         lateral: true,
-        ctes: from_scope.ctes,
         query: Some(&tables_on_the_left),
         computes_aggregates: true,
-        ..BindScope::default()
+        ..from_scope.root()
     };
     let outer_query_refs = lateral_scope.flatten(table_references)?;
     let plan = bind_select_plan(
@@ -1239,7 +1241,7 @@ fn prepare_lateral_subquery_plan(
         resolver,
         program,
         &outer_query_refs,
-        Some(&lateral_scope),
+        &lateral_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -1335,7 +1337,7 @@ fn parse_join_group_table(
         resolver,
         program,
         table_references.outer_query_refs(),
-        Some(from_scope),
+        &from_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
     )?;
@@ -1936,7 +1938,7 @@ fn parse_view_table(
                 resolver,
                 program,
                 table_references.outer_query_refs(),
-                None,
+                &BindScope::default(),
                 QueryDestination::placeholder_for_subquery(),
                 connection,
             )

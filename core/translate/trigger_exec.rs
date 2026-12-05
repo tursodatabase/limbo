@@ -12,7 +12,7 @@ use crate::translate::subquery::{
 use crate::translate::{
     build_program,
     emitter::Resolver,
-    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut},
+    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
     new_program_builder,
     planner::ROWID_STRS,
     translate_inner, ProgramBuilder, ProgramBuilderOpts,
@@ -554,6 +554,7 @@ fn execute_trigger_commands(
                 &mut subprogram_builder,
                 connection,
                 "trigger subprogram",
+                &BindScope::default(),
             )?;
             body_may_abort |= subprogram_builder.may_abort();
             if matches!(
@@ -923,6 +924,7 @@ fn emit_trigger_when_clause(
         program,
         &mut subqueries,
         &mut when_expr,
+        &BindScope::default(),
         resolver,
         connection,
     )?;

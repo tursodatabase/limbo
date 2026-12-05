@@ -9,7 +9,7 @@ use crate::translate::emitter::{
     delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
     emit_columns_and_dependencies,
 };
-use crate::translate::expr::{emit_constraint_values_output, emit_stored_column};
+use crate::translate::expr::{emit_constraint_values_output, emit_stored_column, BindScope};
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
@@ -1596,6 +1596,7 @@ fn emit_fk_action_subprogram(
                 &mut subprogram_builder,
                 connection,
                 description,
+                &BindScope::default(),
             )
         })?;
         subprogram_builder.epilogue(resolver.schema());
