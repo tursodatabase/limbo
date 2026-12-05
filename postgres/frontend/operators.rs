@@ -74,9 +74,28 @@ fn result_of(row: &Operator) -> ast::Type {
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     match choose_special_operator(op, operands)? {
-        OperatorChoice::LeftToTheEngine => Ok(row_operand_types(operands)
-            .and_then(|types| row_choice(op, &types))
-            .unwrap_or(OperatorChoice::LeftToTheEngine)),
+        OperatorChoice::LeftToTheEngine => {
+            let Some(types) = row_operand_types(operands) else {
+                return Ok(OperatorChoice::LeftToTheEngine);
+            };
+            if let Some(choice) = row_choice(op, &types) {
+                return Ok(choice);
+            }
+            // Only a type that is known, or a string literal, decides that no
+            // operator exists: the engine only guesses the type of the other
+            // operands, and a parameter has none yet.
+            let is_known = operands.iter().all(|operand| {
+                !matches!(operand, OperandType::Untyped | OperandType::Engine { .. })
+            });
+            // FIXME(pg-catalog): A row that tursopg has takes these types, but the
+            // candidate selection chose none: the operands of a polymorphic row
+            // that disagree, or an int2vector or an oidvector, which the selection
+            // does not read as arrays. The engine runs the operator.
+            if !is_known || takes_a_row(op, &types) {
+                return Ok(OperatorChoice::LeftToTheEngine);
+            }
+            Err(no_operator_error(op, &types))
+        }
         chosen => Ok(chosen),
     }
 }
@@ -104,6 +123,69 @@ fn row_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
         cast_operands: vec![],
         function: None,
     }))
+}
+
+/// Whether a row of `pg_operator` that tursopg has takes operands of these
+/// types, without the candidate selection.
+fn takes_a_row(op: &str, types: &[Option<Checked>]) -> bool {
+    let oids: Vec<Option<i64>> = types
+        .iter()
+        .map(|ty| ty.as_ref().map(|ty| ty.oid))
+        .collect();
+    let takes = |given: Option<i64>, slot: i64| {
+        given.is_none_or(|oid| {
+            oid == slot
+                || implicitly_casts(oid, slot)
+                || (is_polymorphic(slot) && polymorphic_takes(slot, Some(oid)))
+        })
+    };
+    generated_operators().iter().any(|row| {
+        row.name == op
+            && match oids[..] {
+                [right] => row.left == NONE && takes(right, row.right),
+                [left, right] => {
+                    row.left != NONE && takes(left, row.left) && takes(right, row.right)
+                }
+                _ => false,
+            }
+    })
+}
+
+/// The error of an operator that no row that tursopg has takes: 42883 when
+/// PostgreSQL has no such operator either, and 0A000 when it has one that
+/// takes or gives a type that tursopg does not have.
+fn no_operator_error(op: &str, types: &[Option<Checked>]) -> LimboError {
+    let oids: Vec<Option<i64>> = types
+        .iter()
+        .map(|ty| ty.as_ref().map(|ty| ty.oid))
+        .collect();
+    let names: Vec<String> = oids
+        .iter()
+        .map(|oid| oid.map_or_else(|| "unknown".to_string(), |oid| format_type(oid, None)))
+        .collect();
+    let has_row = turso_pg_catalog::PG_OPERATOR.iter().any(|row| {
+        let takes = |given: Option<i64>, slot: i64| {
+            given.is_none_or(|oid| oid == slot || implicitly_casts(oid, slot))
+        };
+        row.oprname == op
+            && match oids[..] {
+                [right] => row.oprleft == 0 && takes(right, i64::from(row.oprright)),
+                [left, right] => {
+                    row.oprleft != 0
+                        && takes(left, i64::from(row.oprleft))
+                        && takes(right, i64::from(row.oprright))
+                }
+                _ => false,
+            }
+    });
+    if has_row {
+        return crate::error::not_supported(format!(
+            "the operator {op} of {}",
+            names.join(" and ")
+        ));
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    undefined_operator_of(op, &names)
 }
 
 /// The types of `operands` for the lookup of a row: every registered type has
@@ -2510,6 +2592,23 @@ mod tests {
             assert_eq!(row.name, op);
             assert_eq!(chosen.result.name, pg_type_name(row.result).unwrap());
         }
+    }
+
+    #[test]
+    fn an_operator_with_no_row_is_refused_with_the_code_that_postgresql_gives() {
+        let message = |op: &str, operands: &[OperandType]| {
+            choose_operator(op, operands)
+                .expect_err("a refusal")
+                .to_string()
+        };
+        assert!(message("%", &[registered("float8"), registered("int4")])
+            .contains("operator does not exist: double precision % integer"));
+        assert!(message("&&", &[registered("bytea"), registered("bytea")])
+            .contains("operator does not exist: bytea && bytea"));
+        assert!(
+            message("-", &[registered("timestamptz"), registered("timestamptz")])
+                .contains("is not supported")
+        );
     }
 
     #[test]

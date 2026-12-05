@@ -895,17 +895,11 @@ expect @tursopg error {
 
 # Known differences of @> and <@
 
-# tursopg compares a json or text value as jsonb, where PostgreSQL has @> only
-# for jsonb and for arrays.
-@compat-gap "operator:json @> json"
 test json-contains {
     SELECT '{"a":1}'::json @> '{"a":1}';
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 test text-contains {
     SELECT '{"a":1}'::text @> '{"a":1}';
