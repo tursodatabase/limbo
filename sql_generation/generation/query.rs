@@ -33,10 +33,10 @@ impl Arbitrary for Create {
     }
 }
 
-/// The maximum number of rows that the join of a generated FROM clause can give. This number
-/// is the product of the row counts of the tables, and an empty table counts as one row.
-/// The generator and the shadow model keep all rows of a join in memory, and a join of large
-/// tables can use all the memory of the host.
+/// The maximum number of rows that a generated join can give. This number is the product of
+/// the row counts of the joined tables, and an empty table counts as one row. The generator
+/// and the shadow model keep all rows of a join in memory, and a join of large tables can use
+/// all the memory of the host.
 pub const MAX_JOIN_ROWS: usize = 10_000;
 
 impl Arbitrary for FromClause {
