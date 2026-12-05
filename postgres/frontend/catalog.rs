@@ -900,7 +900,8 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         "TINYINT" | "MEDIUMINT" => 23,
         "TEXT" => 25,
         "VARCHAR" | "CLOB" | "NVARCHAR" | "CHARACTER VARYING" => 1043,
-        "BPCHAR" | "CHAR" | "NCHAR" => 1042,
+        "BPCHAR" | "NCHAR" => 1042,
+        "CHAR" => 18,
         "REAL" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT" | "FLOAT8" => 701,
         "FLOAT4" => 700,
         "BLOB" | "BYTEA" => 17,
@@ -1104,7 +1105,7 @@ macro_rules! builtin_catalogs {
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
             $(options = options.native_module(
-                $name, VTabKind::TableValuedFunction, SnapshotCatalog::<$table>(PhantomData)
+                $name, VTabKind::TableValuedFunction, SnapshotCatalog::<$table>::new()
             );)*
             options
         }
@@ -1200,8 +1201,8 @@ impl SnapshotRows for PgClassTable {
     reltoastrelid INTEGER NOT NULL, \
     relhasindex BOOLEAN NOT NULL, \
     relisshared BOOLEAN NOT NULL, \
-    relpersistence TEXT NOT NULL, \
-    relkind TEXT NOT NULL, \
+    relpersistence \"char\" NOT NULL, \
+    relkind \"char\" NOT NULL, \
     relnatts INTEGER NOT NULL, \
     relchecks INTEGER NOT NULL, \
     relhasrules BOOLEAN NOT NULL, \
@@ -1210,7 +1211,7 @@ impl SnapshotRows for PgClassTable {
     relrowsecurity BOOLEAN NOT NULL, \
     relforcerowsecurity BOOLEAN NOT NULL, \
     relispopulated BOOLEAN NOT NULL, \
-    relreplident TEXT NOT NULL, \
+    relreplident \"char\" NOT NULL, \
     relispartition BOOLEAN NOT NULL, \
     relrewrite INTEGER NOT NULL, \
     relfrozenxid INTEGER NOT NULL, \
@@ -1898,14 +1899,14 @@ impl SnapshotRows for PgAttributeTable {
             attcacheoff INTEGER,
             atttypmod INTEGER,
             attbyval BOOLEAN,
-            attstorage TEXT,
-            attalign TEXT,
-            attcompression TEXT,
+            attstorage \"char\",
+            attalign \"char\",
+            attcompression \"char\",
             attnotnull BOOLEAN,
             atthasdef BOOLEAN,
             atthasmissing BOOLEAN,
-            attidentity TEXT,
-            attgenerated TEXT,
+            attidentity \"char\",
+            attgenerated \"char\",
             attisdropped BOOLEAN,
             attislocal BOOLEAN,
             attinhcount INTEGER,
@@ -2338,13 +2339,13 @@ impl SnapshotRows for PgProcTable {
             procost REAL,
             prorows REAL,
             provariadic INTEGER,
-            prokind TEXT,
+            prokind \"char\",
             prosecdef BOOLEAN,
             proleakproof BOOLEAN,
             proisstrict BOOLEAN,
             proretset BOOLEAN,
-            provolatile TEXT,
-            proparallel TEXT,
+            provolatile \"char\",
+            proparallel \"char\",
             pronargs INTEGER,
             pronargdefaults INTEGER,
             prorettype INTEGER,
@@ -2417,7 +2418,7 @@ impl SnapshotRows for PgDatabaseTable {
             datname name,
             datdba INTEGER,
             encoding INTEGER,
-            datlocprovider TEXT,
+            datlocprovider \"char\",
             datistemplate BOOLEAN,
             datallowconn BOOLEAN,
             datconnlimit INTEGER,
@@ -2478,7 +2479,7 @@ impl SnapshotRows for PgAmTable {
             oid INTEGER,
             amname name,
             amhandler TEXT,
-            amtype TEXT,
+            amtype \"char\",
             tableoid INTEGER HIDDEN
         ) STRICT";
     /// Fixed PostgreSQL OID of pg_am, which lists table and index access methods.
@@ -2631,7 +2632,7 @@ impl SnapshotRows for PgPolicyTable {
             oid INTEGER,
             polname name,
             polrelid INTEGER,
-            polcmd TEXT,
+            polcmd \"char\",
             polpermissive BOOLEAN,
             polroles INTEGER[],
             polqual TEXT,
@@ -2883,7 +2884,7 @@ impl PgTypeInfo {
     }
 }
 
-const PG_TYPE_SQL: &str = "CREATE TABLE pg_type (oid INTEGER, typname name, typnamespace INTEGER, typowner INTEGER, typlen INTEGER, typbyval BOOLEAN, typtype TEXT, typcategory TEXT, typispreferred BOOLEAN, typisdefined BOOLEAN, typdelim TEXT, typrelid INTEGER, typsubscript TEXT, typelem INTEGER, typarray INTEGER, typinput TEXT, typoutput TEXT, typreceive TEXT, typsend TEXT, typmodin TEXT, typmodout TEXT, typanalyze TEXT, typalign TEXT, typstorage TEXT, typnotnull BOOLEAN, typbasetype INTEGER, typtypmod INTEGER, typndims INTEGER, typcollation INTEGER, typdefaultbin TEXT, typdefault TEXT, typacl TEXT, tableoid INTEGER HIDDEN) STRICT";
+const PG_TYPE_SQL: &str = "CREATE TABLE pg_type (oid INTEGER, typname name, typnamespace INTEGER, typowner INTEGER, typlen INTEGER, typbyval BOOLEAN, typtype \"char\", typcategory \"char\", typispreferred BOOLEAN, typisdefined BOOLEAN, typdelim \"char\", typrelid INTEGER, typsubscript TEXT, typelem INTEGER, typarray INTEGER, typinput TEXT, typoutput TEXT, typreceive TEXT, typsend TEXT, typmodin TEXT, typmodout TEXT, typanalyze TEXT, typalign \"char\", typstorage \"char\", typnotnull BOOLEAN, typbasetype INTEGER, typtypmod INTEGER, typndims INTEGER, typcollation INTEGER, typdefaultbin TEXT, typdefault TEXT, typacl TEXT, tableoid INTEGER HIDDEN) STRICT";
 
 /// The `typname` of the built-in type with this oid.
 pub(crate) fn pg_type_name(oid: i64) -> Option<&'static str> {
@@ -3241,7 +3242,7 @@ enum ConstraintKind {
     Check,
 }
 
-const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype TEXT, condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype TEXT, confdeltype TEXT, confmatchtype TEXT, conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
+const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype \"char\", condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
 
 #[derive(Debug)]
 struct PgConstraintTable;
@@ -3753,17 +3754,17 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_information_schema_schemata",
         VTabKind::TableValuedFunction,
-        SnapshotCatalog::<SchemataTable>(PhantomData),
+        SnapshotCatalog::<SchemataTable>::new(),
     );
     options = options.native_module(
         "pg_information_schema_tables",
         VTabKind::TableValuedFunction,
-        SnapshotCatalog::<InformationSchemaTablesTable>(PhantomData),
+        SnapshotCatalog::<InformationSchemaTablesTable>::new(),
     );
     options = options.native_module(
         "pg_information_schema_columns",
         VTabKind::TableValuedFunction,
-        SnapshotCatalog::<InformationSchemaColumnsTable>(PhantomData),
+        SnapshotCatalog::<InformationSchemaColumnsTable>::new(),
     );
     options = options.native_module(
         "pg_get_tabledef",
@@ -3799,7 +3800,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_trigger",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled TEXT, tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_trigger (oid INTEGER, tgrelid INTEGER, tgname name, tgfoid INTEGER, tgtype INTEGER, tgenabled \"char\", tgisinternal INTEGER, tgconstrrelid INTEGER, tgconstrindid INTEGER, tgconstraint INTEGER, tgdeferrable INTEGER, tginitdeferred INTEGER, tgnargs INTEGER, tgattr INT2VECTOR, tgargs TEXT, tgqual TEXT, tgoldtable name, tgnewtable name, tgparentid INTEGER, tableoid INTEGER HIDDEN) STRICT".to_string() },
     );
     options = options.native_module(
         "pg_statistic_ext",
@@ -3824,7 +3825,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
     options = options.native_module(
         "pg_partitioned_table",
         VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_partitioned_table (partrelid INTEGER, partstrat TEXT, partnatts INTEGER, partdefid INTEGER, partattrs TEXT, partclass TEXT, partcollation TEXT, partexprs TEXT)".to_string() },
+        EmptyPgCatalogTable { create_sql: "CREATE TABLE pg_partitioned_table (partrelid INTEGER, partstrat \"char\", partnatts INTEGER, partdefid INTEGER, partattrs TEXT, partclass TEXT, partcollation TEXT, partexprs TEXT)".to_string() },
     );
     options = options.native_module(
         "pg_collation",
@@ -3832,7 +3833,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         EmptyPgCatalogTable {
             create_sql: "CREATE TABLE pg_collation (
                 oid INTEGER, collname name, collnamespace INTEGER, collowner INTEGER,
-                collprovider TEXT, collisdeterministic INTEGER, collencoding INTEGER,
+                collprovider \"char\", collisdeterministic INTEGER, collencoding INTEGER,
                 collcollate TEXT, collctype TEXT, colliculocale TEXT, collicurules TEXT,
                 collversion TEXT, tableoid INTEGER HIDDEN
             ) STRICT"
@@ -3883,7 +3884,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         VTabKind::TableValuedFunction,
         EmptyPgCatalogTable {
             create_sql: "CREATE TABLE pg_init_privs (
-                objoid INTEGER, classoid INTEGER, objsubid INTEGER, privtype TEXT,
+                objoid INTEGER, classoid INTEGER, objsubid INTEGER, privtype \"char\",
                 initprivs TEXT[], tableoid INTEGER HIDDEN
             )"
             .to_string(),
@@ -3964,7 +3965,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         (
             "pg_default_acl",
             "CREATE TABLE pg_default_acl (
-            oid INTEGER, defaclrole INTEGER, defaclnamespace INTEGER, defaclobjtype TEXT,
+            oid INTEGER, defaclrole INTEGER, defaclnamespace INTEGER, defaclobjtype \"char\",
             defaclacl TEXT[], tableoid INTEGER HIDDEN
         )",
         ),
@@ -3988,14 +3989,14 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             "pg_event_trigger",
             "CREATE TABLE pg_event_trigger (
             oid INTEGER, evtname name, evtevent name, evtowner INTEGER, evtfoid INTEGER,
-            evtenabled TEXT, evttags TEXT[], tableoid INTEGER HIDDEN
+            evtenabled \"char\", evttags TEXT[], tableoid INTEGER HIDDEN
         ) STRICT",
         ),
         (
             "pg_subscription",
             "CREATE TABLE pg_subscription (
             oid INTEGER, subdbid INTEGER, subskiplsn TEXT, subname name, subowner INTEGER,
-            subenabled BOOLEAN, subbinary BOOLEAN, substream TEXT, subtwophasestate TEXT,
+            subenabled BOOLEAN, subbinary BOOLEAN, substream \"char\", subtwophasestate \"char\",
             subdisableonerr BOOLEAN, subpasswordrequired BOOLEAN, subrunasowner BOOLEAN,
             subconninfo TEXT, subslotname name, subsynccommit TEXT, subpublications TEXT[],
             suborigin TEXT, tableoid INTEGER HIDDEN
@@ -4011,7 +4012,7 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
             "pg_amop",
             "CREATE TABLE pg_amop (
             oid INTEGER, amopfamily INTEGER, amoplefttype INTEGER, amoprighttype INTEGER,
-            amopstrategy INTEGER, amoppurpose TEXT, amopopr INTEGER, amopmethod INTEGER,
+            amopstrategy INTEGER, amoppurpose \"char\", amopopr INTEGER, amopmethod INTEGER,
             amopsortfamily INTEGER, tableoid INTEGER HIDDEN
         )",
         ),
@@ -4073,7 +4074,7 @@ struct PgOperatorTable;
 impl SnapshotRows for PgOperatorTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_operator (
         oid INTEGER, oprname name, oprnamespace INTEGER, oprowner INTEGER,
-        oprkind TEXT, oprcanmerge BOOLEAN, oprcanhash BOOLEAN, oprleft INTEGER,
+        oprkind \"char\", oprcanmerge BOOLEAN, oprcanhash BOOLEAN, oprleft INTEGER,
         oprright INTEGER, oprresult INTEGER, oprcom INTEGER, oprnegate INTEGER,
         oprcode INTEGER, oprrest INTEGER, oprjoin INTEGER, tableoid INTEGER HIDDEN
     ) STRICT";
@@ -4117,7 +4118,7 @@ struct PgCastTable;
 impl SnapshotRows for PgCastTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_cast (
         oid INTEGER, castsource INTEGER, casttarget INTEGER, castfunc INTEGER,
-        castcontext TEXT, castmethod TEXT, tableoid INTEGER HIDDEN
+        castcontext \"char\", castmethod \"char\", tableoid INTEGER HIDDEN
     )";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 1.0;
@@ -4253,7 +4254,7 @@ struct PgDependTable;
 impl SnapshotRows for PgDependTable {
     const SCHEMA: &'static str = "CREATE TABLE pg_depend (
         classid INTEGER, objid INTEGER, objsubid INTEGER,
-        refclassid INTEGER, refobjid INTEGER, refobjsubid INTEGER, deptype TEXT,
+        refclassid INTEGER, refobjid INTEGER, refobjsubid INTEGER, deptype \"char\",
         tableoid INTEGER HIDDEN
     )";
     /// Fixed PostgreSQL OID of pg_depend, which records dependencies between objects.
@@ -4529,7 +4530,7 @@ const PG_REWRITE_OID: i64 = 2618;
 struct PgRewriteTable;
 
 impl SnapshotRows for PgRewriteTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_rewrite (oid INTEGER, rulename name, ev_class INTEGER, ev_type TEXT, ev_enabled TEXT, is_instead BOOLEAN, ev_qual TEXT, ev_action TEXT, tableoid INTEGER HIDDEN) STRICT";
+    const SCHEMA: &'static str = "CREATE TABLE pg_rewrite (oid INTEGER, rulename name, ev_class INTEGER, ev_type \"char\", ev_enabled \"char\", is_instead BOOLEAN, ev_qual TEXT, ev_action TEXT, tableoid INTEGER HIDDEN) STRICT";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 10;
@@ -4785,8 +4786,33 @@ trait SnapshotRows: Debug + Send + Sync + 'static {
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>>;
 }
 
+/// A catalog whose rows are made in memory on each read. The rows hold the
+/// text of a `"char"` column, and the table gives the engine its byte.
 #[derive(Debug)]
-struct SnapshotCatalog<T>(PhantomData<T>);
+struct SnapshotCatalog<T> {
+    char_columns: Vec<usize>,
+    rows: PhantomData<T>,
+}
+
+impl<T: SnapshotRows> SnapshotCatalog<T> {
+    fn new() -> Self {
+        let table = PostgresDialect
+            .parse_table_sql(T::SCHEMA, 0)
+            .expect("the schema of a catalog is valid");
+        let char_columns = table
+            .columns()
+            .iter()
+            .filter(|column| !column.hidden())
+            .enumerate()
+            .filter(|(_, column)| column.ty_str.eq_ignore_ascii_case("char"))
+            .map(|(position, _)| position)
+            .collect();
+        Self {
+            char_columns,
+            rows: PhantomData,
+        }
+    }
+}
 
 impl<T: SnapshotRows> VirtualTableModule for SnapshotCatalog<T> {
     type Table = Self;
@@ -4796,7 +4822,7 @@ impl<T: SnapshotRows> VirtualTableModule for SnapshotCatalog<T> {
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
-        Ok(Self(PhantomData))
+        Ok(Self::new())
     }
 
     fn innocuous(&self) -> bool {
@@ -4812,6 +4838,7 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
             conn,
             load_rows: T::load_rows,
             table_oid: T::TABLE_OID,
+            char_columns: self.char_columns.clone(),
             rows: Vec::new(),
             current_row: 0,
         })
@@ -4845,6 +4872,7 @@ struct SnapshotCursor {
     conn: Arc<Connection>,
     load_rows: fn(&Connection) -> Vec<Vec<Value>>,
     table_oid: Option<i64>,
+    char_columns: Vec<usize>,
     rows: Vec<Vec<Value>>,
     current_row: usize,
 }
@@ -4881,6 +4909,14 @@ impl VirtualTableCursor for SnapshotCursor {
     ) -> turso_core::types::IOResultOr<bool> {
         self.current_row = 0;
         self.rows = (self.load_rows)(&self.conn);
+        for row in &mut self.rows {
+            for &column in &self.char_columns {
+                if let Some(Value::Text(text)) = row.get(column) {
+                    row[column] =
+                        Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+                }
+            }
+        }
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
 }
@@ -6587,7 +6623,7 @@ mod tests {
         // Query pg_class for table details
         let mut stmt = conn
             .prepare(
-                "SELECT oid, relname, relkind, relnatts
+                "SELECT oid, relname, relkind::text, relnatts
              FROM pg_class
              WHERE relname = 'test_table'",
             )

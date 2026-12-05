@@ -5,6 +5,7 @@
 
 mod boolean;
 mod bpchar;
+mod byte_char;
 mod bytea;
 mod bytea_functions;
 mod datetime;
@@ -31,6 +32,7 @@ mod varchar;
 mod vector;
 
 pub use bpchar::BpChar;
+pub(crate) use byte_char::{char_from_int4, char_input, char_text, char_to_int4};
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub(crate) use datetime::{
     date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
@@ -72,7 +74,7 @@ use crate::error::sqlstate_error;
 use crate::session::relation_lookup_namespaces;
 use std::sync::Arc;
 use turso_core::schema::{RelationKind, SchemaBuilder};
-use turso_core::types::{TextInput, Type};
+use turso_core::types::{Order, TextInput, Type};
 use turso_core::{Connection, Result};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_SYNTAX_ERROR,
@@ -265,9 +267,10 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as interval or time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 29] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 35] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", Support::Registered(&boolean::Boolean), InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", Support::Registered(&bytea::Bytea), InformationSchemaFacts::None),
+    (18, "char", "Z", false, 1, true, "c", "p", 1002, ",", Support::Registered(&byte_char::ByteChar), InformationSchemaFacts::None),
     (19, "name", "S", false, 64, false, "c", "p", 1003, ",", Support::Registered(&name::Name), InformationSchemaFacts::None),
     (20, "int8", "N", false, 8, true, "d", "p", 1016, ",", Support::Registered(&IntegerType::Int8), InformationSchemaFacts::Integer { precision: 64 }),
     (21, "int2", "N", false, 2, true, "s", "p", 1005, ",", Support::Registered(&IntegerType::Int2), InformationSchemaFacts::Integer { precision: 16 }),
@@ -297,10 +300,15 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 29] = built_in_types! {
     (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", Support::Registered(&NumericType), InformationSchemaFacts::Numeric),
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", Support::Registered(&oid_alias::OidAlias::RegClass), InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", Support::Registered(&oid_alias::OidAlias::RegType), InformationSchemaFacts::None),
+    (2277, "anyarray", "P", false, -1, false, "d", "x", 0, ",", Support::Pseudo(FormatName::Plain("anyarray")), InformationSchemaFacts::None),
     (2278, "void", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("void")), InformationSchemaFacts::None),
+    (2283, "anyelement", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("anyelement")), InformationSchemaFacts::None),
     (2776, "anynonarray", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("anynonarray")), InformationSchemaFacts::None),
     (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", Support::Registered(&uuid::Uuid), InformationSchemaFacts::None),
     (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", Support::Registered(&json::Jsonb), InformationSchemaFacts::None),
+    (5077, "anycompatible", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("anycompatible")), InformationSchemaFacts::None),
+    (5078, "anycompatiblearray", "P", false, -1, false, "d", "x", 0, ",", Support::Pseudo(FormatName::Plain("anycompatiblearray")), InformationSchemaFacts::None),
+    (5079, "anycompatiblenonarray", "P", false, 4, true, "i", "p", 0, ",", Support::Pseudo(FormatName::Plain("anycompatiblenonarray")), InformationSchemaFacts::None),
 };
 
 impl BuiltInType {
@@ -315,9 +323,7 @@ impl BuiltInType {
 }
 
 /// FIXME(pg-catalog): These types have no row in `BUILT_IN_TYPES`, because tursopg does not have them, but `format_type` prints their names: an oid can reach it as a number. An entry goes away when its type gets a row.
-const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 3] = [
-    // FIXME(pg-catalog): "char" is not a type that tursopg has.
-    (18, FormatName::Plain("\"char\"")),
+const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 2] = [
     // FIXME(pg-catalog): time is refused as the type of a column.
     (1083, FormatName::Plain("time without time zone")),
     // FIXME(pg-catalog): interval is refused as the type of a column.
@@ -466,6 +472,16 @@ pub(crate) fn type_modifier_input(oid: i64) -> Option<&'static str> {
     turso_pg_catalog::PgProc::by_oid(row.typmodin).map(|function| function.proname)
 }
 
+/// Whether an array of the type with the pg_type oid `oid` can hold its
+/// elements: they compare by their stored form, so a type with an order of
+/// its own, such as numeric or bpchar, has no array.
+pub(crate) fn has_array_form(oid: i64) -> bool {
+    built_in_type(oid).is_some_and(|ty| {
+        matches!(&ty.support, Support::Registered(registered)
+            if !matches!(registered.order(), Order::Own(_)))
+    })
+}
+
 /// Whether the type written `name` takes no modifier: its `typmodin` in
 /// `pg_type` is 0, so a modifier after its name is a syntax error. An array
 /// such as `text[]` is the row `_text`. False for a name that `pg_type` does
@@ -491,7 +507,7 @@ fn only_postgres_has_type(typname: &str) -> bool {
 }
 
 /// FIXME(pg-catalog): These are the types of `pg_catalog` in PostgreSQL 18 that have no row in `BUILT_IN_TYPES`, so that a name of one is refused as not supported and not as a type that does not exist. A name leaves this list when its type gets a row.
-const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
+const TYPES_ONLY_POSTGRES_HAS: [&str; 76] = [
     "time",
     "timetz",
     "point",
@@ -529,7 +545,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
     "xid8",
     "bit",
     "varbit",
-    "char",
     "pg_node_tree",
     "pg_ndistinct",
     "pg_dependencies",
@@ -548,12 +563,10 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
     "record",
     "cstring",
     "any",
-    "anyarray",
     "void",
     "trigger",
     "language_handler",
     "internal",
-    "anyelement",
     "_record",
     "anynonarray",
     "fdw_handler",
@@ -563,9 +576,6 @@ const TYPES_ONLY_POSTGRES_HAS: [&str; 82] = [
     "event_trigger",
     "anymultirange",
     "anycompatiblemultirange",
-    "anycompatible",
-    "anycompatiblearray",
-    "anycompatiblenonarray",
     "anycompatiblerange",
     "unknown",
     "int4range",

@@ -142,8 +142,8 @@ pub(crate) fn choose_function(
     if name == "numeric" && args.len() == 2 {
         return Ok(cast_result("numeric"));
     }
-    if args.iter().any(is_bpchar) {
-        if let Some(choice) = cast_bpchar_to_text(&name, &args) {
+    if args.iter().any(|arg| casts_to_text(arg).is_some()) {
+        if let Some(choice) = cast_to_text(&name, &args) {
             return Ok(choice);
         }
     }
@@ -164,7 +164,10 @@ pub(crate) fn choose_function(
                 &name
             };
             refuse_untyped_next_to_enum(what, &args[..args.len().min(2)], false)?;
-            FunctionChoice::LeftToTheEngine
+            match untyped_array_of_the_value(&name, &args) {
+                Some(choice) => choice,
+                None => FunctionChoice::LeftToTheEngine,
+            }
         }
         "to_char" if args.first().and_then(registered_time_type).is_some() => {
             FunctionChoice::Chosen(ChosenFunction {
@@ -196,6 +199,32 @@ pub(crate) fn choose_function(
     })
 }
 
+/// The choice of `value = ANY('{...}')` and `value <> ALL('{...}')`, which the
+/// translator writes as a call of `array_contains(array, value)`: the string
+/// literal is the array of the type of the value, as PostgreSQL reads an
+/// operand of unknown type next to the element type of an `ANY`.
+fn untyped_array_of_the_value(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+    let [OperandType::StringLiteral(_), OperandType::Registered(element)] = args else {
+        return None;
+    };
+    if name != "array_contains"
+        || element.array_dimensions != 0
+        || !pg_type_oid(&element.name).is_some_and(crate::pg_type::has_array_form)
+    {
+        return None;
+    }
+    let array = ast::Type {
+        name: element.name.clone(),
+        size: element.size.clone(),
+        array_dimensions: 1,
+    };
+    Some(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: vec![Some(array), None],
+        cast_result: None,
+    }))
+}
+
 /// Whether the engine has a function `name` that takes `arg_count` arguments,
 /// among its built-in functions and the aggregates of the percentile
 /// extension.
@@ -214,17 +243,19 @@ fn engine_has_function(name: &str, arg_count: usize) -> bool {
         || PERCENTILE_EXTENSION.contains(&name)
 }
 
-/// Casts each bpchar argument to text that a function of PostgreSQL takes as
-/// text, as the implicit cast of bpchar to text does, which drops the spaces at
-/// the end. A function that takes the bpchar itself (`octet_length`, `min`,
-/// `max`) or an argument of any type (`concat`, `format`, `to_json`) gets it as
-/// it is, with its spaces.
-fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+/// Casts each bpchar and each `"char"` argument to text that a function of
+/// PostgreSQL takes as text, as the implicit cast to text does. For a bpchar it
+/// drops the spaces at the end. A function that takes the type itself
+/// (`octet_length`, `min`, `max`) or an argument of any type (`concat`,
+/// `format`, `to_json`) gets it as it is.
+fn cast_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
     let cast_args: Vec<Option<ast::Type>> = args
         .iter()
         .enumerate()
         .map(|(index, arg)| {
-            (is_bpchar(arg) && takes_text_at(name, args.len(), index)).then(|| type_named("text"))
+            casts_to_text(arg)
+                .filter(|&oid| takes_text_at(name, args.len(), index, oid))
+                .map(|_| type_named("text"))
         })
         .collect();
     if cast_args.iter().all(Option::is_none) {
@@ -239,12 +270,11 @@ fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoic
 
 /// FIXME(pg-catalog): `length`, `char_length` and `character_length` of a bpchar are `bpcharlen`, which counts the characters without the spaces at the end. This takes it for the length of the text that the cast gives, because the functions of pg_proc are not run under their oids yet. The function of the row replaces the exception.
 /// Whether PostgreSQL has a function `name` of `arg_count` arguments that
-/// takes text at `index` and no bpchar there. `length`, `char_length` and
+/// takes text at `index` and no type `own` there. `length`, `char_length` and
 /// `character_length` have a row for bpchar, but it counts the characters
 /// without the spaces at the end, as the length of the text does.
-fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
+fn takes_text_at(name: &str, arg_count: usize, index: usize, own: turso_pg_catalog::Oid) -> bool {
     const TEXT: turso_pg_catalog::Oid = 25;
-    const BPCHAR: turso_pg_catalog::Oid = 1042;
     if matches!(name, "length" | "char_length" | "character_length") {
         return true;
     }
@@ -255,12 +285,21 @@ fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
                 && row.proargtypes.get(index) == Some(&ty)
         })
     };
-    takes(TEXT) && !takes(BPCHAR)
+    takes(TEXT) && !takes(own)
 }
 
-fn is_bpchar(arg: &OperandType) -> bool {
-    matches!(arg, OperandType::Registered(ty)
-        if ty.array_dimensions == 0 && ty.name.eq_ignore_ascii_case("bpchar"))
+/// The `oid` of the registered type of `arg` when its implicit cast to text
+/// converts the value (see `converts_to_text`).
+fn casts_to_text(arg: &OperandType) -> Option<turso_pg_catalog::Oid> {
+    let OperandType::Registered(ty) = arg else {
+        return None;
+    };
+    if ty.array_dimensions > 0 {
+        return None;
+    }
+    pg_type_oid(&ty.name)
+        .filter(|&oid| crate::casts::converts_to_text(oid))
+        .and_then(|oid| turso_pg_catalog::Oid::try_from(oid).ok())
 }
 
 fn is_numeric(arg: &OperandType) -> bool {
@@ -548,7 +587,12 @@ fn common_type_choice(name: &str, args: Vec<OperandType>) -> Result<FunctionChoi
     };
     let casts_to_common = |arg: &OperandType| match common {
         "float4" | "float8" => matches!(registered_number(arg), Some("numeric")),
-        _ => crate::operators::is_string_operand(arg),
+        _ => {
+            matches!(arg, OperandType::StringLiteral(_))
+                || crate::operators::is_string_operand(arg)
+                || matches!(arg, OperandType::Registered(ty)
+                    if ty.array_dimensions == 0 && !ty.name.eq_ignore_ascii_case(common))
+        }
     };
     Ok(FunctionChoice::Chosen(ChosenFunction {
         function: None,

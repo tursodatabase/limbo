@@ -1594,6 +1594,7 @@ fn prepare_values_plan(
     // The values of a column are one result, so they have one type.
     // An INSERT converts each row to its target column, so its rows may differ in type.
     if !is_insert_source {
+        crate::translate::collate::cast_values_columns(&mut values, &table_references, resolver)?;
         let context =
             crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
         for column in 0..len {

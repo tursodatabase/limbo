@@ -511,6 +511,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "numeric" => Numeric,
         "varchar" => Varchar,
         "bpchar" => BpChar,
+        "char" => Char,
         _ => return None,
     })
 }

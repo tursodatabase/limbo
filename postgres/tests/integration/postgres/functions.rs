@@ -670,7 +670,7 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     );
     let rows = conn
         .prepare(
-            "SELECT proname, pronargs, provolatile FROM pg_proc WHERE proname IN \
+            "SELECT proname, pronargs, provolatile::text FROM pg_proc WHERE proname IN \
          ('format_type', 'pg_get_constraintdef', 'quote_ident', 'now') ORDER BY proname, pronargs",
         )
         .unwrap()
