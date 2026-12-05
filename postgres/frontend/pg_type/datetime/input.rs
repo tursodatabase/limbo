@@ -939,7 +939,7 @@ pub(super) fn parse_fraction(text: &str) -> Parsed<f64> {
     text.parse().map_err(|_| DateTimeError::BadFormat)
 }
 
-fn parse_fractional_second(text: &str) -> Parsed<i32> {
+pub(super) fn parse_fractional_second(text: &str) -> Parsed<i32> {
     Ok((parse_fraction(text)? * 1_000_000.0).round_ties_even() as i32)
 }
 

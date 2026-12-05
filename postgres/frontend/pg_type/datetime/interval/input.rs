@@ -4,9 +4,10 @@
 
 use super::super::calendar::{USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC};
 use super::super::input::{
-    parse_fields, parse_fraction, special_word, strtoi64, strtoint, DateTimeError, Field,
-    FieldType, Special,
+    parse_fields, parse_fraction, parse_fractional_second, special_word, strtoi64, strtoint,
+    DateTimeError, Field, FieldType, Special,
 };
+use super::arithmetic::{interval_out_of_range, DAYS_PER_MONTH};
 use super::Interval;
 use crate::error::sqlstate_error;
 use turso_core::{Result, Value};
@@ -18,7 +19,6 @@ use turso_pg_parser::sqlstate::{
 };
 
 const WORK_BUFFER_LEN: usize = 256;
-const DAYS_PER_MONTH: i32 = 30;
 const MONTHS_PER_YEAR: i32 = 12;
 const SQLSTATE_INTERVAL_FIELD_OVERFLOW: &str = "22015";
 
@@ -45,14 +45,6 @@ pub(super) fn interval_input(text: &str) -> Result<Value> {
         }
     };
     Ok(interval.to_value())
-}
-
-fn interval_out_of_range() -> turso_core::LimboError {
-    sqlstate_error(
-        SQLSTATE_DATETIME_FIELD_OVERFLOW,
-        "interval out of range",
-        None,
-    )
 }
 
 fn parse_error(error: DateTimeError, text: &str) -> turso_core::LimboError {
@@ -283,11 +275,6 @@ fn adjust_years(val: i64, scale: i32, itm: &mut Itm) -> bool {
         }
         None => false,
     }
-}
-
-/// `ParseFractionalSecond`.
-fn parse_fractional_second(text: &str) -> Parsed<i32> {
-    Ok((parse_fraction(text)? * 1_000_000.0).round_ties_even() as i32)
 }
 
 /// `DecodeTimeCommon` and `DecodeTimeForInterval`: the microseconds of the

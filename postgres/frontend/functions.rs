@@ -161,8 +161,8 @@ fn exec_age(context: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option
     } else {
         let today = context.statement_times().transaction;
         let micros = crate::pg_type::timestamp_from_unix(today.secs, i64::from(today.micros));
-        let midnight = micros.div_euclid(86_400_000_000) * 86_400_000_000;
-        (Some(midnight), operand(0)?)
+        let midnight = crate::pg_type::truncate_timestamp(DatetimeUnit::Day, micros)?;
+        (midnight, operand(0)?)
     };
     let (Some(first), Some(second)) = (first, second) else {
         return Ok(None);
