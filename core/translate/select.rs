@@ -66,6 +66,7 @@ pub fn translate_select(
 /// INSERT converts each row to its target column, so a bare VALUES source does
 /// not need one type for the rows of a column, whatever WITH clause it carries.
 /// `value_columns` has the column that each value of a row is written to.
+/// `scope` is the scope of the INSERT, which has its CTEs.
 pub fn translate_insert_source_select(
     select: ast::Select,
     resolver: &Resolver,
@@ -73,7 +74,7 @@ pub fn translate_insert_source_select(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     value_columns: &[Option<&Column>],
-    root: &BindScope,
+    scope: &BindScope,
 ) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
     translate_select_with_source(
         select,
@@ -82,7 +83,7 @@ pub fn translate_insert_source_select(
         query_destination,
         connection,
         Some(value_columns),
-        root,
+        scope,
     )
 }
 
