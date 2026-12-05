@@ -22,6 +22,8 @@ ALTER TABLE [schema-name.]table-name ALTER COLUMN column-name TO column-def;
 
 `ALTER TABLE` modifies the structure of an existing table without requiring you to recreate the table and copy its data. Turso supports five forms of ALTER TABLE: renaming the table, renaming a column, adding a new column, dropping an existing column, and replacing a column's definition. `ALTER COLUMN` is a Turso extension that SQLite does not have.
 
+When an `ALTER TABLE` statement fails, the schema does not change. This is also true inside a transaction: the transaction continues with the schema from before the statement.
+
 ### Parameters
 
 | Parameter | Description |

@@ -2802,6 +2802,20 @@ impl ProgramBuilder {
             .insns
             .iter()
             .any(|insn| matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. }));
+        // ALTER TABLE loads the whole schema again with a ParseSchema that has
+        // no WHERE clause. The load fails when a view does not build, for
+        // example a view whose USING column ALTER COLUMN renamed.
+        let may_fail_after_schema_change = self.insns.iter().any(|insn| {
+            matches!(
+                insn,
+                Insn::TestViews { .. }
+                    | Insn::DropColumn { .. }
+                    | Insn::ParseSchema {
+                        where_clause: None,
+                        ..
+                    }
+            )
+        });
 
         // Mirrors SQLite's: usesStmtJournal = isMultiWrite && mayAbort
         // Statement journals are only needed when a statement writes multiple rows AND could
@@ -2844,6 +2858,7 @@ impl ProgramBuilder {
             write_databases: self.write_databases,
             read_databases: self.read_databases,
             destroys_btree,
+            may_fail_after_schema_change,
         };
         Ok(prepared)
     }

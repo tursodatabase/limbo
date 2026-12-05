@@ -1104,6 +1104,14 @@ impl CallerRegisters {
     }
 }
 
+/// The in-memory schemas of a connection when a statement started; see
+/// `ProgramState::schemas_when_stmt_started`.
+pub(crate) struct StatementSchemas {
+    main: Arc<crate::schema::Schema>,
+    temp: Option<Arc<crate::schema::Schema>>,
+    staged: FxHashMap<usize, Arc<crate::schema::Schema>>,
+}
+
 pub struct ProgramState {
     /// Instructions left before the next interrupt/progress check of
     /// normal_step; reloaded with `check_interval` each time it reaches zero.
@@ -1269,6 +1277,15 @@ pub struct ProgramState {
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
     /// is reset to this value.
     fk_deferred_violations_when_stmt_started: AtomicIsize,
+    /// The in-memory schemas (main, temp, attached) when a statement that
+    /// can fail after it changed them started inside an explicit transaction
+    /// (`PreparedProgram::may_fail_after_schema_change`), for example an
+    /// ALTER TABLE that breaks a view. The rollback of the statement puts them back, as
+    /// SQLite resets the schema when such a statement fails
+    /// (sqlite3VdbeHalt). Without this, the schema keeps the new schema
+    /// cookie while the database header has the old one again, and every
+    /// later statement of the connection fails with "Database schema changed".
+    pub(crate) schemas_when_stmt_started: Option<StatementSchemas>,
     /// Number of immediate foreign key violations that occurred during the active statement. If nonzero,
     /// the statement subtransactionwill roll back.
     fk_immediate_violations_during_stmt: AtomicIsize,
@@ -1395,6 +1412,7 @@ impl ProgramState {
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
+            schemas_when_stmt_started: None,
             fk_immediate_violations_during_stmt: AtomicIsize::new(0),
             fk_immediate_violation: None,
             rowsets: FxHashMap::default(),
@@ -1616,6 +1634,7 @@ impl ProgramState {
         *self.fk_immediate_violations_during_stmt.get_mut() = 0;
         self.fk_immediate_violation = None;
         *self.fk_deferred_violations_when_stmt_started.get_mut() = 0;
+        self.schemas_when_stmt_started = None;
         if !self.rowsets.is_empty() {
             self.rowsets.clear();
         }
@@ -2013,6 +2032,7 @@ impl ProgramState {
                 "write statement kept changes that never reached its materialized views"
             );
         }
+        let schemas_when_stmt_started = self.schemas_when_stmt_started.take();
         // If begin_statement was never called, no savepoint/FK cleanup needed.
         if !self.has_stmt_transaction {
             return Ok(());
@@ -2110,6 +2130,11 @@ impl ProgramState {
                 } else {
                     None
                 };
+
+                if let Some(schemas) = schemas_when_stmt_started {
+                    connection.restore_schema_snapshot(schemas.main, schemas.temp, schemas.staged);
+                    connection.forget_cached_schema_cookies(pager);
+                }
 
                 // Always restore FK violation counters on statement rollback,
                 // regardless of whether a pager savepoint was opened.
@@ -2362,6 +2387,14 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     pub destroys_btree: bool,
+    /// Whether the program has an opcode that can fail after the statement
+    /// changed the in-memory schema: `Insn::TestViews`, `Insn::DropColumn`
+    /// or an `Insn::ParseSchema` that loads the whole schema again, as ALTER
+    /// TABLE has. Only such a statement
+    /// keeps a copy of the schemas from before it (see
+    /// `ProgramState::schemas_when_stmt_started`), because the copy makes the
+    /// next change of the schema copy the whole schema.
+    pub may_fail_after_schema_change: bool,
 }
 
 #[derive(Clone)]

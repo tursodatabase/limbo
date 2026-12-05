@@ -1,3 +1,4 @@
+use crate::common::TempDatabase;
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::alter_table::rewrite_select_table_refs;
@@ -141,4 +142,108 @@ fn test_rewrite_trigger_cmd_table_refs_expr_subquery_branch() {
         Some("temp")
     );
     assert_eq!(tbl_name.name.as_str(), "new");
+}
+
+/// An ALTER TABLE that breaks a view fails after it loaded the schema again.
+/// Inside a transaction only the statement rolls back, so the connection
+/// must go back to the schema from before the statement. Each case is an
+/// ALTER TABLE statement, the view that it breaks and the error.
+#[turso_macros::test(mvcc)]
+fn failed_alter_in_transaction_keeps_the_schema_from_before_it(tmp_db: TempDatabase) {
+    let cases = [
+        (
+            "ALTER TABLE t RENAME COLUMN a TO z",
+            "CREATE VIEW v AS SELECT a FROM t, u",
+            "error in view v after rename: ambiguous column name: z",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN a TO z",
+            "CREATE VIEW v AS SELECT 1 FROM t JOIN t AS t2 USING (a)",
+            "cannot join using column a - column not present in both tables",
+        ),
+        (
+            "ALTER TABLE t RENAME TO w",
+            "CREATE VIEW v AS SELECT x.a FROM t x WHERE a IN t",
+            "error in view v after rename: no such table: main.t",
+        ),
+        (
+            "ALTER TABLE t DROP COLUMN b",
+            "CREATE VIEW v AS SELECT b FROM t",
+            "cannot drop column \"b\": referenced in VIEW v",
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN a TO z",
+            "CREATE VIEW v AS SELECT 1 FROM t JOIN t AS t2 USING (a)",
+            "cannot join using column a - column not present in both tables",
+        ),
+    ];
+    let transactions = [("BEGIN", "COMMIT"), ("SAVEPOINT s", "RELEASE s")];
+    for (alter, view, error) in cases {
+        for (begin, end) in transactions {
+            let db = TempDatabase::builder()
+                .with_mvcc(tmp_db.enable_mvcc)
+                .build();
+            let conn = db.connect_limbo();
+            for sql in [
+                "CREATE TABLE t (a, b)",
+                "CREATE TABLE u (z)",
+                view,
+                "INSERT INTO t VALUES (1, 2)",
+                begin,
+            ] {
+                conn.execute(sql)
+                    .unwrap_or_else(|e| panic!("{sql} failed: {e}"));
+            }
+            let err = conn.execute(alter).unwrap_err();
+            assert!(
+                err.to_string().contains(error),
+                "{begin}; {alter}: wrong error: {err}"
+            );
+            let run = |sql: &str| {
+                let rows = crate::common::limbo_exec_rows_fallible(&db, &conn, sql)
+                    .map_err(|e| e.to_string());
+                format!("{rows:?}")
+            };
+            let schema_sql =
+                "SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE '__turso%' ORDER BY name";
+            let expected_schema = format!(
+                "{:?}",
+                Ok::<_, String>(vec![
+                    vec![
+                        rusqlite::types::Value::Text("t".into()),
+                        rusqlite::types::Value::Text("CREATE TABLE t (a, b)".into()),
+                    ],
+                    vec![
+                        rusqlite::types::Value::Text("u".into()),
+                        rusqlite::types::Value::Text("CREATE TABLE u (z)".into()),
+                    ],
+                    vec![
+                        rusqlite::types::Value::Text("v".into()),
+                        rusqlite::types::Value::Text(view.into()),
+                    ],
+                ])
+            );
+            let rows = |values: &[(i64, i64)]| {
+                format!(
+                    "{:?}",
+                    Ok::<_, String>(
+                        values
+                            .iter()
+                            .map(|(a, b)| vec![
+                                rusqlite::types::Value::Integer(*a),
+                                rusqlite::types::Value::Integer(*b),
+                            ])
+                            .collect::<Vec<_>>()
+                    )
+                )
+            };
+            let context = format!("{begin}; {alter}");
+            assert_eq!(run(schema_sql), expected_schema, "{context}");
+            assert_eq!(run("SELECT * FROM t"), rows(&[(1, 2)]), "{context}");
+            assert_eq!(run("INSERT INTO t VALUES (3, 4)"), "Ok([])", "{context}");
+            assert_eq!(run(end), "Ok([])", "{context}");
+            assert_eq!(run("SELECT * FROM t"), rows(&[(1, 2), (3, 4)]), "{context}");
+            assert_eq!(run(schema_sql), expected_schema, "{context}");
+        }
+    }
 }
