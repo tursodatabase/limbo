@@ -16628,9 +16628,8 @@ fn test_views(conn: &Arc<Connection>, db: usize) -> Result<()> {
                 .collect()
         });
         for (name, sql) in views {
-            crate::translate::alter_rename::bind_select(conn, &sql).map_err(|e| {
-                LimboError::ParseError(format!("error in view {name} after rename: {e}"))
-            })?;
+            crate::translate::alter_rename::bind_select(conn, &sql)
+                .map_err(|e| conn.dialect().view_broken_by_rename(&name, e))?;
         }
     }
     Ok(())

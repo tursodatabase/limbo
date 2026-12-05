@@ -137,6 +137,21 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn view_broken_by_rename(&self, view: &str, error: LimboError) -> LimboError {
+        // FIXME(pg-catalog): PostgreSQL binds a view when it creates it and
+        // stores the bound query, so a rename never breaks a view there: after
+        // RENAME COLUMN a TO z, pg_get_viewdef of `SELECT * FROM t` is
+        // `SELECT z AS a, b FROM t`, and a view that reads `a` from it still
+        // works. Turso binds the text of each view again after the rename, so
+        // the rename fails where PostgreSQL succeeds. To bind the view at
+        // CREATE VIEW and store its result columns would replace this error.
+        sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("a rename that changes what view \"{view}\" reads is not supported"),
+            Some(error.to_string()),
+        )
+    }
+
     fn table_sql_as_sqlite(&self, sql: &str) -> Result<String> {
         // FIXME(pg-catalog): PostgreSQL keeps CHECK constraints and defaults
         // as expression trees in pg_constraint and pg_attrdef, so a rename

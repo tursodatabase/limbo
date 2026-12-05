@@ -104,6 +104,12 @@ A column rename fails if:
 
 These checks also apply to `RENAME TO`.
 
+In the PostgreSQL frontend, a rename after which a view does not compile fails
+with SQLSTATE `0A000` (feature not supported). PostgreSQL binds a view when it
+creates the view, so a rename never breaks a view there. For example, a view
+that reads the column `a` from a `SELECT *` view continues to work after
+`RENAME COLUMN a TO z` in PostgreSQL.
+
 ### Example
 
 ```sql

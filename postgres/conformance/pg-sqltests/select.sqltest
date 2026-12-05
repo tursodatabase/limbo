@@ -1317,6 +1317,27 @@ expect {
     10
 }
 
+# PostgreSQL binds a view when it creates it, so after the rename the star
+# view still gives the column `a` (`SELECT z AS a, b`), and a view that reads
+# `a` from it still works. Turso binds the text of each view again after the
+# rename, finds no column `a`, and refuses the rename with 0A000.
+@compat-gap "syntax:create-view"
+test view-of-a-star-view-reads-the-old-column-name-after-column-rename {
+    CREATE TABLE star_source (a int, b int);
+    INSERT INTO star_source VALUES (1, 10);
+    CREATE VIEW star_source_view AS SELECT * FROM star_source;
+    CREATE VIEW star_source_reader AS SELECT a FROM star_source_view;
+    ALTER TABLE star_source RENAME COLUMN a TO z;
+    SELECT a FROM star_source_reader;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a rename that changes what view "star_source_reader" reads is not supported
+}
+
 # A rename of a column that a `SELECT *` or `SELECT t.*` view reads succeeds,
 # and the view continues to give the row.
 test star-view-reads-the-row-after-column-rename {

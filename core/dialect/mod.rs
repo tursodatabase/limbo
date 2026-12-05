@@ -188,6 +188,13 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// The error of ALTER TABLE RENAME when the view `view` does not compile
+    /// after the rename. `error` is the error of the view. SQLite gives
+    /// `error in view v after rename: <error>` (renameTestSchema).
+    fn view_broken_by_rename(&self, view: &str, error: LimboError) -> LimboError {
+        LimboError::ParseError(format!("error in view {view} after rename: {error}"))
+    }
+
     /// The SQLite text of the stored table row `sql`, which
     /// [`Dialect::parse_table_sql_ast`] reads too. ALTER TABLE RENAME edits
     /// the names in this text. The default is for a dialect that stores
