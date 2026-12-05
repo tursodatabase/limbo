@@ -13867,100 +13867,48 @@ pub fn op_create_btree(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_index_method_create(
+/// Runs IndexMethodCreate, IndexMethodDestroy and IndexMethodOptimize: checks
+/// that the database can be written, opens the index method cursor if it is
+/// not open, and calls the method of the cursor that the opcode names.
+pub fn op_index_method_run(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(IndexMethodCreate { db, cursor_id }, insn);
-    op_index_method_run(
-        program,
-        state,
-        connection,
-        *db,
-        *cursor_id,
-        "IndexMethodCreate",
-        |cursor, context| cursor.create(context),
-    )
-}
-
-pub fn op_index_method_destroy(
-    program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(IndexMethodDestroy { db, cursor_id }, insn);
-    op_index_method_run(
-        program,
-        state,
-        connection,
-        *db,
-        *cursor_id,
-        "IndexMethodDestroy",
-        |cursor, context| cursor.destroy(context),
-    )
-}
-
-pub fn op_index_method_optimize(
-    program: &Program,
-    state: &mut ProgramState,
-    insn: &Insn,
-    connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
-) -> InsnResult {
-    load_insn!(IndexMethodOptimize { db, cursor_id }, insn);
-    op_index_method_run(
-        program,
-        state,
-        connection,
-        *db,
-        *cursor_id,
-        "IndexMethodOptimize",
-        |cursor, context| cursor.optimize(context),
-    )
-}
-
-/// The body of IndexMethodCreate, IndexMethodDestroy and IndexMethodOptimize:
-/// checks that the database can be written, opens the index method cursor if
-/// it is not open, and runs `run` on it.
-fn op_index_method_run(
-    program: &Program,
-    state: &mut ProgramState,
-    connection: &Arc<Connection>,
-    db: usize,
-    cursor_id: usize,
-    opcode: &str,
-    run: impl FnOnce(
-        &mut dyn crate::index_method::IndexMethodCursor,
-        &crate::index_method::IndexMethodContext,
-    ) -> IOResultOr<()>,
-) -> InsnResult {
-    if connection.is_readonly(db) {
+    let (Insn::IndexMethodCreate { db, cursor_id }
+    | Insn::IndexMethodDestroy { db, cursor_id }
+    | Insn::IndexMethodOptimize { db, cursor_id }) = insn
+    else {
+        unreachable!("op_index_method_run called for {insn:?}");
+    };
+    if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    let Some((_, CursorType::IndexMethod(module))) = program.cursor_ref.get(cursor_id) else {
-        unreachable!("{opcode} emitted against a non-index-method cursor {cursor_id}");
+    let (_, CursorType::IndexMethod(module)) = &program.cursor_ref[*cursor_id] else {
+        unreachable!("{insn:?} emitted against a non-index-method cursor {cursor_id}");
     };
-    if connection.mv_store_for_db(db).is_some() {
+    if connection.mv_store_for_db(*db).is_some() {
         crate::index_method::ensure_mvcc_support(&module.definition(), true)?;
     }
     // Build the context before installing the cursor: a context error must
     // not leave a cursor in the slot with no context, a state the statement
     // outcome helpers cannot deliver hooks to.
-    let context = ensure_index_method_context(connection, state, cursor_id, db, module.as_ref())?;
-    if state.cursors[cursor_id].is_none() {
+    let context = ensure_index_method_context(connection, state, *cursor_id, *db, module.as_ref())?;
+    if state.cursors[*cursor_id].is_none() {
         let cursor = module.init()?;
-        state.cursors[cursor_id] = Some(Cursor::IndexMethod(cursor));
+        state.cursors[*cursor_id] = Some(Cursor::IndexMethod(cursor));
     }
-    let cursor = state.cursors[cursor_id]
+    let cursor = state.cursors[*cursor_id]
         .as_mut()
         .expect("cursor should exist")
         .as_index_method_mut();
-    return_if_io!(state, run(cursor, &context));
+    match insn {
+        Insn::IndexMethodCreate { .. } => return_if_io!(state, cursor.create(&context)),
+        Insn::IndexMethodDestroy { .. } => return_if_io!(state, cursor.destroy(&context)),
+        _ => return_if_io!(state, cursor.optimize(&context)),
+    }
 
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
