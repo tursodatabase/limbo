@@ -1288,10 +1288,9 @@ pub fn parse_limit(
     // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
     // subquery in them can read the CTEs of the query.
     let scope = BindScope {
-        ctes: scope.ctes,
         clause: SubqueryOrigin::SelectLimitOffset,
         query: scope.query,
-        ..BindScope::default()
+        ..scope.root()
     };
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
         bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;

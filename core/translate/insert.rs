@@ -261,6 +261,7 @@ pub fn translate_insert(
     overriding_system_value: bool,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<()> {
     let opts = ProgramBuilderOpts::new(1, 30, 5);
     program.extend(&opts);
@@ -273,6 +274,12 @@ pub fn translate_insert(
         .clone()
         .map(|with| CteScope::new(with, None, &[], program))
         .transpose()?;
+    // The SELECT source starts from `root`, as it has the CTEs of INSERT
+    // in its own WITH clause.
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..*root
+    };
     if let Some(insert_with) = with {
         if let InsertBody::Select(select, _) = &mut body {
             match &mut select.with {
@@ -339,7 +346,8 @@ pub fn translate_insert(
             columns,
             body,
             returning,
-            cte_scope.as_ref(),
+            &scope,
+            root,
             on_conflict,
             connection,
         )?;
@@ -364,7 +372,7 @@ pub fn translate_insert(
         program,
         connection,
         resolver,
-        cte_scope.as_ref(),
+        &scope,
         &table,
         &columns,
         &mut body,
@@ -402,7 +410,7 @@ pub fn translate_insert(
         table_name.as_str(),
         namespace,
         &mut returning,
-        cte_scope.as_ref(),
+        &scope,
         connection,
     )?;
     let reads_columns = updates_on_conflict
@@ -519,7 +527,7 @@ pub fn translate_insert(
             connection,
             &mut table_references,
             tbl_name.alias.as_ref().map(|alias| alias.as_str()),
-            cte_scope.as_ref(),
+            &scope,
             sets,
             where_clause.as_deref_mut(),
             returning_as_written.clone(),
@@ -582,6 +590,7 @@ pub fn translate_insert(
         &columns,
         &table_references,
         namespace,
+        root,
     )?;
     let has_upsert = !upsert_actions.is_empty();
 
@@ -2255,7 +2264,7 @@ fn bind_insert(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     resolver: &Resolver,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     table: &Table,
     columns: &[ast::Name],
     body: &mut InsertBody,
@@ -2323,12 +2332,7 @@ fn bind_insert(
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(
-                                    expr,
-                                    Some(&mut no_tables),
-                                    &BindScope::default(),
-                                    resolver,
-                                )?;
+                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2350,7 +2354,7 @@ fn bind_insert(
                 program,
                 connection,
                 resolver,
-                ctes,
+                scope,
                 namespace,
                 table,
                 alias,
@@ -2395,6 +2399,7 @@ fn init_source_emission<'a>(
     columns: &[ast::Name],
     table_references: &TableReferences,
     namespace: NamespaceRef,
+    root: &BindScope,
 ) -> Result<()> {
     // Check if INSERT triggers exist - if so, we need to use ephemeral table for VALUES with more than one row
     let has_insert_triggers = has_triggers_including_temp(
@@ -2448,6 +2453,7 @@ fn init_source_emission<'a>(
                     resolver,
                     connection,
                     &value_columns,
+                    root,
                 )?;
                 ctx.value_sources = value_sources;
                 let cursor_id = program.alloc_cursor_id_keyed(
@@ -3528,7 +3534,8 @@ fn translate_virtual_table_insert(
     columns: Vec<ast::Name>,
     mut body: InsertBody,
     mut returning: Vec<ResultColumn>,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
+    root: &BindScope,
     on_conflict: Option<ResolveType>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
@@ -3563,7 +3570,7 @@ fn translate_virtual_table_insert(
         program,
         connection,
         resolver,
-        ctes,
+        scope,
         &table,
         &columns,
         &mut body,
@@ -3578,7 +3585,7 @@ fn translate_virtual_table_insert(
         table_name,
         namespace,
         &mut returning,
-        ctes,
+        scope,
         connection,
     )?;
     let reads_columns = roles::reads_columns_of(
@@ -3621,8 +3628,15 @@ fn translate_virtual_table_insert(
         let InsertBody::Select(select, _) = body else {
             unreachable!("only a SELECT or VALUES body inserts multiple rows");
         };
-        let (yield_reg, num_values, _) =
-            emit_insert_select_coroutine(program, select, halt_label, resolver, connection, &[])?;
+        let (yield_reg, num_values, _) = emit_insert_select_coroutine(
+            program,
+            select,
+            halt_label,
+            resolver,
+            connection,
+            &[],
+            root,
+        )?;
         // As in SQLite, the rows are copied into a temporary table first when
         // the SELECT reads the virtual table that the INSERT writes to.
         let temp_table_ctx = if program.is_table_open(&table) {
@@ -3795,7 +3809,7 @@ fn plan_insert_returning(
     table_name: &str,
     namespace: NamespaceRef,
     returning: &mut [ResultColumn],
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     connection: &Arc<Connection>,
 ) -> Result<(
     TableReferences,
@@ -3828,7 +3842,7 @@ fn plan_insert_returning(
         connection,
         &mut table_references,
         returning,
-        ctes,
+        scope,
     )?;
     Ok((table_references, result_columns, returning_subqueries))
 }
@@ -3841,7 +3855,7 @@ pub(crate) fn plan_returning(
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
     returning: &mut [ResultColumn],
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
 ) -> Result<(Vec<ResultSetColumn>, Vec<NonFromClauseSubquery>)> {
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
@@ -3851,10 +3865,7 @@ pub(crate) fn plan_returning(
         &mut returning_subqueries,
         table_references,
         returning,
-        &BindScope {
-            ctes,
-            ..BindScope::default()
-        },
+        scope,
         resolver,
         connection,
     )?;
@@ -3912,6 +3923,7 @@ fn emit_insert_select_coroutine(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     value_columns: &[Option<&Column>],
+    root: &BindScope,
 ) -> Result<(usize, usize, Vec<crate::dialect::CastSource>)> {
     let yield_reg = program.alloc_register();
     let jump_on_definition_label = program.allocate_label();
@@ -3935,6 +3947,7 @@ fn emit_insert_select_coroutine(
             query_destination,
             connection,
             value_columns,
+            root,
         )
     })?;
 

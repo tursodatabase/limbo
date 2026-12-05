@@ -48,6 +48,7 @@ pub fn translate_select(
     program: &mut ProgramBuilder,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<usize> {
     let (num_result_cols, _) = translate_select_with_source(
         select,
@@ -56,6 +57,7 @@ pub fn translate_select(
         query_destination,
         connection,
         None,
+        root,
     )?;
     Ok(num_result_cols)
 }
@@ -71,6 +73,7 @@ pub fn translate_insert_source_select(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     value_columns: &[Option<&Column>],
+    root: &BindScope,
 ) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
     translate_select_with_source(
         select,
@@ -79,6 +82,7 @@ pub fn translate_insert_source_select(
         query_destination,
         connection,
         Some(value_columns),
+        root,
     )
 }
 
@@ -90,6 +94,7 @@ fn translate_select_with_source(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     insert_value_columns: Option<&[Option<&Column>]>,
+    start: &BindScope,
 ) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
     let mut plan = bind_select_plan_from_arms(
         select.body.select,
@@ -100,7 +105,7 @@ fn translate_select_with_source(
         resolver,
         program,
         &[],
-        None,
+        start,
         query_destination,
         connection,
         insert_value_columns.is_some(),
@@ -291,7 +296,7 @@ pub fn prepare_select_plan(
         resolver,
         program,
         &[],
-        None,
+        &BindScope::default(),
         query_destination,
         connection,
     )?;
@@ -299,9 +304,10 @@ pub fn prepare_select_plan(
     Ok(plan)
 }
 
-/// Binds `select`, which is in a query that plans it. `enclosing` is the
-/// scope of the clause that contains `select`, or `None` for a view, which
-/// cannot name anything outside itself. The subqueries in `select` are planned
+/// Binds `select`, which is in a query that plans it. `start` is the scope
+/// that the query starts from: [BindScope::nested] of the clause that
+/// contains `select`, or the root scope of a statement. A view starts from
+/// [BindScope::default], as it cannot name anything outside itself. The subqueries in `select` are planned
 /// when the query that contains it is planned, so that a subquery in a clause
 /// that the planner drops is not planned.
 pub(crate) fn bind_select_plan(
@@ -309,7 +315,7 @@ pub(crate) fn bind_select_plan(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     outer_query_refs: &[OuterQueryReference],
-    enclosing: Option<&BindScope>,
+    start: &BindScope,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
@@ -322,7 +328,7 @@ pub(crate) fn bind_select_plan(
         resolver,
         program,
         outer_query_refs,
-        enclosing,
+        start,
         query_destination,
         connection,
         false,
@@ -345,7 +351,7 @@ pub(crate) fn bind_select_plan_from_arms(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     outer_query_refs: &[OuterQueryReference],
-    enclosing: Option<&BindScope>,
+    start: &BindScope,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     is_insert_source: bool,
@@ -353,14 +359,13 @@ pub(crate) fn bind_select_plan_from_arms(
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
-    let enclosing_ctes = enclosing.and_then(|scope| scope.ctes);
     let cte_scope = with
-        .map(|with| CteScope::new(with, enclosing_ctes, outer_query_refs, program))
+        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, program))
         .transpose()?;
     let scope = BindScope {
-        parent: enclosing,
-        ctes: cte_scope.as_ref().or(enclosing_ctes),
-        ..BindScope::default()
+        parent: start.parent,
+        ctes: cte_scope.as_ref().or(start.ctes),
+        ..start.root()
     };
     // The length tells whether there are compound arms. A peek would keep a
     // copy of the next arm in this frame and in the frame of
@@ -516,6 +521,7 @@ fn finish_compound_select_plan(
         }
     }
     crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
+    let root = scope.root();
     // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
     // the compound.
     let query = QueryBindContext::default();
@@ -535,7 +541,7 @@ fn finish_compound_select_plan(
         .map(|(plan, _)| plan)
         .chain(std::iter::once(&*last))
         .collect();
-    let order_by = resolve_compound_order_by(&order_by, &all_plans, resolver)?;
+    let order_by = resolve_compound_order_by(&order_by, &all_plans, &root, resolver)?;
 
     Ok(Plan::CompoundSelect {
         left,
@@ -2146,9 +2152,11 @@ fn replace_column_number_with_copy_of_column_expr(
 }
 
 /// Resolves a compound SELECT ORDER BY term to a 0-based result column index.
+/// `root` is the root scope of the query, which a term binds in.
 fn resolve_compound_order_by_expr(
     expr: &ast::Expr,
     all_plans: &[&SelectPlan],
+    root: &BindScope,
     resolver: &Resolver,
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
@@ -2159,7 +2167,7 @@ fn resolve_compound_order_by_expr(
         // column's own collation when the compound result is sorted.
         ast::Expr::Collate(inner, collation_name) => {
             let (col_idx, _) =
-                resolve_compound_order_by_expr(inner, all_plans, resolver, term_number)?;
+                resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
             let collation = compound_order_by_collation(
                 all_plans,
                 col_idx,
@@ -2216,13 +2224,8 @@ fn resolve_compound_order_by_expr(
         // term matches no column when no arm matches.
         let mut bound_expr = expr.clone();
         let mut table_references = plan.table_references.clone();
-        if bind_and_rewrite_expr(
-            &mut bound_expr,
-            Some(&mut table_references),
-            &BindScope::default(),
-            resolver,
-        )
-        .is_err()
+        if bind_and_rewrite_expr(&mut bound_expr, Some(&mut table_references), root, resolver)
+            .is_err()
         {
             continue;
         }
@@ -2244,6 +2247,7 @@ fn resolve_compound_order_by_expr(
 fn resolve_compound_order_by(
     order_by: &[ast::SortedColumn],
     plans: &[&SelectPlan],
+    root: &BindScope,
     resolver: &Resolver,
 ) -> Result<Option<Vec<super::plan::CompoundOrderByKey>>> {
     if order_by.is_empty() {
@@ -2254,7 +2258,7 @@ fn resolve_compound_order_by(
         .enumerate()
         .map(|(index, term)| {
             let (column, collation) =
-                resolve_compound_order_by_expr(&term.expr, plans, resolver, index + 1)?;
+                resolve_compound_order_by_expr(&term.expr, plans, root, resolver, index + 1)?;
             Ok((
                 column,
                 term.order.unwrap_or(ast::SortOrder::Asc),
@@ -2270,6 +2274,7 @@ pub(crate) fn resolve_recursive_cte_queue_order(
     order_by: &[ast::SortedColumn],
     initial_query: &Plan,
     recursive_query: &Plan,
+    root: &BindScope,
     resolver: &Resolver,
 ) -> Result<Option<Vec<super::plan::CompoundOrderByKey>>> {
     fn collect_selects<'a>(plan: &'a Plan, out: &mut Vec<&'a SelectPlan>) {
@@ -2290,7 +2295,7 @@ pub(crate) fn resolve_recursive_cte_queue_order(
     let mut plans = Vec::new();
     collect_selects(initial_query, &mut plans);
     collect_selects(recursive_query, &mut plans);
-    resolve_compound_order_by(order_by, &plans, resolver)
+    resolve_compound_order_by(order_by, &plans, root, resolver)
 }
 
 fn ordinal(n: usize) -> String {

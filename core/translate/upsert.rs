@@ -18,7 +18,6 @@ use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
     emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
 };
-use crate::translate::expand::CteScope;
 use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
@@ -167,7 +166,7 @@ pub fn resolve_upsert_target(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     resolver: &Resolver,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     namespace: NamespaceRef,
     table: &Table,
     alias: Option<&ast::Name>,
@@ -208,8 +207,7 @@ pub fn resolve_upsert_target(
     let target_query = QueryBindContext::default();
     let scope = BindScope {
         query: Some(&target_query),
-        ctes,
-        ..BindScope::default()
+        ..*scope
     };
     let mut bound = Vec::new();
     for expr in target_exprs {
@@ -317,7 +315,7 @@ pub struct BoundDoUpdate {
 /// so an unqualified name looks in it too, but only after the target, which
 /// has the same columns. So, as in SQLite's resolve.c lookupName
 /// (NC_UUpsert), only a qualified name reads `excluded`, and an INSERT alias
-/// named `excluded` hides it. `ctes` are the CTEs of the INSERT.
+/// named `excluded` hides it. `scope` is the root scope of the INSERT.
 ///
 /// Then plans `returning`, the RETURNING clause as written, for this arm
 /// against `insert_tables`. SQLite codes the RETURNING clause again at each
@@ -330,7 +328,7 @@ pub fn bind_do_update(
     connection: &Arc<Connection>,
     insert_tables: &mut TableReferences,
     table_alias: Option<&str>,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     sets: &mut [ast::Set],
     where_clause: Option<&mut ast::Expr>,
     mut returning: Vec<ast::ResultColumn>,
@@ -376,9 +374,8 @@ pub fn bind_do_update(
     let set_scope = BindScope {
         clause: SubqueryOrigin::DmlSet,
         query: Some(&query),
-        ctes,
         pseudo_tables: &pseudo_tables,
-        ..BindScope::default()
+        ..*scope
     };
     let mut subqueries = vec![];
     for set in sets.iter_mut() {
@@ -427,7 +424,7 @@ pub fn bind_do_update(
         connection,
         insert_tables,
         &mut returning,
-        ctes,
+        scope,
     )?;
     Ok(BoundDoUpdate {
         tables,
