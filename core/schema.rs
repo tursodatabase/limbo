@@ -17,7 +17,6 @@ use crate::translate::expr::{
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::schema::type_def_uses_type;
-use crate::turso_assert;
 use crate::type_ordering::TypeOrdering;
 use crate::types::IOResultOr;
 use crate::types::StrictType;
@@ -26,6 +25,7 @@ use crate::types::{IOResult, ImmutableRecord, ImmutableRecordRef};
 use crate::util::{is_builtin_strict_type, normalize_ident};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::CursorID;
+use crate::{turso_assert, turso_debug_assert};
 use smallvec::SmallVec;
 
 /// Simple view structure for non-materialized views
