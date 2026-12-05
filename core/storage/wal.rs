@@ -73,6 +73,11 @@ pub struct CheckpointResult {
     /// In the case of everything backfilled, we need to hold the locks until the db
     /// file is truncated.
     maybe_guard: Option<CheckpointLocks>,
+    /// RESTART and TRUNCATE hold the restart slots until the DB file is durable.
+    /// Then `Wal::finish_restart_log` starts the new WAL generation. Before that,
+    /// the old WAL frames are the only durable copy of the backfilled pages.
+    /// An `Arc` because the checkpoint state machine clones its state on each step.
+    restart_slots: Option<Arc<RestartSlots>>,
     pub db_truncate_sent: bool,
     pub db_sync_sent: bool,
     /// Whether WAL truncation I/O has been submitted (for TRUNCATE checkpoint mode)
@@ -83,7 +88,21 @@ pub struct CheckpointResult {
 
 impl Drop for CheckpointResult {
     fn drop(&mut self) {
+        let _ = self.restart_slots.take();
         let _ = self.maybe_guard.take();
+    }
+}
+
+/// The read-mark slots that `WalCoordination::lock_restart` took. Dropping this
+/// releases them.
+#[derive(Debug)]
+struct RestartSlots {
+    coordination: Arc<dyn WalCoordination>,
+}
+
+impl Drop for RestartSlots {
+    fn drop(&mut self) {
+        self.coordination.end_restart();
     }
 }
 
@@ -98,6 +117,7 @@ impl CheckpointResult {
             wal_total_backfilled,
             wal_checkpoint_backfilled,
             maybe_guard: None,
+            restart_slots: None,
             db_sync_sent: false,
             db_truncate_sent: false,
             wal_truncate_sent: false,
@@ -114,6 +134,7 @@ impl CheckpointResult {
         self.everything_backfilled()
     }
     pub fn release_guard(&mut self) {
+        let _ = self.restart_slots.take();
         let _ = self.maybe_guard.take();
     }
 }
@@ -586,10 +607,21 @@ trait WalCoordination: Debug + Send + Sync {
     /// Lowest read-mark frame any reader is currently pinned at, or `None` if none. Read-only.
     fn min_pinned_read_frame(&self) -> Option<u64>;
 
-    /// Begin a restart while the caller holds the required external checkpoint/write guards.
-    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot>;
+    /// Take the read-mark slots that a restart needs, while the caller holds the
+    /// required external checkpoint/write guards. Returns `Busy` if a reader holds
+    /// one of them. The WAL state does not change.
+    fn lock_restart(&self) -> Result<()>;
 
-    /// Release any restart-only coordination state held by `begin_restart`.
+    /// Start a new WAL generation. The caller holds the slots from `lock_restart`.
+    fn apply_restart(&self, io: &dyn IO) -> WalSnapshot;
+
+    /// Take the restart slots and start a new WAL generation.
+    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+        self.lock_restart()?;
+        Ok(self.apply_restart(io))
+    }
+
+    /// Release any restart-only coordination state held by `lock_restart`.
     fn end_restart(&self);
 
     /// Attempt the restart path used by a writer holding read-mark 0.
@@ -871,9 +903,15 @@ pub trait Wal: Debug + Send + Sync {
     /// This should't be used with regular WAL mode.
     fn update_max_frame(&self);
 
+    /// Start the new WAL generation of a RESTART or TRUNCATE checkpoint and release
+    /// the restart slots. Call this only after the DB file is durable. It does
+    /// nothing if the checkpoint holds no restart slots.
+    fn finish_restart_log(&self, result: &mut CheckpointResult);
+
     /// Truncate WAL file to zero and sync it. This is called AFTER the DB file has been
     /// synced during TRUNCATE checkpoint mode, ensuring data durability.
     /// The result parameter is used to track I/O progress (wal_truncate_sent, wal_sync_sent).
+    /// It first calls `finish_restart_log`.
     fn truncate_wal(
         &self,
         result: &mut CheckpointResult,
@@ -1286,7 +1324,7 @@ impl WalCoordination for InProcessWalCoordination {
         self.min_pinned_read_frame_inner()
     }
 
-    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+    fn lock_restart(&self) -> Result<()> {
         for idx in 1..5 {
             if !self.try_read_mark_exclusive(idx) {
                 for j in 1..idx {
@@ -1296,16 +1334,20 @@ impl WalCoordination for InProcessWalCoordination {
             }
             self.set_read_mark_value_exclusive(idx, READMARK_NOT_USED);
         }
+        Ok(())
+    }
+
+    fn apply_restart(&self, io: &dyn IO) -> WalSnapshot {
         let mut shared = self.shared.write();
         shared.restart_wal_header(io);
         let checkpoint_seq = shared.metadata.wal_header.lock().checkpoint_seq;
-        Ok(WalSnapshot {
+        WalSnapshot {
             max_frame: shared.metadata.max_frame.load(Ordering::Acquire),
             nbackfills: shared.metadata.nbackfills.load(Ordering::Acquire),
             last_checksum: shared.metadata.last_checksum,
             checkpoint_seq,
             transaction_count: shared.metadata.transaction_count.load(Ordering::Acquire),
-        })
+        }
     }
 
     fn end_restart(&self) {
@@ -2471,7 +2513,7 @@ impl WalCoordination for ShmWalCoordination {
         id = "restart_ignores_db_file_readers",
         parent = "wal_protocol_correctness"
     )]
-    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+    fn lock_restart(&self) -> Result<()> {
         for idx in 1..5 {
             if !self.fallback.try_read_mark_exclusive(idx) {
                 for held_idx in 1..idx {
@@ -2491,7 +2533,11 @@ impl WalCoordination for ShmWalCoordination {
             }
             return Err(LimboError::Busy);
         }
-        Ok(self.restart_snapshot_from_authority(self.authority.snapshot(), io))
+        Ok(())
+    }
+
+    fn apply_restart(&self, io: &dyn IO) -> WalSnapshot {
+        self.restart_snapshot_from_authority(self.authority.snapshot(), io)
     }
 
     fn end_restart(&self) {
@@ -4953,11 +4999,19 @@ impl Wal for WalFile {
         self.max_frame.store(new_max_frame, Ordering::Release);
     }
 
+    fn finish_restart_log(&self, result: &mut CheckpointResult) {
+        self.finish_restart_log_inner(result);
+    }
+
     fn truncate_wal(
         &self,
         result: &mut CheckpointResult,
         sync_type: FileSyncType,
     ) -> IOResultOr<()> {
+        // The callers run this after the DB file is durable. MVCC calls
+        // `wal.checkpoint` and this function directly, without the pager phases,
+        // so the WAL generation must restart here before the truncate.
+        self.finish_restart_log_inner(result);
         self.truncate_log(result, sync_type)
     }
 }
@@ -5383,7 +5437,7 @@ impl WalFile {
                     let wal_checkpoint_backfilled =
                         wal_total_backfilled.saturating_sub(ongoing_chkpt.min_frame - 1);
 
-                    let checkpoint_result = CheckpointResult::new(
+                    let mut checkpoint_result = CheckpointResult::new(
                         wal_max_frame,
                         wal_total_backfilled,
                         wal_checkpoint_backfilled,
@@ -5401,7 +5455,13 @@ impl WalFile {
                             "We must hold writer and checkpoint locks to restart the log",
                             { "checkpoint_guard": *self.checkpoint_guard.read() }
                         );
-                        self.restart_log()?;
+                        // The new WAL generation starts only after the DB file is
+                        // durable (`finish_restart_log`). Take the slots now so that
+                        // RESTART returns Busy here if a reader uses the WAL.
+                        self.coordination.lock_restart()?;
+                        checkpoint_result.restart_slots = Some(Arc::new(RestartSlots {
+                            coordination: self.coordination.clone(),
+                        }));
                     }
                     ongoing_chkpt.state = CheckpointState::Finalize {
                         checkpoint_result: Some(checkpoint_result),
@@ -5414,9 +5474,6 @@ impl WalFile {
                     // This ensures data durability: if a crash occurs after WAL truncation
                     // but before DB sync, the data would be lost. By truncating the WAL
                     // only after the DB is safely synced, we guarantee recoverability.
-                    if mode.should_restart_log() {
-                        Self::unlock_after_restart(&self.coordination, None);
-                    }
                     let mut checkpoint_result = {
                         let mut oc = self.ongoing_checkpoint.write();
                         let CheckpointState::Finalize {
@@ -5438,6 +5495,7 @@ impl WalFile {
                     // b. the max frame > 0 (we have something to truncate)
                     if checkpoint_result.should_truncate()
                         || checkpoint_result.wal_checkpoint_backfilled > 0
+                        || checkpoint_result.restart_slots.is_some()
                     {
                         // Backfilled frames are not globally durable until
                         // the pager syncs the DB file and publishes
@@ -5550,11 +5608,20 @@ impl WalFile {
         result
     }
 
-    fn restart_log(&self) -> Result<()> {
+    fn finish_restart_log_inner(&self, result: &mut CheckpointResult) {
+        let Some(slots) = result.restart_slots.take() else {
+            return;
+        };
         tracing::debug!("restart_log");
-        let snapshot = self.coordination.begin_restart(self.io.as_ref())?;
+        let snapshot = self.coordination.apply_restart(self.io.as_ref());
         self.apply_restart_snapshot(snapshot);
-        Ok(())
+        self.increment_checkpoint_epoch();
+        let slots = Arc::into_inner(slots);
+        turso_assert!(
+            slots.is_some(),
+            "no other holder of the restart slots may outlive the restart"
+        );
+        drop(slots);
     }
 
     /// Truncate WAL file to zero and sync it. Called by pager AFTER DB file is synced.
@@ -5678,16 +5745,6 @@ impl WalFile {
     }
 
     // unlock shared read locks taken by RESTART/TRUNCATE checkpoint modes
-    fn unlock_after_restart(coordination: &Arc<dyn WalCoordination>, e: Option<&LimboError>) {
-        coordination.end_restart();
-        if let Some(e) = e {
-            mark_unlikely();
-            tracing::debug!(
-                "Failed to restart WAL header: {:?}, releasing read locks",
-                e
-            );
-        }
-    }
 
     fn acquire_proper_checkpoint_guard(
         &self,

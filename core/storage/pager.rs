@@ -5405,6 +5405,9 @@ impl Pager {
                 CheckpointPhase::Finalize { clear_page_cache } => {
                     let mut state = self.checkpoint_state.write();
                     let mut res = state.result.take().expect("result should be set");
+                    // The DB file is durable here (or the sync mode is OFF). A
+                    // TRUNCATE checkpoint already did this in `truncate_wal`.
+                    wal.finish_restart_log(&mut res);
                     state.phase = CheckpointPhase::NotCheckpointing;
                     state.mode = None;
                     state.lock_source = CheckpointLockSource::Acquire;

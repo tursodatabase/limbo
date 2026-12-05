@@ -93,6 +93,8 @@ struct UnreliableIoState {
     /// When set, the next fsync of this file (with pending writes) is the
     /// simulated power-loss point.
     armed_path: Mutex<Option<String>>,
+    /// When set, the next fsync of this file fails and makes nothing durable.
+    fail_sync_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
 }
 
@@ -150,6 +152,7 @@ impl UnreliableIo {
             state: Arc::new(UnreliableIoState {
                 files: Mutex::new(HashMap::new()),
                 armed_path: Mutex::new(None),
+                fail_sync_path: Mutex::new(None),
                 snapshot: Mutex::new(None),
             }),
         }
@@ -167,6 +170,12 @@ impl UnreliableIo {
     /// pending (unsynced) writes captures the crash snapshot.
     pub fn arm_crash_on_sync(&self, path: &str) {
         *self.state.armed_path.lock().unwrap() = Some(path.to_string());
+    }
+
+    /// The next fsync of `path` fails with an I/O error. Its pending writes
+    /// stay volatile, as after a failed writeback.
+    pub fn fail_next_sync(&self, path: &str) {
+        *self.state.fail_sync_path.lock().unwrap() = Some(path.to_string());
     }
 
     pub fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
@@ -349,6 +358,17 @@ impl File for UnreliableFile {
     }
 
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
+        {
+            let mut fail = self.state.fail_sync_path.lock().unwrap();
+            if fail.as_deref() == Some(self.path.as_str()) {
+                *fail = None;
+                c.error(turso_core::CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "sync",
+                ));
+                return Ok(c);
+            }
+        }
         // Simulated power loss: crash while the armed file's fsync is in
         // flight, i.e. after its writes were submitted but before any of them
         // were made durable.
