@@ -34,8 +34,7 @@ use crate::translate::schema::{
     emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
     SchemaEntryType,
 };
-use crate::translate::trigger_exec::rewrite_select_expressions;
-use crate::util::{escape_sql_string_literal, normalize_ident};
+use crate::util::{escape_sql_string_literal, normalize_ident, rewrite_select_expressions};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
