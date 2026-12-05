@@ -7710,8 +7710,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         // Base types (no Turso custom type needed)
         "REAL" | "FLOAT4" => "float4".into(),
         "DOUBLE PRECISION" | "FLOAT8" => "float8".into(),
-        "TEXT" => "TEXT".into(),
-        "BLOB" => "BLOB".into(),
+        "TEXT" => "text".into(),
 
         // Network types → custom types for proper PG wire OIDs
         "CIDR" => "cidr".into(),
@@ -8340,7 +8339,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (the serial types to INTEGER; money to REAL; the types with no registered type to TEXT), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8352,24 +8351,23 @@ fn pg_type_name_to_ast_type(
 
     let name = match (pg_type.to_uppercase().as_str(), is_array) {
         // The dialect applies the casts to these types, and tells them apart
-        // by their PostgreSQL names. An array keeps the SQLite name of its
-        // element type, which is the name core's arrays know.
-        ("REAL" | "FLOAT4", false) => "float4",
-        ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
+        // by their PostgreSQL names.
+        ("REAL" | "FLOAT4", _) => "float4",
+        ("DOUBLE PRECISION" | "FLOAT8", _) => "float8",
         ("TEXT", false) => "text",
         ("UUID", _) => "uuid",
         ("MACADDR", false) => "macaddr",
         ("MACADDR8", false) => "macaddr8",
         ("INET", false) => "inet",
         ("CIDR", false) => "cidr",
-        ("OID", false) => "oid",
+        ("OID", _) => "oid",
         ("NAME", _) => "name",
-        ("REGCLASS", false) => "regclass",
-        ("REGTYPE", false) => "regtype",
-        ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
+        ("REGCLASS", _) => "regclass",
+        ("REGTYPE", _) => "regtype",
+        ("SERIAL" | "SMALLSERIAL", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
+        ("MONEY", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -8391,8 +8389,7 @@ fn pg_type_name_to_ast_type(
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
         ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
-        ("BYTEA", false) => "bytea",
-        ("BYTEA" | "BLOB", _) => "BLOB",
+        ("BYTEA", _) => "bytea",
         _ => &pg_type,
     };
 
@@ -11525,8 +11522,7 @@ mod tests {
             map_pg_type("DOUBLE PRECISION", no_params),
             Some(s("float8"))
         );
-        assert_eq!(map_pg_type("TEXT", no_params), Some(s("TEXT")));
-        assert_eq!(map_pg_type("BLOB", no_params), Some(s("BLOB")));
+        assert_eq!(map_pg_type("TEXT", no_params), Some(s("text")));
 
         // Turso custom type equivalents
         assert_eq!(map_pg_type("BOOLEAN", no_params), Some(s("boolean")));
@@ -11568,14 +11564,14 @@ mod tests {
 
         // Array types → base type + dimensions
         assert_eq!(map_pg_type("INTEGER[]", no_params), Some(a("int4", 1)));
-        assert_eq!(map_pg_type("TEXT[]", no_params), Some(a("TEXT", 1)));
-        assert_eq!(map_pg_type("TEXT[][]", no_params), Some(a("TEXT", 2)));
+        assert_eq!(map_pg_type("TEXT[]", no_params), Some(a("text", 1)));
+        assert_eq!(map_pg_type("TEXT[][]", no_params), Some(a("text", 2)));
         assert_eq!(map_pg_type("BOOLEAN[]", no_params), Some(a("boolean", 1)));
         assert_eq!(map_pg_type("BIGINT[]", no_params), Some(a("bigint", 1)));
         assert_eq!(map_pg_type("VARCHAR[]", no_params), Some(a("varchar", 1)));
         // PG internal array notation
         assert_eq!(map_pg_type("_int4", no_params), Some(a("int4", 1)));
-        assert_eq!(map_pg_type("_text", no_params), Some(a("TEXT", 1)));
+        assert_eq!(map_pg_type("_text", no_params), Some(a("text", 1)));
 
         // Unknown types pass through as-is (for user-defined enums etc.)
         assert_eq!(
