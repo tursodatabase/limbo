@@ -35,6 +35,13 @@ expect {
     00:00:00.005|00:00:00.000007|00:00:01.5|00:00:00.000003
 }
 
+test input-usecond-and-msecond {
+    SELECT '3 usecond'::interval::text, '3 msecond'::interval::text, '2 mseconds'::interval::text, '2 useconds'::interval::text;
+}
+expect {
+    00:00:00.000003|00:00:00.003|00:00:00.002|00:00:00.000002
+}
+
 test input-ago {
     SELECT '1 day 2 hours ago'::interval::text, '@ 3 mons ago'::interval::text;
 }

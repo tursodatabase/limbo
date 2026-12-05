@@ -10,6 +10,7 @@ use super::super::input::{
 use super::Interval;
 use crate::error::sqlstate_error;
 use turso_core::{Result, Value};
+use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
     SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -130,80 +131,29 @@ enum Word {
     Ignore,
 }
 
-/// The rows of `deltatktbl`. A word is matched on its first ten characters,
-/// as PostgreSQL's `strncmp(..., TOKMAXLEN)` does.
-const UNITS: &[(&str, Word)] = &[
-    ("@", Word::Ignore),
-    ("ago", Word::Ago),
-    ("c", Word::Unit(Unit::Century)),
-    ("cent", Word::Unit(Unit::Century)),
-    ("centuries", Word::Unit(Unit::Century)),
-    ("century", Word::Unit(Unit::Century)),
-    ("d", Word::Unit(Unit::Day)),
-    ("day", Word::Unit(Unit::Day)),
-    ("days", Word::Unit(Unit::Day)),
-    ("dec", Word::Unit(Unit::Decade)),
-    ("decade", Word::Unit(Unit::Decade)),
-    ("decades", Word::Unit(Unit::Decade)),
-    ("decs", Word::Unit(Unit::Decade)),
-    ("h", Word::Unit(Unit::Hour)),
-    ("hour", Word::Unit(Unit::Hour)),
-    ("hours", Word::Unit(Unit::Hour)),
-    ("hr", Word::Unit(Unit::Hour)),
-    ("hrs", Word::Unit(Unit::Hour)),
-    ("m", Word::Unit(Unit::Minute)),
-    ("microsecon", Word::Unit(Unit::Microsecond)),
-    ("mil", Word::Unit(Unit::Millennium)),
-    ("millennia", Word::Unit(Unit::Millennium)),
-    ("millennium", Word::Unit(Unit::Millennium)),
-    ("millisecon", Word::Unit(Unit::Millisecond)),
-    ("mils", Word::Unit(Unit::Millennium)),
-    ("min", Word::Unit(Unit::Minute)),
-    ("mins", Word::Unit(Unit::Minute)),
-    ("minute", Word::Unit(Unit::Minute)),
-    ("minutes", Word::Unit(Unit::Minute)),
-    ("mon", Word::Unit(Unit::Month)),
-    ("mons", Word::Unit(Unit::Month)),
-    ("month", Word::Unit(Unit::Month)),
-    ("months", Word::Unit(Unit::Month)),
-    ("ms", Word::Unit(Unit::Millisecond)),
-    ("msec", Word::Unit(Unit::Millisecond)),
-    ("millisecond", Word::Unit(Unit::Millisecond)),
-    ("mseconds", Word::Unit(Unit::Millisecond)),
-    ("msecs", Word::Unit(Unit::Millisecond)),
-    ("qtr", Word::Unit(Unit::Unusable)),
-    ("quarter", Word::Unit(Unit::Unusable)),
-    ("s", Word::Unit(Unit::Second)),
-    ("sec", Word::Unit(Unit::Second)),
-    ("second", Word::Unit(Unit::Second)),
-    ("seconds", Word::Unit(Unit::Second)),
-    ("secs", Word::Unit(Unit::Second)),
-    ("timezone", Word::Unit(Unit::Unusable)),
-    ("timezone_h", Word::Unit(Unit::Unusable)),
-    ("timezone_m", Word::Unit(Unit::Unusable)),
-    ("us", Word::Unit(Unit::Microsecond)),
-    ("usec", Word::Unit(Unit::Microsecond)),
-    ("microsecond", Word::Unit(Unit::Microsecond)),
-    ("useconds", Word::Unit(Unit::Microsecond)),
-    ("usecs", Word::Unit(Unit::Microsecond)),
-    ("w", Word::Unit(Unit::Week)),
-    ("week", Word::Unit(Unit::Week)),
-    ("weeks", Word::Unit(Unit::Week)),
-    ("y", Word::Unit(Unit::Year)),
-    ("year", Word::Unit(Unit::Year)),
-    ("years", Word::Unit(Unit::Year)),
-    ("yr", Word::Unit(Unit::Year)),
-    ("yrs", Word::Unit(Unit::Year)),
-];
-
-const TOKEN_MAX_LEN: usize = 10;
-
-fn lookup_unit(word: &str) -> Option<&'static Word> {
-    let key = &word.as_bytes()[..word.len().min(TOKEN_MAX_LEN)];
-    UNITS
-        .iter()
-        .find(|(name, _)| &name.as_bytes()[..name.len().min(TOKEN_MAX_LEN)] == key)
-        .map(|(_, word)| word)
+/// What a word of `deltatktbl` stands for. The units are those of
+/// `DatetimeUnit::parse`, which reads the same table.
+fn lookup_unit(word: &str) -> Option<Word> {
+    match word {
+        "@" => return Some(Word::Ignore),
+        "ago" => return Some(Word::Ago),
+        _ => {}
+    }
+    Some(Word::Unit(match DatetimeUnit::parse(word)? {
+        DatetimeUnit::Microsecond => Unit::Microsecond,
+        DatetimeUnit::Millisecond => Unit::Millisecond,
+        DatetimeUnit::Second => Unit::Second,
+        DatetimeUnit::Minute => Unit::Minute,
+        DatetimeUnit::Hour => Unit::Hour,
+        DatetimeUnit::Day => Unit::Day,
+        DatetimeUnit::Week => Unit::Week,
+        DatetimeUnit::Month => Unit::Month,
+        DatetimeUnit::Year => Unit::Year,
+        DatetimeUnit::Decade => Unit::Decade,
+        DatetimeUnit::Century => Unit::Century,
+        DatetimeUnit::Millennium => Unit::Millennium,
+        DatetimeUnit::Quarter | DatetimeUnit::TimeZone => Unit::Unusable,
+    }))
 }
 
 const BIT_YEAR: u32 = 1 << 2;
@@ -543,7 +493,7 @@ fn decode_interval(fields: &[Field]) -> Parsed<(Kind, Itm)> {
                     continue;
                 }
                 Some(Word::Unit(found)) => {
-                    unit = Some(*found);
+                    unit = Some(found);
                     parsing_unit_value = true;
                 }
                 Some(Word::Ago) => {
