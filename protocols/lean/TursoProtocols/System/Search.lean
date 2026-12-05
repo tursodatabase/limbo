@@ -22,7 +22,8 @@ def phaseStr (k : Conn) : String :=
   match k.job with
   | .idle => "idle"
   | .core tx sp c w => s!"tx{tx.id}{if sp then "/spill" else ""}:{reprStr c.phase}{if w then " (fsync in flight)" else ""}"
-  | .ckpt k _ => s!"ckpt {reprStr k}"
+  | .wck c w _ => s!"wck {reprStr c.cfg.mode}:{reprStr c.phase}{if w then " (fsync in flight)" else ""}"
+  | .pck c _ => s!"pck {reprStr c.cfg.mode}:{reprStr c.phase}"
 
 def showWal (w : List Frame) : String :=
   String.intercalate " " (w.map fun f =>
@@ -67,11 +68,12 @@ def bfs (c : Config) (limit : Nat := 5000000) : Nat × Option (List (Label × Sy
 def labelStr : Label → String
   | .begin i => s!"conn{i}: begin write tx"
   | .core i e => s!"conn{i}: step_once {e}"
-  | .ckptStart i => s!"conn{i}: start PASSIVE checkpoint"
+  | .ckptStart i m => s!"conn{i}: start checkpoint {reprStr m}"
   | .kfail j => s!"kernel: writeback of in-flight WAL fsync #{j} fails, volatile WAL frames dropped"
   | .kcheck j => s!"kernel: fsync #{j} checks the errseq and returns"
   | .deliver j => s!"shell: completion of WAL fsync #{j} delivered (callback)"
-  | .ckCopy i => s!"conn{i}: checkpoint copies frames into DB file (volatile)"
+  | .wck i e => s!"conn{i}: WalCkptCore.step_once {e}"
+  | .pck i e => s!"conn{i}: PagerCkptCore.step_once {e}"
   | .ckDb i ok => s!"conn{i}: checkpoint DB fsync {if ok then "Ok" else "Err"}"
   | .panic i => s!"conn{i}: CORE PANIC"
 
@@ -102,6 +104,7 @@ def configs : List Config :=
     { title := "fix gate, 1 error", opts := { serialSync := true }, scripts := scripts2, pages := 2, errs := 1, ckpts := 1 },
     { title := "fix gate, 1 error, 3 tx", opts := { serialSync := true }, scripts := scripts3, pages := 2, errs := 1, ckpts := 1 },
     { title := "fix gate, 2 errors, 3 tx, 2 ckpt", opts := { serialSync := true }, scripts := scripts3, pages := 2, errs := 2, ckpts := 2 },
+    { title := "mutation restartEarly, gate", opts := { serialSync := true, restartEarly := true }, scripts := scripts2, pages := 2, errs := 0, ckpts := 1 },
     { title := "mutation ckptMarks=false, gate", opts := { serialSync := true, ckptMarks := false }, scripts := scripts2, pages := 2, errs := 1, ckpts := 1 },
     { title := "mutation ckptMarks=false, gate, 3 tx", opts := { serialSync := true, ckptMarks := false }, scripts := scripts3, pages := 2, errs := 1, ckpts := 1 } ]
 

@@ -410,18 +410,59 @@ theorem submitSync_mono {s s' : Sys} {i} (h : submitSync s i = some s') : Mono s
   · simp at h
   · simp at h; subst h; exact ⟨by simp [Lost], rfl, id, fun op h => List.mem_append_left _ h⟩
 
-theorem ckptStart_mono (o : Opts) (s : Sys) (i ret) : Mono s (ckptStart o s i ret) := by
-  unfold ckptStart
-  dsimp only
+theorem ckptStart_mono (s : Sys) (i m ret) : Mono s (ckptStart s i m ret) := Mono.refl s
+
+theorem setCk_mono (s : Sys) (k : CkSh) : Mono s (s.setCk k) := Mono.refl s
+
+theorem wckEffect_mono (s : Sys) (i c ret e) : Mono s (wckEffect s i c ret e) := by
+  unfold wckEffect
+  cases e with
+  | PrepareBackfill => exact Mono.refl s
+  | SyncWal =>
+    dsimp only
+    split
+    · exact Mono.refl s
+    · rename_i h; exact (submitSync_mono h).trans (Mono.refl _)
+  | Backfill => exact Mono.refl s
+
+theorem wipe_mono (s t : Sys) (h1 : t.wal = []) (h2 : t.errPending = s.errPending)
+    (h3 : t.syncFailed = s.syncFailed) (h4 : t.ops = s.ops) : Mono s t :=
+  ⟨by simp [Lost, h1], h2, fun h => h3 ▸ h, by simp [h4]⟩
+
+theorem wckStep_mono (o : Opts) (s : Sys) (i c ret) : Mono s (wckStep o s i c ret).2 := by
+  unfold wckStep
   split
   · exact Mono.refl s
-  · split
-    · exact Mono.refl s
+  · exact (setCk_mono s _).trans (wckEffect_mono _ _ _ _ _)
+  · dsimp only
+    split
     · split
+      · split
+        · exact wipe_mono _ _ rfl rfl rfl rfl
+        · exact Mono.refl s
       · exact Mono.refl s
-      · rename_i h; exact (submitSync_mono (s := { s with ckptLock := true }) h).trans (Mono.refl _)
+    · exact Mono.refl s
+  · exact Mono.refl s
+  · exact Mono.refl s
 
-theorem effect_mono (o : Opts) (s : Sys) (i tx sp c e) : Mono s (effect o s i tx sp c e) := by
+theorem pckStep_mono (s : Sys) (i c ret) : ∀ x ∈ pckStep s i c ret, Mono s x.2 := by
+  intro x hx
+  unfold pckStep at hx
+  split at hx
+  · simp at hx; subst hx; exact Mono.refl s
+  · simp only [List.mem_append, List.mem_singleton] at hx
+    rcases hx with hx | hx
+    · subst hx; exact Mono.refl s
+    · split at hx
+      · simp at hx; subst hx; exact Mono.refl s
+      · simp at hx
+  · simp at hx; subst hx; exact wipe_mono _ _ rfl rfl rfl rfl
+  · simp at hx; subst hx; exact Mono.refl s
+  · simp at hx; subst hx; exact Mono.refl s
+  · simp at hx; subst hx; exact Mono.refl s
+  · simp at hx; subst hx; exact Mono.refl s
+
+theorem effect_mono (s : Sys) (i tx sp c e) : Mono s (effect s i tx sp c e) := by
   unfold effect
   cases e with
   | WriteFrames r _ =>
@@ -433,7 +474,7 @@ theorem effect_mono (o : Opts) (s : Sys) (i tx sp c e) : Mono s (effect o s i tx
     split
     · exact Mono.refl s
     · rename_i h; exact (submitSync_mono h).trans (Mono.refl _)
-  | Checkpoint => exact ckptStart_mono o s i _
+  | Checkpoint => exact ckptStart_mono s i _ _
   | _ => exact Mono.refl s
 
 theorem coreStep_mono (o : Opts) (s : Sys) (i tx sp c) : Mono s (coreStep o s i tx sp c).2 := by
@@ -442,7 +483,7 @@ theorem coreStep_mono (o : Opts) (s : Sys) (i tx sp c) : Mono s (coreStep o s i 
       Mono s s' := fun h => (step_once_keeps h).mono
   split
   · rename_i h; exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
-  · rename_i h; exact (hk (Result.match.isOk.1 h)).trans (effect_mono _ _ _ _ _ _ _)
+  · rename_i h; exact (hk (Result.match.isOk.1 h)).trans (effect_mono _ _ _ _ _ _)
   · rename_i h
     split
     · exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
@@ -497,18 +538,15 @@ theorem succs_gate (s : Sys) (hg : GateInv s) : ∀ x ∈ succs gateOpts s, Gate
           · simp at hx
         · simp at hx
       · split at hx
-        · simp at hx; subst hx; exact (Mono.refl s).trans (ckptStart_mono gateOpts _ _ _)
+        · simp only [List.mem_map] at hx
+          obtain ⟨m, -, rfl⟩ := hx
+          exact ckptStart_mono _ _ _ _
         · simp at hx
     · simp at hx; subst hx; exact coreStep_mono _ _ _ _ _ _
     · simp at hx
     · simp at hx
-    · simp at hx; subst hx; exact Mono.refl s
-    · simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hx
-      rcases hx with hx | hx
-      · subst hx; exact Mono.refl _
-      · split at hx
-        · simp at hx; subst hx; exact Mono.refl _
-        · simp at hx
+    · simp at hx; subst hx; exact wckStep_mono _ _ _ _ _
+    · exact pckStep_mono _ _ _ _ x hx
   · generalize hop : s.ops.getD j ⟨0, 0, none⟩ = op at hx
     simp only [gateOpts] at hx
     split at hx
@@ -558,6 +596,14 @@ theorem coreStep_label (o : Opts) (s : Sys) (i tx sp c j) : (coreStep o s i tx s
   unfold coreStep
   split <;> (try split) <;> simp
 
+theorem wckStep_label (o : Opts) (s : Sys) (i c ret j) : (wckStep o s i c ret).1 ≠ .kcheck j := by
+  unfold wckStep
+  split <;> simp
+
+theorem pckStep_label (s : Sys) (i c ret j s') : (Label.kcheck j, s') ∉ pckStep s i c ret := by
+  unfold pckStep
+  split <;> (try split) <;> simp
+
 theorem kcheck_durable {s s' : Sys} {j : Nat} (hg : GateInv s) (hx : (Label.kcheck j, s') ∈ succs gateOpts s)
     (hok : (s'.ops.getD j ⟨0, 0, none⟩).res = some true) :
     ∀ i (h : i < s'.wal.length), i < (s.ops.getD j ⟨0, 0, none⟩).upto → s'.wal[i].st = .durable := by
@@ -576,11 +622,9 @@ theorem kcheck_durable {s s' : Sys} {j : Nat} (hg : GateInv s) (hx : (Label.kche
       exact coreStep_label _ _ _ _ _ _ j (congrArg Prod.fst hx).symm
     · simp at hx
     · simp at hx
-    · simp at hx
-    · simp only [List.mem_append] at hx
-      rcases hx with hx | hx
-      · simp at hx
-      · split at hx <;> simp at hx
+    · simp only [List.mem_singleton] at hx
+      exact wckStep_label _ _ _ _ _ j (congrArg Prod.fst hx).symm
+    · exact pckStep_label _ _ _ _ j _ hx
   · generalize hop : s.ops.getD j' ⟨0, 0, none⟩ = op at hx
     simp only [gateOpts] at hx
     split at hx
