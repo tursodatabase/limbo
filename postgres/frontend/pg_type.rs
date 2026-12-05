@@ -331,9 +331,6 @@ impl BuiltInType {
     }
 }
 
-/// FIXME(pg-catalog): These types have no row in `BUILT_IN_TYPES`, because tursopg does not have them, but `format_type` prints their names: an oid can reach it as a number. An entry goes away when its type gets a row.
-const NAMED_WITHOUT_A_ROW: [(i64, FormatName); 0] = [];
-
 /// The name that `format_type` prints for the type with the oid `oid` and the
 /// modifier `typmod` (-1 when there is none), or None when tursopg has no
 /// type with that oid. The array of a type is the name of the type and `[]`.
@@ -344,10 +341,7 @@ pub(crate) fn type_format_name(oid: i64, typmod: Option<i64>) -> Option<String> 
     if let Some(element) = built_in_array_element(oid) {
         return Some(format!("{}[]", element.format_name(typmod)));
     }
-    NAMED_WITHOUT_A_ROW
-        .iter()
-        .find(|(named, _)| *named == oid)
-        .map(|(_, name)| name.render(typmod))
+    None
 }
 
 /// The built-in type whose pg_type row has `oid`.
