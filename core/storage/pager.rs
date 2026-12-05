@@ -6,7 +6,7 @@ use crate::io::FileSyncType;
 use crate::io::WriteBatch;
 use crate::storage::btree::PinGuard;
 use crate::storage::subjournal::Subjournal;
-use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
+use crate::storage::wal::{wait_for_wal_sync, CheckpointLockSource, PreparedFrames, WalSync};
 use crate::storage::{
     buffer_pool::BufferPool,
     database::DatabaseStorage,
@@ -33,12 +33,17 @@ use crate::{io_yield_one, Buffer, CompletionError, IOContext, OpenFlags, PageCod
 #[allow(unused_imports)]
 use crate::{
     turso_assert, turso_assert_eq, turso_assert_greater_than, turso_assert_greater_than_or_equal,
-    turso_assert_less_than, turso_assert_ne, turso_debug_assert, turso_soft_unreachable,
+    turso_assert_less_than, turso_assert_ne, turso_assert_unreachable, turso_debug_assert,
+    turso_soft_unreachable,
 };
 use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
 use std::cell::UnsafeCell;
 use tracing::{instrument, trace, Level};
+use turso_protocols::wal_commit::{
+    CommitCfg, CommitCore, CommitError, DbSize, Effect, EffectResult, FrameNo, FrameRange, IoError,
+    Mode, Outcome, Step, WalCommitShared,
+};
 
 use super::btree::offset::{
     BTREE_CELL_CONTENT_AREA, BTREE_CELL_COUNT, BTREE_FIRST_FREEBLOCK, BTREE_FRAGMENTED_BYTES_COUNT,
@@ -1243,40 +1248,6 @@ impl Page {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-/// The state of the current pager cache commit.
-enum CommitState {
-    /// Prepare WAL header for commit if needed
-    PrepareWal,
-    /// Sync WAL header after prepare
-    PrepareWalSync,
-    /// Get DB size (mostly from page cache - but in rare cases we can read it from disk)
-    GetDbSize,
-    /// Scan all dirty pages and issue concurrent reads for evicted (spilled) pages.
-    ScanAndIssueReads { db_size: u32 },
-    /// Wait for all batched reads of evicted pages to complete.
-    WaitBatchedReads { db_size: u32 },
-    /// Collect pages (now all available) and prepare WAL frames.
-    PrepareFrames { db_size: u32 },
-    /// All frames prepared, writes are in flight
-    WaitWrites,
-    /// Wait for the WAL fsync that makes the commit durable. Every commit
-    /// converges here once its writes (if any) have completed. The fsync is
-    /// submitted here, and skipped when the WAL is not dirty (no frames
-    /// appended since the last successful fsync) or sync_mode is not FULL.
-    /// Commits that prepared frames continue to WalCommitDone to publish
-    /// them; otherwise the commit finishes here, since frames written through
-    /// `write_frame_raw` published themselves when they were appended.
-    WaitSync,
-    /// Finalize the WAL commit by publishing the prepared frames.
-    /// After this state, the write transaction is durable.
-    /// If autocheckpoint is enabled and the autocheckpoint threshold is reached, checkpoint will be attempted.
-    WalCommitDone,
-    /// Checkpoint the WAL to the database file (if needed).
-    /// This is decoupled from commit - checkpoint failure does not affect commit durability.
-    AutoCheckpoint,
-}
-
 #[derive(Debug, Default)]
 struct CheckpointState {
     phase: CheckpointPhase,
@@ -1352,20 +1323,38 @@ pub enum BtreePageAllocMode {
     Le(u32),
 }
 
-/// This will keep track of the state of current cache commit in order to not repeat work
+/// The state of one run of the WAL commit core, so that a re-entry after a
+/// yield continues the run and does not repeat work.
+#[derive(Default)]
 struct CommitInfo {
-    /// Group the reads or writes of the current step are added to. Taken
-    /// and built by `commit_completion` when the step waits on it.
-    group: Option<CompletionGroup>,
-    /// The built `group`, cached so re-entries wait on the same completion.
-    completion_group: Option<Completion>,
-    /// The fsync in flight, if `WaitSync` has submitted one.
-    pending_sync: Option<Completion>,
-    state: CommitState,
+    /// The state of the commit protocol. None when no run has started.
+    core: Option<CommitCore>,
+    /// The effect that the core emitted and that has no result yet.
+    effect: Option<Effect>,
+    /// The I/O of `effect`. A re-entry waits on it and does not submit the
+    /// effect again.
+    pending: Option<Completion>,
+    /// The auto-checkpoint after the commit failed.
+    checkpoint_failed: bool,
+    /// The error of the last failed effect. The core gets only
+    /// `IoError::Effect`, and a failed commit returns this error.
+    effect_error: Option<CompletionError>,
     collected_pages: Vec<PageRef>,
     page_sources: Vec<PageSource>,
     page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
+    /// The pages that a spill writes. The pins keep them in the cache until
+    /// the spill ends.
+    pinned: Vec<PinGuard>,
+}
+
+/// The slot that holds the state of one run of the WAL commit core. A spill
+/// can be in flight when a cacheflush starts, so each has its own slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreSlot {
+    Commit,
+    Spill,
+    CacheFlush,
 }
 
 /// Represents a dirty page that will be committed to the log.
@@ -1374,27 +1363,429 @@ enum PageSource {
     Cached(usize),
     /// A page read from disk because it was spilled/evicted from cache
     Evicted(PageRef),
+    /// A page that a spill pinned in the cache
+    Pinned(PageRef),
 }
 
 impl CommitInfo {
     fn reset(&mut self) {
-        self.group = None;
-        self.completion_group = None;
-        self.pending_sync = None;
-        self.state = CommitState::PrepareWal;
+        self.core = None;
+        self.effect = None;
+        self.pending = None;
+        self.checkpoint_failed = false;
+        self.effect_error = None;
         self.collected_pages.clear();
         self.page_sources.clear();
         self.prepared_frames.clear();
         self.page_source_cursor = 0;
+        self.pinned.clear();
     }
 
     /// Clear and reserve space for n pages in each vector.
     fn initialize(&mut self, n: usize) {
         self.page_sources.clear();
         self.page_sources.reserve(n.min(IOV_MAX));
-        self.group = Some(CompletionGroup::new(|_| {}));
-        self.completion_group = None;
         self.collected_pages.reserve(n.min(IOV_MAX));
+    }
+}
+
+/// How the commit shell waits for an effect that `CommitExecutor::submit`
+/// started.
+enum Submitted {
+    /// The effect is complete.
+    Ready(EffectResult),
+    /// The effect waits for this completion. The shell keeps it, so that a
+    /// re-entry does not submit the effect again.
+    Pending(Completion),
+    /// The effect is a re-entrant state machine that yielded. A re-entry
+    /// calls `submit` again to continue it.
+    Poll(IOCompletions),
+}
+
+/// Runs the effects of the WAL commit core. It owns the I/O: the page
+/// buffers, the prepared frames and the completions.
+struct CommitExecutor<'a> {
+    pager: &'a Pager,
+    wal: &'a Arc<dyn Wal>,
+    slot: CoreSlot,
+    sync_mode: SyncMode,
+}
+
+impl CommitExecutor<'_> {
+    fn info(&self) -> &RwLock<CommitInfo> {
+        self.pager.core_slot(self.slot)
+    }
+
+    fn submit(&self, effect: Effect) -> std::result::Result<Submitted, Box<LimboError>> {
+        let pager = self.pager;
+        match effect {
+            Effect::WriteHeader => {
+                let page_sz = pager.get_page_size_unchecked();
+                Ok(match self.wal.prepare_wal_start(page_sz)? {
+                    Some(c) => Submitted::Pending(c),
+                    // Another connection wrote the header after the core
+                    // checked it.
+                    None => Submitted::Ready(EffectResult::Ok),
+                })
+            }
+            Effect::SyncHeader => Ok(Self::submitted_sync(
+                self.wal.sync_wal_header(pager.get_sync_type())?,
+            )),
+            Effect::ReadDbSize => Ok(match pager.with_header(|h| h.database_size)? {
+                IOResult::Done(db_size) => {
+                    Submitted::Ready(EffectResult::DbSize(DbSize(db_size.get())))
+                }
+                IOResult::IO(io) => Submitted::Poll(io),
+            }),
+            Effect::LoadDirtyPages => self.load_dirty_pages(),
+            Effect::WriteFrames { range, db_size } => {
+                Ok(Submitted::Pending(self.write_frames(range, db_size)?))
+            }
+            Effect::SyncWal => Ok(Self::submitted_sync(
+                self.wal.sync_keep_dirty(pager.get_sync_type())?,
+            )),
+            Effect::MarkPagesClean { .. } => {
+                let mut commit_info = self.info().write();
+                self.wal
+                    .finalize_committed_pages(&commit_info.prepared_frames);
+                pager.dirty_pages.write().clear();
+                commit_info.prepared_frames.clear();
+                Ok(Submitted::Ready(EffectResult::Ok))
+            }
+            Effect::MarkPagesSpilled { .. } => {
+                self.mark_pages_spilled();
+                Ok(Submitted::Ready(EffectResult::Ok))
+            }
+            Effect::Checkpoint => {
+                let mode = CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                };
+                match pager.checkpoint(mode, self.sync_mode, false) {
+                    Ok(IOResult::IO(io)) => Ok(Submitted::Poll(io)),
+                    Ok(IOResult::Done(_)) => Ok(Submitted::Ready(EffectResult::Ok)),
+                    Err(err) => {
+                        tracing::debug!("auto-checkpoint failed: {err}");
+                        self.info().write().checkpoint_failed = true;
+                        Ok(Submitted::Ready(self.failed(CompletionError::IOError(
+                            std::io::ErrorKind::Other,
+                            "checkpoint",
+                        ))))
+                    }
+                }
+            }
+        }
+    }
+
+    /// While another WAL fsync is in flight, the shell waits for it and then
+    /// submits the fsync again.
+    fn submitted_sync(sync: WalSync) -> Submitted {
+        match sync {
+            WalSync::Started(c) => Submitted::Pending(c),
+            WalSync::Busy(wait) => Submitted::Poll(IOCompletions(wait)),
+        }
+    }
+
+    /// Whether the shell yields on the completion of `effect`. The header
+    /// effects yield until they succeed, so that a failed header write or
+    /// sync reaches the caller through the yielded completion.
+    fn must_yield(effect: Effect, c: &Completion) -> bool {
+        match effect {
+            Effect::WriteHeader | Effect::SyncHeader => !c.succeeded(),
+            _ => !c.finished(),
+        }
+    }
+
+    /// The result of an effect whose completion finished.
+    fn finish(&self, effect: Effect, c: &Completion) -> EffectResult {
+        let failed = |what| {
+            self.failed(
+                c.get_error()
+                    .unwrap_or(CompletionError::IOError(std::io::ErrorKind::Other, what)),
+            )
+        };
+        match effect {
+            Effect::LoadDirtyPages if c.succeeded() => self.loaded_pages(),
+            _ if c.succeeded() => EffectResult::Ok,
+            Effect::WriteHeader | Effect::SyncHeader => failed("header"),
+            Effect::LoadDirtyPages => failed("read"),
+            Effect::WriteFrames { .. } => {
+                self.info().write().prepared_frames.clear();
+                failed("write")
+            }
+            Effect::SyncWal => {
+                self.info().write().prepared_frames.clear();
+                failed("sync")
+            }
+            Effect::ReadDbSize
+            | Effect::MarkPagesClean { .. }
+            | Effect::MarkPagesSpilled { .. }
+            | Effect::Checkpoint => {
+                unreachable!("{effect:?} has no pending completion")
+            }
+        }
+    }
+
+    /// Keeps the error of a failed effect for `commit_error` and returns the
+    /// result that the core gets.
+    fn failed(&self, err: CompletionError) -> EffectResult {
+        self.info().write().effect_error = Some(err);
+        EffectResult::Err(IoError::Effect)
+    }
+
+    /// Finds the dirty pages and reads the pages that the cache evicted.
+    fn load_dirty_pages(&self) -> std::result::Result<Submitted, Box<LimboError>> {
+        if self.slot == CoreSlot::Spill {
+            return self.load_pinned_pages();
+        }
+        let pager = self.pager;
+        let mut commit_info = self.info().write();
+        let dirty_pages = pager.dirty_pages.read();
+        if dirty_pages.is_empty() {
+            // No dirty pages to flush, but that does not mean the WAL is
+            // clean: frames written through write_frame_raw() bypass
+            // dirty-page tracking, and callers (e.g. the sync engine ending a
+            // raw-insert session) treat this commit as their durability
+            // barrier. The core fsyncs if the WAL is dirty.
+            return Ok(Submitted::Ready(EffectResult::Pages(0)));
+        }
+        commit_info.initialize(dirty_pages.len() as usize);
+        let mut group = CompletionGroup::new(|_| {});
+        let mut cache = pager.page_cache.write();
+        for page_id in dirty_pages.iter() {
+            let page_id = page_id as usize;
+            let page_key = PageCacheKey::new(page_id);
+            if cache.peek(&page_key, false).is_some() {
+                commit_info.page_sources.push(PageSource::Cached(page_id));
+            } else {
+                let (page, _completion) =
+                    pager.read_page_no_cache(page_id as i64, None, false, Some(&mut group))?;
+                commit_info.page_sources.push(PageSource::Evicted(page));
+            }
+        }
+        drop(cache);
+        drop(dirty_pages);
+        drop(commit_info);
+        if group.is_empty() {
+            return Ok(Submitted::Ready(self.loaded_pages()));
+        }
+        // The completion also catches a read that failed before this point:
+        // the group keeps its error.
+        Ok(Submitted::Pending(group.build()))
+    }
+
+    /// Loads the pages that the spill pinned. A savepoint rollback must be
+    /// able to restore them after the spill writes them to the WAL, so they
+    /// are written to the subjournal first.
+    fn load_pinned_pages(&self) -> std::result::Result<Submitted, Box<LimboError>> {
+        let pages: Vec<PageRef> = self
+            .info()
+            .read()
+            .pinned
+            .iter()
+            .map(|p| p.to_page())
+            .collect();
+        for page in &pages {
+            self.pager.subjournal_page_if_required(page)?;
+        }
+        let mut info = self.info().write();
+        info.initialize(pages.len());
+        info.page_sources
+            .extend(pages.into_iter().map(PageSource::Pinned));
+        drop(info);
+        Ok(Submitted::Ready(self.loaded_pages()))
+    }
+
+    fn loaded_pages(&self) -> EffectResult {
+        let pages = self.info().read().page_sources.len();
+        EffectResult::Pages(u32::try_from(pages).expect("a database has at most u32::MAX pages"))
+    }
+
+    /// Encodes the loaded pages as the frames of `range` and submits their
+    /// writes, in batches of at most IOV_MAX frames.
+    fn write_frames(
+        &self,
+        range: FrameRange,
+        db_size: DbSize,
+    ) -> std::result::Result<Completion, Box<LimboError>> {
+        let pager = self.pager;
+        let page_sz = pager.get_page_size_unchecked();
+        let mut commit_info = self.info().write();
+        let mut cache = pager.page_cache.write();
+
+        loop {
+            let cursor = commit_info.page_source_cursor;
+            if cursor >= commit_info.page_sources.len() {
+                break;
+            }
+
+            let total = commit_info.page_sources.len();
+            let is_last = cursor + 1 >= total;
+            // Linear consumption, no lookup required
+            let page = match &commit_info.page_sources[cursor] {
+                PageSource::Cached(page_id) => {
+                    let page_key = PageCacheKey::new(*page_id);
+                    cache
+                        .get(&page_key)?
+                        .expect("page evicted between scan and prepare")
+                }
+                PageSource::Evicted(page) | PageSource::Pinned(page) => page.clone(),
+            };
+            // Defensive check: prepare_frames will read page contents,
+            // which panics if the buffer is not loaded. If we got here
+            // with an unloaded page (e.g. an evicted dirty page whose
+            // backing WAL frame was truncated by a savepoint rollback),
+            // surface an internal error instead of panicking.
+            if !page.is_loaded() {
+                return Err(LimboError::InternalError(format!(
+                    "dirty page {} has no buffer loaded at commit time",
+                    page.get().id()
+                ))
+                .into());
+            }
+            turso_assert!(
+                page.get().overflow_cells.is_empty(),
+                "dirty page still has overflow cells at commit time",
+                { "page_id": page.get().id() }
+            );
+            commit_info.page_source_cursor += 1;
+            commit_info.collected_pages.push(page);
+
+            if commit_info.collected_pages.len() == IOV_MAX || is_last {
+                // Only a commit ends with a commit frame.
+                pager.prepare_collected_frames(
+                    &mut commit_info,
+                    self.wal,
+                    page_sz,
+                    db_size.0,
+                    is_last && self.slot == CoreSlot::Commit,
+                )?;
+            }
+        }
+        drop(cache);
+        let (Some(first), Some(last)) = (
+            commit_info.prepared_frames.first(),
+            commit_info.prepared_frames.last(),
+        ) else {
+            panic!("the core writes frames only when it loaded dirty pages");
+        };
+        turso_assert_eq!(
+            first.metadata.first().map(|(_, frame_id, _)| *frame_id),
+            Some(range.first.0),
+            "the prepared frames start at the reserved range"
+        );
+        turso_assert_eq!(
+            last.final_max_frame,
+            range.last.0,
+            "the prepared frames end at the reserved range"
+        );
+        let wal_file = self.wal.wal_file()?;
+        let mut batch = WriteBatch::new(wal_file);
+        for prepared in &commit_info.prepared_frames {
+            batch.writev(prepared.offset, &prepared.bufs);
+        }
+        let mut group = CompletionGroup::new(|_| {});
+        batch.submit(Some(&mut group))?;
+        Ok(group.build())
+    }
+
+    /// Tags the appended pages with their frames. A page that changed during
+    /// the write keeps no tag: its frame holds older contents. A spill also
+    /// marks the tagged pages spilled, so that the cache can evict them.
+    fn mark_pages_spilled(&self) {
+        let mut info = self.info().write();
+        let mut cache = self.pager.page_cache.write();
+        for batch in &info.prepared_frames {
+            for (page, frame_id, _) in &batch.metadata {
+                if page.try_set_wal_tag(*frame_id, batch.epoch) && self.slot == CoreSlot::Spill {
+                    cache.notify_page_spilled(PageCacheKey::new(page.get().id()));
+                    page.set_spilled();
+                }
+            }
+        }
+        info.prepared_frames.clear();
+    }
+}
+
+/// The shared WAL state of a commit, as the commit core sees it.
+struct PagerCommitShared<'a> {
+    wal: &'a dyn Wal,
+    prepared: &'a [PreparedFrames],
+}
+
+impl WalCommitShared for PagerCommitShared<'_> {
+    fn wal_initialized(&mut self) -> bool {
+        self.wal.wal_is_initialized()
+    }
+
+    fn mark_initialized(&mut self) {
+        self.wal.mark_wal_initialized();
+    }
+
+    fn local_max_frame(&mut self) -> FrameNo {
+        FrameNo(self.wal.get_max_frame())
+    }
+
+    fn is_dirty(&mut self) -> bool {
+        self.wal.is_dirty()
+    }
+
+    fn clear_dirty(&mut self) {
+        self.wal.clear_dirty();
+    }
+
+    fn publish_frames(&mut self, range: FrameRange) {
+        turso_assert_eq!(
+            self.prepared.last().map(|p| p.final_max_frame),
+            Some(range.last.0),
+            "the published frames end at the reserved range"
+        );
+        self.wal.commit_prepared_frames(self.prepared);
+    }
+
+    fn publish_commit(&mut self) {
+        self.wal
+            .finish_append_frames_commit()
+            .expect("publishing a commit does not fail");
+    }
+
+    fn release_locks(&mut self) {
+        self.wal.end_write_tx();
+        self.wal.end_read_tx();
+    }
+
+    fn should_checkpoint(&mut self, threshold: u32) -> bool {
+        self.wal.should_checkpoint(threshold)
+    }
+
+    fn sync_failed(&mut self) -> bool {
+        self.wal.sync_failed()
+    }
+
+    fn mark_sync_failed(&mut self) {
+        self.wal.mark_sync_failed();
+    }
+}
+
+/// The error that a failed commit returns to its caller. `effect_error` is the
+/// error of the last failed effect.
+fn commit_error(err: CommitError, effect_error: Option<CompletionError>) -> LimboError {
+    match err {
+        CommitError::Header(e) | CommitError::HeaderSync(e) | CommitError::Load(e) => {
+            LimboError::CompletionError(match e {
+                IoError::Effect => {
+                    effect_error.expect("the shell keeps the error of a failed effect")
+                }
+                IoError::SyncFailed => CompletionError::IOError(std::io::ErrorKind::Other, "sync"),
+            })
+        }
+        CommitError::Write(_) => LimboError::CompletionError(CompletionError::IOError(
+            std::io::ErrorKind::Other,
+            "write",
+        )),
+        CommitError::Sync(_) => {
+            LimboError::CompletionError(CompletionError::IOError(std::io::ErrorKind::Other, "sync"))
+        }
+        CommitError::Aborted => LimboError::InternalError("the WAL commit was aborted".into()),
     }
 }
 
@@ -1762,10 +2153,12 @@ pub struct Pager {
     /// represent case where value is not set.
     schema_cookie: AtomicU64,
     free_page_state: RwLock<FreePageState>,
-    /// State machine for async cache spilling.
+    /// State machine for async cache spilling to a database without a WAL.
     spill_state: RwLock<SpillState>,
-    /// State machine for async cacheflush operation.
-    cacheflush_state: RwLock<CacheFlushState>,
+    /// The WAL commit core of a spill to the WAL.
+    spill_info: RwLock<CommitInfo>,
+    /// The WAL commit core of a cacheflush.
+    cacheflush_info: RwLock<CommitInfo>,
     /// Maximum number of pages allowed in the database. Default is 1073741823 (SQLite default).
     max_page_count: AtomicU32,
     header_ref_state: RwLock<HeaderRefState>,
@@ -1954,33 +2347,12 @@ enum FreePageState {
     NewTrunk { page: Arc<Page> },
 }
 
-/// State machine for async cache spilling.
-/// Tracks progress of writing dirty pages to WAL or disk.
+/// State machine for async cache spilling to a database without a WAL.
 #[derive(Debug, Default, Clone)]
 enum SpillState {
     #[default]
     /// No spill operation in progress
     Idle,
-    /// Lazily initializing the WAL header before the first spill write.
-    /// Waiting for the header write (and possible truncate) to complete.
-    /// The pinned pages destined for spilling are carried across the yield.
-    PreparingWalStart {
-        pages: Vec<PinGuard>,
-        completion: Completion,
-    },
-    /// WAL header written; waiting for the fsync that marks the WAL
-    /// initialized before we append spill frames.
-    PreparingWalFinish {
-        pages: Vec<PinGuard>,
-        completion: Completion,
-    },
-    /// WAL spill in progress, waiting for write completions
-    WritingToWal {
-        /// Pinned pages being spilled
-        pages: Vec<PinGuard>,
-        /// Completions to wait for
-        completions: Vec<Completion>,
-    },
     /// Writing ephemeral tables pages directly to disk
     WritingToDisk {
         /// Pages being spilled
@@ -1988,43 +2360,6 @@ enum SpillState {
         /// Completions to wait for
         completions: Vec<Completion>,
     },
-}
-enum CacheFlushStep {
-    /// Yield to caller with pending I/O, resume with given phase
-    Yield(CacheFlushState, IOCompletions),
-    /// Continue immediately to next phase (no I/O wait)
-    Continue(CacheFlushState),
-    /// Flush complete, return accumulated completions
-    Done(Vec<Completion>),
-}
-
-#[derive(Default)]
-pub enum CacheFlushState {
-    #[default]
-    Init,
-    WalPrepareStart {
-        dirty_ids: Vec<usize>,
-        completion: Completion,
-    },
-    WalPrepareFinish {
-        dirty_ids: Vec<usize>,
-        completion: Completion,
-    },
-    Collecting(CollectingState),
-    WaitingForRead {
-        state: CollectingState,
-        page_id: usize,
-        page: PageRef,
-        completion: Completion,
-    },
-}
-
-#[derive(Default)]
-pub struct CollectingState {
-    pub dirty_ids: Vec<usize>,
-    pub current_idx: usize,
-    pub collected_pages: Vec<PageRef>,
-    pub completions: Vec<Completion>,
 }
 
 impl Pager {
@@ -2054,16 +2389,7 @@ impl Pager {
             pages_dirtied_count: AtomicU64::new(0),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
-            commit_info: RwLock::new(CommitInfo {
-                group: None,
-                completion_group: None,
-                pending_sync: None,
-                state: CommitState::PrepareWal,
-                collected_pages: Vec::new(),
-                prepared_frames: Vec::new(),
-                page_sources: Vec::new(),
-                page_source_cursor: 0,
-            }),
+            commit_info: RwLock::new(CommitInfo::default()),
             syncing: Arc::new(AtomicBool::new(false)),
             checkpoint_state: RwLock::new(CheckpointState::default()),
             buffer_pool,
@@ -2073,7 +2399,8 @@ impl Pager {
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
             free_page_state: RwLock::new(FreePageState::Start),
             spill_state: RwLock::new(SpillState::Idle),
-            cacheflush_state: RwLock::new(CacheFlushState::default()),
+            spill_info: RwLock::new(CommitInfo::default()),
+            cacheflush_info: RwLock::new(CommitInfo::default()),
             allocate_page_state: RwLock::new(AllocatePageState::Start),
             max_page_count: AtomicU32::new(DEFAULT_MAX_PAGE_COUNT),
             header_ref_state: RwLock::new(HeaderRefState::Start),
@@ -3573,11 +3900,11 @@ impl Pager {
             // Parent statement will handle the transaction commit.
             return Ok(IOResult::Done(()));
         }
-        let Some(wal) = self.wal.as_ref() else {
+        if self.wal.is_none() {
             // TODO: Unsure what the semantics of "end_tx" is for in-memory databases, ephemeral tables and ephemeral indexes.
             self.clear_savepoints()?;
             return Ok(IOResult::Done(()));
-        };
+        }
 
         let complete_commit = || {
             if update_transaction_state {
@@ -3585,74 +3912,60 @@ impl Pager {
             }
             self.commit_wal_end();
         };
-
-        loop {
-            let commit_state = self.commit_info.read().state;
-            tracing::debug!("commit_state: {:?}", commit_state);
-            // we separate auto-checkpoint from the commit in order for checkpoint to be able to backfill WAL till the end
-            // (including new frames from current transaction)
-            // otherwise, we will be unable to do WAL restart
-            match commit_state {
-                CommitState::AutoCheckpoint => {
-                    let checkpoint_result = self.checkpoint(
-                        CheckpointMode::Passive {
-                            upper_bound_inclusive: None,
-                        },
-                        sync_mode,
-                        false,
-                    );
-                    match checkpoint_result {
-                        Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
-                        Ok(IOResult::Done(_)) => complete_commit(),
-                        Err(err) => {
-                            tracing::debug!("auto-checkpoint failed: {err}");
-                            complete_commit();
-                            self.cleanup_after_auto_checkpoint_failure();
-                        }
-                    }
-                    self.clear_savepoints()?;
-                    return Ok(IOResult::Done(()));
-                }
-                _ => {
-                    return_if_io!(self.commit_wal(
-                        connection.wal_auto_actions(),
-                        connection.get_wal_autocheckpoint(),
-                        sync_mode,
-                        connection.get_data_sync_retry(),
-                    ));
-
-                    let schema_did_change = match connection.get_tx_state() {
-                        TransactionState::Write { schema_did_change } => schema_did_change,
-                        _ => false,
-                    };
-
-                    wal.end_write_tx();
-                    wal.end_read_tx();
-
-                    tracing::debug!("commit_tx: schema_did_change={schema_did_change}");
-                    if schema_did_change {
-                        let schema = connection.schema.read().clone();
-                        connection.db.update_schema_if_newer(schema);
-                    }
-
-                    if self.commit_info.read().state != CommitState::AutoCheckpoint {
-                        complete_commit();
-                        self.clear_savepoints()?;
-                        return Ok(IOResult::Done(()));
-                    }
-
-                    // The commit is durable and the WAL locks are released; only
-                    // the auto-checkpoint remains. Clear the transaction state now
-                    // so an abort during the checkpoint does not try to roll back
-                    // the committed transaction. Savepoints stay until the
-                    // checkpoint finishes: a re-entered RELEASE must still find
-                    // them (see release_named_savepoint).
-                    if update_transaction_state {
-                        connection.set_tx_state(TransactionState::None);
-                    }
+        let publish_schema = || {
+            let schema_did_change = match connection.get_tx_state() {
+                TransactionState::Write { schema_did_change } => schema_did_change,
+                _ => false,
+            };
+            tracing::debug!("commit_tx: schema_did_change={schema_did_change}");
+            if schema_did_change {
+                let schema = connection.schema.read().clone();
+                connection.db.update_schema_if_newer(schema);
+            }
+        };
+        // The commit is durable and the WAL locks are released; only the
+        // auto-checkpoint remains. Clear the transaction state now so an
+        // abort during the checkpoint does not try to roll back the committed
+        // transaction. Savepoints stay until the checkpoint finishes: a
+        // re-entered RELEASE must still find them (see
+        // release_named_savepoint).
+        let before_checkpoint = || {
+            publish_schema();
+            if update_transaction_state {
+                connection.set_tx_state(TransactionState::None);
+            }
+        };
+        let cfg = CommitCfg {
+            mode: Mode::Commit,
+            sync_full: sync_mode == SyncMode::Full,
+            data_sync_retry: connection.get_data_sync_retry(),
+            ckpt_threshold: connection.get_wal_autocheckpoint(),
+            // The auto-checkpoint runs after the commit, so that it can
+            // backfill the WAL up to the end, including the frames of this
+            // transaction. Otherwise it cannot restart the WAL.
+            auto_ckpt: connection
+                .wal_auto_actions()
+                .contains(WalAutoActions::Checkpoint),
+            release_locks: true,
+        };
+        match return_if_io!(self.commit_wal_core(cfg, sync_mode, &before_checkpoint)) {
+            Outcome::Committed => {
+                publish_schema();
+                complete_commit();
+            }
+            Outcome::CommittedNeedsCheckpoint => {
+                let checkpoint_failed = self.commit_info.read().checkpoint_failed;
+                complete_commit();
+                if checkpoint_failed {
+                    self.cleanup_after_auto_checkpoint_failure();
                 }
             }
+            Outcome::Appended => {
+                turso_assert_unreachable!("a commit core does not end as an append")
+            }
         }
+        self.clear_savepoints()?;
+        Ok(IOResult::Done(()))
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -4102,279 +4415,24 @@ impl Pager {
         })
     }
 
-    /// Flush all dirty pages to disk (async/re-entrant).
-    /// Unlike commit_wal, this function does not commit, checkpoint nor sync the WAL/Database.
+    /// Writes all dirty pages to the WAL as frames without a commit frame
+    /// (async/re-entrant). Unlike commit_wal, this function does not commit,
+    /// checkpoint nor sync the WAL/Database. It returns when the writes
+    /// finish, so the returned list of completions is empty.
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn cacheflush(&self) -> IOResultOr<Vec<Completion>> {
         let wal = self
             .wal
             .as_ref()
             .ok_or_else(|| LimboError::InternalError("cacheflush() called without WAL".into()))?;
-        let page_sz = self.get_page_size().unwrap_or_default();
-
-        loop {
-            let phase = std::mem::take(&mut *self.cacheflush_state.write());
-
-            match self.cacheflush_step(wal, page_sz, phase)? {
-                CacheFlushStep::Yield(next_phase, io) => {
-                    *self.cacheflush_state.write() = next_phase;
-                    return Ok(IOResult::IO(io));
-                }
-                CacheFlushStep::Continue(next_phase) => {
-                    *self.cacheflush_state.write() = next_phase;
-                }
-                CacheFlushStep::Done(completions) => {
-                    *self.cacheflush_state.write() = CacheFlushState::Init;
-                    return Ok(IOResult::Done(completions));
-                }
-            }
+        // The frames of a spill are published only after their writes
+        // finish. A flush that starts before would reserve the same frames.
+        return_if_io!(self.wait_for_spill_completions());
+        if self.cacheflush_info.read().core.is_none() {
+            self.start_append(CoreSlot::CacheFlush, Vec::new());
         }
-    }
-
-    /// Executes one step of the cache flush state machine.
-    #[inline]
-    fn cacheflush_step(
-        &self,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        phase: CacheFlushState,
-    ) -> Result<CacheFlushStep> {
-        match phase {
-            CacheFlushState::Init => self.cacheflush_init(wal, page_sz),
-            CacheFlushState::WalPrepareStart {
-                dirty_ids,
-                completion,
-            } => self.cacheflush_wal_prepare_start(wal, dirty_ids, completion),
-            CacheFlushState::WalPrepareFinish {
-                dirty_ids,
-                completion,
-            } => self.cacheflush_wal_prepare_finish(dirty_ids, completion),
-            CacheFlushState::Collecting(state) => self.cacheflush_collect(wal, page_sz, state),
-            CacheFlushState::WaitingForRead {
-                state,
-                page_id,
-                page,
-                completion,
-            } => self.cacheflush_handle_read(wal, page_sz, state, page_id, page, completion),
-        }
-    }
-
-    /// Init phase: gather dirty page IDs and begin WAL preparation.
-    fn cacheflush_init(&self, wal: &Arc<dyn Wal>, page_sz: PageSize) -> Result<CacheFlushStep> {
-        let dirty_ids: Vec<usize> = self.dirty_pages.read().iter().map(|x| x as usize).collect();
-
-        if dirty_ids.is_empty() {
-            return Ok(CacheFlushStep::Done(Vec::new()));
-        }
-
-        // Start WAL preparation
-        match wal.prepare_wal_start(page_sz)? {
-            Some(completion) => Ok(CacheFlushStep::Yield(
-                CacheFlushState::WalPrepareStart {
-                    dirty_ids,
-                    completion: completion.clone(),
-                },
-                IOCompletions(completion),
-            )),
-            None => {
-                // No async prep needed, go straight to finish
-                let completion = wal.prepare_wal_finish(self.get_sync_type())?;
-                Ok(CacheFlushStep::Yield(
-                    CacheFlushState::WalPrepareFinish {
-                        dirty_ids,
-                        completion: completion.clone(),
-                    },
-                    IOCompletions(completion),
-                ))
-            }
-        }
-    }
-
-    #[inline]
-    /// Wait for WAL prepare_start, then call prepare_finish.
-    fn cacheflush_wal_prepare_start(
-        &self,
-        wal: &Arc<dyn Wal>,
-        dirty_ids: Vec<usize>,
-        completion: Completion,
-    ) -> Result<CacheFlushStep> {
-        if !completion.succeeded() {
-            return Ok(CacheFlushStep::Yield(
-                CacheFlushState::WalPrepareStart {
-                    dirty_ids,
-                    completion: completion.clone(),
-                },
-                IOCompletions(completion),
-            ));
-        }
-
-        let finish_completion = wal.prepare_wal_finish(self.get_sync_type())?;
-        Ok(CacheFlushStep::Yield(
-            CacheFlushState::WalPrepareFinish {
-                dirty_ids,
-                completion: finish_completion.clone(),
-            },
-            IOCompletions(finish_completion),
-        ))
-    }
-
-    #[inline]
-    /// Wait for WAL prepare_finish, then start collecting pages.
-    fn cacheflush_wal_prepare_finish(
-        &self,
-        dirty_ids: Vec<usize>,
-        completion: Completion,
-    ) -> Result<CacheFlushStep> {
-        if !completion.succeeded() {
-            return Ok(CacheFlushStep::Yield(
-                CacheFlushState::WalPrepareFinish {
-                    dirty_ids,
-                    completion: completion.clone(),
-                },
-                IOCompletions(completion),
-            ));
-        }
-
-        Ok(CacheFlushStep::Continue(CacheFlushState::Collecting(
-            CollectingState {
-                dirty_ids,
-                current_idx: 0,
-                collected_pages: Vec::new(),
-                completions: Vec::new(),
-            },
-        )))
-    }
-
-    #[inline]
-    /// Main collection loop: fetch pages from cache, handle evictions, write batches.
-    fn cacheflush_collect(
-        &self,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        mut state: CollectingState,
-    ) -> Result<CacheFlushStep> {
-        while state.current_idx < state.dirty_ids.len() {
-            let page_id = state.dirty_ids[state.current_idx];
-            let cache_result = self.page_cache.write().get(&PageCacheKey::new(page_id))?;
-
-            match cache_result {
-                Some(page) => {
-                    trace!(
-                        "cacheflush(page={}, page_type={:?})",
-                        page_id,
-                        page.get_contents().page_type().ok()
-                    );
-                    state.collected_pages.push(page);
-                    state.current_idx += 1;
-                }
-                None => {
-                    // Page evicted, need async read from WAL
-                    trace!("cacheflush: page {} evicted, reading from WAL", page_id);
-                    let (page, completion) =
-                        self.read_page_no_cache(page_id as i64, None, false, None)?;
-
-                    if !completion.succeeded() {
-                        return Ok(CacheFlushStep::Yield(
-                            CacheFlushState::WaitingForRead {
-                                state,
-                                page_id,
-                                page,
-                                completion: completion.clone(),
-                            },
-                            IOCompletions(completion),
-                        ));
-                    }
-
-                    // Sync read completed immediately
-                    trace!(
-                        "cacheflush(page={}, page_type={:?}) [re-read sync]",
-                        page_id,
-                        page.get_contents().page_type().ok()
-                    );
-                    state.collected_pages.push(page);
-                    state.current_idx += 1;
-                }
-            }
-            if Self::should_flush_batch(&state) {
-                self.flush_page_batch(wal, page_sz, &mut state)?;
-            }
-        }
-        // All pages collected and written
-        Ok(CacheFlushStep::Done(state.completions))
-    }
-
-    /// Handle completion of async page read for evicted page.
-    fn cacheflush_handle_read(
-        &self,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        mut state: CollectingState,
-        page_id: usize,
-        page: PageRef,
-        completion: Completion,
-    ) -> Result<CacheFlushStep> {
-        if !completion.succeeded() {
-            if completion.finished() {
-                let err = completion
-                    .get_error()
-                    .expect("finished unsuccessful cacheflush read must have an error");
-                return Err(err.into());
-            }
-            return Ok(CacheFlushStep::Yield(
-                CacheFlushState::WaitingForRead {
-                    state,
-                    page_id,
-                    page,
-                    completion: completion.clone(),
-                },
-                IOCompletions(completion),
-            ));
-        }
-        trace!(
-            "cacheflush(page={}, page_type={:?}) [re-read complete]",
-            page_id,
-            page.get_contents().page_type().ok()
-        );
-        state.collected_pages.push(page);
-        state.current_idx += 1;
-        if Self::should_flush_batch(&state) {
-            self.flush_page_batch(wal, page_sz, &mut state)?;
-        }
-
-        Ok(CacheFlushStep::Continue(CacheFlushState::Collecting(state)))
-    }
-
-    #[inline]
-    fn should_flush_batch(state: &CollectingState) -> bool {
-        let at_capacity = state.collected_pages.len() == IOV_MAX;
-        let at_end = state.current_idx >= state.dirty_ids.len();
-        !state.collected_pages.is_empty() && (at_capacity || at_end)
-    }
-
-    /// Writes accumulated pages to WAL as a single vectored append.
-    #[inline]
-    fn flush_page_batch(
-        &self,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        state: &mut CollectingState,
-    ) -> Result<()> {
-        let pages = std::mem::take(&mut state.collected_pages);
-        // Mark pages as write-pending to detect concurrent modifications
-        for page in &pages {
-            page.set_write_pending();
-        }
-        match wal.append_frames_vectored(pages, page_sz) {
-            Ok(completion) => {
-                state.completions.push(completion);
-                Ok(())
-            }
-            Err(e) => {
-                self.io.cancel(&state.completions)?;
-                self.io.drain_completions(&state.completions)?;
-                Err(e)
-            }
-        }
+        return_if_io!(self.run_append_core(wal, CoreSlot::CacheFlush));
+        Ok(IOResult::Done(Vec::new()))
     }
 
     /// Attempt to spill dirty pages from the cache to make room for new pages.
@@ -4385,213 +4443,89 @@ impl Pager {
     /// For ephemeral tables: writes pages directly to the temp database file.
     #[instrument(skip_all, level = Level::DEBUG)]
     fn try_spill_dirty_pages(&self) -> IOResultOr<()> {
-        loop {
-            let state = self.spill_state.read().clone();
-            match state {
-                SpillState::Idle => {
-                    // Check if spilling is needed
-                    let spill_result = {
-                        let cache = self.page_cache.read();
-                        cache.check_spill(IOV_MAX)
-                    };
-                    match spill_result {
-                        SpillResult::NotNeeded | SpillResult::Disabled => {
+        if self.spill_info.read().core.is_some() {
+            let wal = self
+                .wal
+                .as_ref()
+                .expect("a spill to the WAL requires a WAL");
+            return self.run_append_core(wal, CoreSlot::Spill);
+        }
+        let state = self.spill_state.read().clone();
+        match state {
+            SpillState::Idle => {
+                // Check if spilling is needed
+                let spill_result = {
+                    let cache = self.page_cache.read();
+                    cache.check_spill(IOV_MAX)
+                };
+                match spill_result {
+                    SpillResult::NotNeeded | SpillResult::Disabled => Ok(IOResult::Done(())),
+                    SpillResult::CacheFull => {
+                        tracing::debug!("try_spill_dirty_pages: cache full, no spillable pages");
+                        Ok(IOResult::Done(()))
+                    }
+                    SpillResult::PagesToSpill(pages) => {
+                        if pages.is_empty() {
                             return Ok(IOResult::Done(()));
                         }
-                        SpillResult::CacheFull => {
-                            tracing::debug!(
-                                "try_spill_dirty_pages: cache full, no spillable pages"
+                        tracing::debug!("try_spill_dirty_pages: spilling {} pages", pages.len());
+                        if let Some(wal) = self.wal.as_ref() {
+                            // The spill reserves the frames after the
+                            // published frames. Frames that a commit or a
+                            // cacheflush wrote and did not publish yet would
+                            // get the same frame numbers.
+                            turso_assert!(
+                                self.commit_info.read().prepared_frames.is_empty()
+                                    && self.cacheflush_info.read().prepared_frames.is_empty(),
+                                "a spill must not start while other frames wait for their writes"
                             );
-                            return Ok(IOResult::Done(()));
+                            self.start_append(CoreSlot::Spill, pages);
+                            return self.run_append_core(wal, CoreSlot::Spill);
                         }
-                        SpillResult::PagesToSpill(pages) => {
-                            if pages.is_empty() {
-                                return Ok(IOResult::Done(()));
-                            }
-                            let page_count = pages.len();
-                            tracing::debug!("try_spill_dirty_pages: spilling {} pages", page_count);
-                            if let Some(wal) = self.wal.as_ref() {
-                                let page_sz = self.get_page_size().unwrap_or_default();
-
-                                // Ensure WAL is initialized. Most of the time this
-                                // is a no-op (returns None). When it does require
-                                // IO we transition through `PreparingWalStart` /
-                                // `PreparingWalFinish` and yield rather than block,
-                                // carrying the pinned `pages` across each yield.
-                                match wal.prepare_wal_start(page_sz)? {
-                                    Some(c) => {
-                                        *self.spill_state.write() = SpillState::PreparingWalStart {
-                                            pages,
-                                            completion: c,
-                                        };
-                                        // Loop to handle the new state (which will
-                                        // yield if the completion isn't finished).
-                                        continue;
-                                    }
-                                    None => {
-                                        // WAL already initialized — append directly.
-                                        return self.spill_append_frames_to_wal(pages);
-                                    }
-                                }
-                            } else {
-                                let mut group = CompletionGroup::new(|_| {});
-                                // Ephemeral table case: write directly to temp file
-                                for page in &pages {
-                                    page.set_write_pending();
-                                }
-                                let completions = self.spill_pages_to_disk(&pages, &mut group)?;
-                                if completions.is_empty() {
-                                    self.finish_ephemeral_spill(&pages);
-                                    return Ok(IOResult::Done(()));
-                                }
-                                *self.spill_state.write() =
-                                    SpillState::WritingToDisk { pages, completions };
-                                io_yield_one!(group.build());
-                            }
-                        }
-                    }
-                }
-                SpillState::PreparingWalStart { pages, completion } => {
-                    if !completion.succeeded() {
-                        io_yield_one!(completion);
-                    }
-                    // Header (and any truncate) durable — issue the fsync that
-                    // marks the WAL initialized.
-                    let wal = self.wal.as_ref().expect("PreparingWalStart requires a WAL");
-                    let finish_c = wal.prepare_wal_finish(self.get_sync_type())?;
-                    *self.spill_state.write() = SpillState::PreparingWalFinish {
-                        pages,
-                        completion: finish_c,
-                    };
-                    continue;
-                }
-                SpillState::PreparingWalFinish { pages, completion } => {
-                    if !completion.succeeded() {
-                        io_yield_one!(completion);
-                    }
-                    // WAL is now initialized; append the spill frames.
-                    return self.spill_append_frames_to_wal(pages);
-                }
-                SpillState::WritingToWal { pages, completions } => {
-                    for c in &completions {
-                        if !c.succeeded() {
-                            io_yield_one!(c.clone());
-                        }
-                    }
-                    // All I/O complete, pages are now in WAL.
-                    // Mark spilled pages so they can be evicted while dirty.
-                    // Only do so if page wasn't modified since write started (each page has valid wal_tag).
-                    let mut spilled_count = 0;
-                    {
-                        let mut cache = self.page_cache.write();
+                        let mut group = CompletionGroup::new(|_| {});
+                        // Ephemeral table case: write directly to temp file
                         for page in &pages {
-                            if page.has_wal_tag() {
-                                let key = PageCacheKey::new(page.get().id());
-                                cache.notify_page_spilled(key);
-                                page.set_spilled();
-                                spilled_count += 1;
-                            } else {
-                                // Page was modified during write, it will need to be re-spilled
-                                tracing::debug!(
-                                "try_spill_dirty_pages: page {} modified during write, not marking as spilled",
-                                page.get().id()
-                            );
-                            }
+                            page.set_write_pending();
                         }
-                    }
-                    if spilled_count == 0 && !pages.is_empty() {
-                        tracing::warn!(
-                        "try_spill_dirty_pages: no pages marked as spilled out of {}, all were modified during write",
-                        pages.len()
-                    );
-                    }
-                    *self.spill_state.write() = SpillState::Idle;
-                    trace!(
-                        "try_spill_dirty_pages: successfully spilled {} / {} pages to WAL",
-                        spilled_count,
-                        pages.len(),
-                    );
-                    return Ok(IOResult::Done(()));
-                }
-                SpillState::WritingToDisk { pages, completions } => {
-                    let all_done = completions.iter().all(|c| c.succeeded());
-                    if !all_done {
-                        for c in &completions {
-                            if !c.succeeded() {
-                                io_yield_one!(c.clone());
-                            }
+                        let completions = self.spill_pages_to_disk(&pages, &mut group)?;
+                        if completions.is_empty() {
+                            self.finish_ephemeral_spill(&pages);
+                            return Ok(IOResult::Done(()));
                         }
-                    }
-                    // All I/O complete, finish ephemeral spill
-                    self.finish_ephemeral_spill(&pages);
-                    *self.spill_state.write() = SpillState::Idle;
-                    trace!(
-                        "try_spill_dirty_pages: successfully spilled {} pages to disk",
-                        pages.len()
-                    );
-                    return Ok(IOResult::Done(()));
-                }
-            }
-        }
-    }
-
-    /// Append the prepared spill `pages` as WAL frames. Returns `Done` if
-    /// the write completed synchronously, otherwise transitions to
-    /// `SpillState::WritingToWal` and yields the write completion. The WAL
-    /// must already be initialized (callers route through `PreparingWal*`
-    /// first).
-    fn spill_append_frames_to_wal(&self, pages: Vec<PinGuard>) -> IOResultOr<()> {
-        let wal = self
-            .wal
-            .as_ref()
-            .expect("spill_append_frames_to_wal requires a WAL");
-        let page_sz = self.get_page_size().unwrap_or_default();
-        let wal_pages: Vec<PageRef> = pages
-            .iter()
-            .map(|p| -> Result<PageRef> {
-                self.subjournal_page_if_required(p)?;
-                // Set write_pending on all pages before WAL write so callback can
-                // detect mid-write modifications.
-                p.set_write_pending();
-                Ok(p.to_page())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let c = wal.append_frames_vectored(wal_pages, page_sz)?;
-
-        if c.succeeded() {
-            // Synchronous completion, WAL tags already set by callback.
-            {
-                let mut cache = self.page_cache.write();
-                for page in &pages {
-                    if page.has_wal_tag() {
-                        let key = PageCacheKey::new(page.get().id());
-                        cache.notify_page_spilled(key);
-                        page.set_spilled();
+                        *self.spill_state.write() =
+                            SpillState::WritingToDisk { pages, completions };
+                        io_yield_one!(group.build());
                     }
                 }
             }
-            *self.spill_state.write() = SpillState::Idle;
-            return Ok(IOResult::Done(()));
+            SpillState::WritingToDisk { pages, completions } => {
+                for c in &completions {
+                    if !c.succeeded() {
+                        io_yield_one!(c.clone());
+                    }
+                }
+                // All I/O complete, finish ephemeral spill
+                self.finish_ephemeral_spill(&pages);
+                *self.spill_state.write() = SpillState::Idle;
+                trace!(
+                    "try_spill_dirty_pages: successfully spilled {} pages to disk",
+                    pages.len()
+                );
+                Ok(IOResult::Done(()))
+            }
         }
-        *self.spill_state.write() = SpillState::WritingToWal {
-            pages,
-            completions: vec![c.clone()],
-        };
-        io_yield_one!(c);
     }
 
     /// Wait for any in-flight spill writes to finish.
     /// This prevents publishing WAL metadata that references frames that are not yet durable.
     fn wait_for_spill_completions(&self) -> IOResultOr<()> {
         loop {
-            let state = self.spill_state.read().clone();
-            if matches!(state, SpillState::Idle) {
+            let idle = self.spill_info.read().core.is_none()
+                && matches!(*self.spill_state.read(), SpillState::Idle);
+            if idle {
                 return Ok(IOResult::Done(()));
             }
-            match self.try_spill_dirty_pages()? {
-                IOResult::Done(()) => continue,
-                IOResult::IO(c) => return Ok(IOResult::IO(c)),
-            }
+            return_if_io!(self.try_spill_dirty_pages());
         }
     }
 
@@ -4659,323 +4593,191 @@ impl Pager {
     /// can be dirty without any dirty pages (frames inserted through
     /// `write_frame_raw` bypass dirty-page tracking), so under
     /// synchronous=FULL this fsyncs even when there is nothing to write.
-    /// If the WAL size is over the checkpoint threshold, it will checkpoint the WAL to
-    /// the database file and then fsync the database file.
     ///
-    /// `allowed_auto_actions` controls automatic WAL maintenance permitted at
-    /// commit time. Only `WalAutoActions::Checkpoint` is consulted here — it
-    /// gates the post-commit auto-checkpoint when `should_checkpoint()` is
-    /// true.
+    /// It does not release the WAL locks and does not run an auto-checkpoint:
+    /// the caller does both.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn commit_wal(
-        &self,
-        allowed_auto_actions: WalAutoActions,
-        checkpoint_threshold: u32,
-        sync_mode: SyncMode,
-        data_sync_retry: bool,
-    ) -> IOResultOr<()> {
-        {
-            let mut commit_info = self.commit_info.write();
-            if commit_info.state == CommitState::PrepareWal {
-                commit_info.reset();
-            }
-        }
-
-        // Wait for spill writes before publishing frames
-        if let IOResult::IO(c) = self.wait_for_spill_completions()? {
-            return Ok(IOResult::IO(c));
-        }
-
-        let result = self.commit_wal_inner(
-            allowed_auto_actions,
-            checkpoint_threshold,
-            sync_mode,
+    pub fn commit_wal(&self, sync_mode: SyncMode, data_sync_retry: bool) -> IOResultOr<()> {
+        let cfg = CommitCfg {
+            mode: Mode::Commit,
+            sync_full: sync_mode == SyncMode::Full,
             data_sync_retry,
-        );
-        if result.is_err() {
-            self.commit_info.write().reset();
-        }
-        result
+            ckpt_threshold: 0,
+            auto_ckpt: false,
+            release_locks: false,
+        };
+        return_if_io!(self.commit_wal_core(cfg, sync_mode, &|| {}));
+        Ok(IOResult::Done(()))
     }
 
     pub fn commit_wal_end(&self) {
         self.commit_info.write().reset();
     }
 
+    /// Runs the WAL commit core (`turso_protocols::wal_commit`) until the commit is
+    /// done or waits for I/O. The commit state is in `commit_info`, so a
+    /// re-entry after a yield continues the commit. An error resets the
+    /// commit state. `before_checkpoint` runs once, before the
+    /// auto-checkpoint starts.
     #[instrument(skip_all, level = Level::DEBUG)]
-    #[aristo::intent("A commit frame must reach stable storage via fsync before the transaction is reported as durable\n", id = "aristos:wal_commit_requires_fsync", verify = "full", parent = "wal_protocol_correctness")]
-    fn commit_wal_inner(
+    fn commit_wal_core(
         &self,
-        allowed_auto_actions: WalAutoActions,
-        checkpoint_threshold: u32,
+        cfg: CommitCfg,
         sync_mode: SyncMode,
-        data_sync_retry: bool,
-    ) -> IOResultOr<()> {
+        before_checkpoint: &dyn Fn(),
+    ) -> IOResultOr<Outcome> {
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("commit_wal() called without WAL");
             return Err(LimboError::InternalError("commit_wal() called without WAL".into()).into());
         };
+        let checkpointing = {
+            let mut commit_info = self.commit_info.write();
+            if commit_info.core.is_none() {
+                commit_info.reset();
+                commit_info.core = Some(CommitCore::new(cfg));
+            }
+            commit_info.effect == Some(Effect::Checkpoint)
+        };
 
+        // Wait for spill writes before publishing frames. The auto-checkpoint
+        // starts after the frames are published.
+        if !checkpointing {
+            if let IOResult::IO(c) = self.wait_for_spill_completions()? {
+                return Ok(IOResult::IO(c));
+            }
+        }
+
+        let result = self.run_commit_core(wal, CoreSlot::Commit, sync_mode, before_checkpoint);
+        if result.is_err() {
+            self.commit_info.write().reset();
+        }
+        result
+    }
+
+    fn core_slot(&self, slot: CoreSlot) -> &RwLock<CommitInfo> {
+        match slot {
+            CoreSlot::Commit => &self.commit_info,
+            CoreSlot::Spill => &self.spill_info,
+            CoreSlot::CacheFlush => &self.cacheflush_info,
+        }
+    }
+
+    /// Starts an append of the WAL commit core in `slot`. A spill gives its
+    /// pinned pages; a cacheflush loads the dirty pages itself.
+    fn start_append(&self, slot: CoreSlot, pinned: Vec<PinGuard>) {
+        let mut info = self.core_slot(slot).write();
+        turso_assert!(info.core.is_none(), "an append starts in an idle slot");
+        info.reset();
+        info.pinned = pinned;
+        info.core = Some(CommitCore::new(CommitCfg {
+            mode: Mode::Append,
+            sync_full: false,
+            data_sync_retry: true,
+            ckpt_threshold: 0,
+            auto_ckpt: false,
+            release_locks: false,
+        }));
+    }
+
+    /// Runs the append in `slot` until it is done or waits for I/O. The
+    /// slot is reset when the append ends, also when it fails.
+    fn run_append_core(&self, wal: &Arc<dyn Wal>, slot: CoreSlot) -> IOResultOr<()> {
+        // An append does not checkpoint, so it does not use the sync mode.
+        let result = self.run_commit_core(wal, slot, SyncMode::Off, &|| {});
+        match result {
+            Ok(IOResult::IO(io)) => Ok(IOResult::IO(io)),
+            Ok(IOResult::Done(outcome)) => {
+                turso_assert_eq!(outcome, Outcome::Appended);
+                self.core_slot(slot).write().reset();
+                Ok(IOResult::Done(()))
+            }
+            Err(err) => {
+                self.core_slot(slot).write().reset();
+                Err(err)
+            }
+        }
+    }
+
+    #[aristo::intent("A commit frame must reach stable storage via fsync before the transaction is reported as durable\n", id = "aristos:wal_commit_requires_fsync", verify = "full", parent = "wal_protocol_correctness")]
+    fn run_commit_core(
+        &self,
+        wal: &Arc<dyn Wal>,
+        slot: CoreSlot,
+        sync_mode: SyncMode,
+        before_checkpoint: &dyn Fn(),
+    ) -> IOResultOr<Outcome> {
+        let exec = CommitExecutor {
+            pager: self,
+            wal,
+            slot,
+            sync_mode,
+        };
+        let info = self.core_slot(slot);
+        let complete = |r: EffectResult| {
+            let mut commit_info = info.write();
+            commit_info.effect = None;
+            commit_info.pending = None;
+            commit_info
+                .core
+                .as_mut()
+                .expect("the caller created the core")
+                .complete(r);
+        };
         loop {
-            let state = self.commit_info.read().state;
-            trace!(?state);
-
-            match state {
-                CommitState::PrepareWal => {
-                    let page_sz = self.get_page_size_unchecked();
-                    let c = wal.prepare_wal_start(page_sz)?;
-                    let Some(c) = c else {
-                        self.commit_info.write().state = CommitState::GetDbSize;
-                        continue;
-                    };
-                    self.commit_info.write().state = CommitState::PrepareWalSync;
-                    if !c.succeeded() {
-                        io_yield_one!(c);
-                    }
-                }
-                CommitState::PrepareWalSync => {
-                    let c = wal.prepare_wal_finish(self.get_sync_type())?;
-                    self.commit_info.write().state = CommitState::GetDbSize;
-                    if !c.succeeded() {
-                        io_yield_one!(c);
-                    }
-                }
-                CommitState::GetDbSize => {
-                    let db_size = return_if_io!(self.with_header(|h| h.database_size));
-                    self.commit_info.write().state = CommitState::ScanAndIssueReads {
-                        db_size: db_size.get(),
-                    };
-                }
-                CommitState::ScanAndIssueReads { db_size } => {
-                    let mut commit_info = self.commit_info.write();
-                    let dirty_pages = self.dirty_pages.read();
-
-                    if dirty_pages.is_empty() {
-                        // No dirty pages to flush, but that does not mean the
-                        // WAL is clean: frames written through
-                        // write_frame_raw() bypass dirty-page tracking, and
-                        // callers (e.g. the sync engine ending a raw-insert
-                        // session) treat this commit as their durability
-                        // barrier. WaitSync fsyncs if the WAL is dirty.
-                        commit_info.state = CommitState::WaitSync;
-                        continue;
-                    }
-                    commit_info.initialize(dirty_pages.len() as usize);
-                    let mut cache = self.page_cache.write();
-
-                    for page_id in dirty_pages.iter() {
-                        let page_id = page_id as usize;
-                        let page_key = PageCacheKey::new(page_id);
-                        if cache.peek(&page_key, false).is_some() {
-                            commit_info.page_sources.push(PageSource::Cached(page_id));
-                        } else {
-                            let group = commit_info
-                                .group
-                                .as_mut()
-                                .expect("initialize() created the group");
-                            let (page, _completion) =
-                                self.read_page_no_cache(page_id as i64, None, false, Some(group))?;
-                            commit_info.page_sources.push(PageSource::Evicted(page));
+            let (effect, pending) = {
+                let commit_info = info.read();
+                (commit_info.effect, commit_info.pending.clone())
+            };
+            if let Some(effect) = effect {
+                let c = match pending {
+                    Some(c) => c,
+                    None => match exec.submit(effect)? {
+                        Submitted::Ready(r) => {
+                            complete(r);
+                            continue;
                         }
-                    }
-                    drop(cache);
-                    drop(dirty_pages);
-                    let issued_reads = !commit_info
-                        .group
-                        .as_ref()
-                        .expect("initialize() created the group")
-                        .is_empty();
-                    if issued_reads {
-                        // WaitBatchedReads also catches a read that failed
-                        // before we got here: the group keeps its error.
-                        commit_info.state = CommitState::WaitBatchedReads { db_size };
-                        continue;
-                    }
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                        Submitted::Poll(io) => return Ok(IOResult::IO(io)),
+                        Submitted::Pending(c) => {
+                            info.write().pending = Some(c.clone());
+                            c
+                        }
+                    },
+                };
+                if CommitExecutor::must_yield(effect, &c) {
+                    io_yield_one!(c);
                 }
-                CommitState::WaitBatchedReads { db_size } => {
-                    let reads = self.commit_completion();
-                    if !reads.finished() {
-                        io_yield_one!(reads);
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if !reads.succeeded() {
-                        return Err(LimboError::CompletionError(reads.get_error().unwrap_or(
-                            CompletionError::IOError(std::io::ErrorKind::Other, "read"),
-                        ))
-                        .into());
-                    }
-                    // All reads complete and successful, proceed to frame preparation
-                    commit_info.completion_group = None;
-                    commit_info.state = CommitState::PrepareFrames { db_size };
-                }
-                CommitState::PrepareFrames { db_size } => {
-                    let page_sz = self.get_page_size_unchecked();
-                    let mut commit_info = self.commit_info.write();
-                    let mut cache = self.page_cache.write();
+                complete(exec.finish(effect, &c));
+                continue;
+            }
 
-                    'inner: loop {
-                        let cursor = commit_info.page_source_cursor;
-                        if cursor >= commit_info.page_sources.len() {
-                            break 'inner;
-                        }
-
-                        let total = commit_info.page_sources.len();
-                        let is_last = cursor + 1 >= total;
-                        // Linear consumption, no lookup required
-                        let page = match &commit_info.page_sources[cursor] {
-                            PageSource::Cached(page_id) => {
-                                let page_key = PageCacheKey::new(*page_id);
-                                cache
-                                    .get(&page_key)?
-                                    .expect("page evicted between scan and prepare")
-                            }
-                            PageSource::Evicted(page) => page.clone(),
-                        };
-                        // Defensive check: prepare_frames will read page contents,
-                        // which panics if the buffer is not loaded. If we got here
-                        // with an unloaded page (e.g. an evicted dirty page whose
-                        // backing WAL frame was truncated by a savepoint rollback),
-                        // surface an internal error instead of panicking.
-                        if !page.is_loaded() {
-                            return Err(LimboError::InternalError(format!(
-                                "dirty page {} has no buffer loaded at commit time",
-                                page.get().id()
-                            ))
-                            .into());
-                        }
-                        turso_assert!(
-                            page.get().overflow_cells.is_empty(),
-                            "dirty page still has overflow cells at commit time",
-                            { "page_id": page.get().id() }
-                        );
-                        commit_info.page_source_cursor += 1;
-                        commit_info.collected_pages.push(page);
-
-                        if commit_info.collected_pages.len() == IOV_MAX || is_last {
-                            self.prepare_collected_frames(
-                                &mut commit_info,
-                                wal,
-                                page_sz,
-                                db_size,
-                                is_last,
-                            )?;
-                        }
+            let step = {
+                let mut commit_info = info.write();
+                let CommitInfo {
+                    core,
+                    prepared_frames,
+                    ..
+                } = &mut *commit_info;
+                let mut shared = PagerCommitShared {
+                    wal: wal.as_ref(),
+                    prepared: prepared_frames,
+                };
+                core.as_mut()
+                    .expect("the caller created the core")
+                    .step(&mut shared)
+            };
+            trace!(?step);
+            match step {
+                Step::Emit(effect) => {
+                    info.write().effect = Some(effect);
+                    if effect == Effect::Checkpoint {
+                        before_checkpoint();
                     }
-                    drop(cache);
-                    if commit_info.prepared_frames.is_empty() {
-                        turso_assert!(
-                            self.dirty_pages.read().is_empty(),
-                            "dirty pages must be empty if no frames prepared"
-                        );
-                        return Ok(IOResult::Done(()));
-                    }
-                    // Submit all WAL writes
-                    let wal_file = wal.wal_file()?;
-                    let mut batch = WriteBatch::new(wal_file);
-                    for prepared in &commit_info.prepared_frames {
-                        batch.writev(prepared.offset, &prepared.bufs);
-                    }
-                    let mut group = CompletionGroup::new(|_| {});
-                    batch.submit(Some(&mut group))?;
-                    commit_info.group = Some(group);
-                    commit_info.completion_group = None;
-                    commit_info.state = CommitState::WaitWrites;
                 }
-                CommitState::WaitWrites => {
-                    let writes = self.commit_completion();
-                    if !writes.finished() {
-                        io_yield_one!(writes);
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if !writes.succeeded() {
-                        commit_info.completion_group = None;
-                        commit_info.prepared_frames.clear();
-                        return Err(LimboError::CompletionError(CompletionError::IOError(
-                            std::io::ErrorKind::Other,
-                            "write",
-                        ))
-                        .into());
-                    }
-                    commit_info.completion_group = None;
-                    // All writes complete; WaitSync submits the WAL fsync if
-                    // one is owed.
-                    commit_info.state = CommitState::WaitSync;
+                Step::Done(outcome) => return Ok(IOResult::Done(outcome)),
+                Step::Failed(err) => {
+                    let effect_error = info.write().effect_error.take();
+                    return Err(commit_error(err, effect_error).into());
                 }
-                // To protect against partial writes, we MUST ensure that all write Completions
-                // finish before submitting the fsync. It is possible that a partial write will
-                // cause an IO backend to resubmit the write (particularly with io_uring) and we
-                // cannot have the fsync submitted before all writes are fully done, even if
-                // they are IO_LINK'd together or we submit the fsync with IO_DRAIN, the only way
-                // to ensure durability in the case of partial writes is to ensure the pwritev
-                // completes before the fsync is submitted.
-                CommitState::WaitSync => {
-                    // A pending fsync means a previous entry into this state
-                    // already submitted it; wait on it instead of submitting
-                    // a second one.
-                    let pending = self.commit_info.read().pending_sync.clone();
-                    let need_fsync =
-                        !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
-                    let sync_c = match pending {
-                        Some(c) => Some(c),
-                        None if sync_mode == SyncMode::Full && need_fsync => {
-                            let sync_c = wal.sync(self.get_sync_type())?;
-                            self.commit_info.write().pending_sync = Some(sync_c.clone());
-                            Some(sync_c)
-                        }
-                        None => None,
-                    };
-                    if let Some(sync_c) = sync_c {
-                        // Wait for fsync to complete
-                        if !sync_c.finished() {
-                            io_yield_one!(sync_c);
-                        }
-                        // Check for fsync error as we might need to panic on data_sync_retry=off
-                        let mut commit_info = self.commit_info.write();
-                        if !sync_c.succeeded() {
-                            commit_info.pending_sync = None;
-                            commit_info.prepared_frames.clear();
-
-                            if !data_sync_retry {
-                                panic!(
-                                    "fsync error (data_sync_retry=off): {:?}",
-                                    sync_c.get_error()
-                                );
-                            }
-                            return Err(LimboError::CompletionError(CompletionError::IOError(
-                                std::io::ErrorKind::Other,
-                                "sync",
-                            ))
-                            .into());
-                        }
-                        commit_info.pending_sync = None;
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if commit_info.prepared_frames.is_empty() {
-                        // Nothing to publish: the frames this fsync covered
-                        // published themselves via finish_append_frames_commit()
-                        // when they were appended.
-                        return Ok(IOResult::Done(()));
-                    }
-                    commit_info.state = CommitState::WalCommitDone;
-                }
-                CommitState::WalCommitDone => {
-                    // all I/O complete, NOW it's safe to advance WAL state
-                    let mut commit_info = self.commit_info.write();
-                    wal.commit_prepared_frames(&commit_info.prepared_frames);
-                    wal.finalize_committed_pages(&commit_info.prepared_frames);
-                    wal.finish_append_frames_commit()?;
-                    self.dirty_pages.write().clear();
-                    commit_info.prepared_frames.clear();
-
-                    let need_checkpoint = allowed_auto_actions.contains(WalAutoActions::Checkpoint)
-                        && wal.should_checkpoint(checkpoint_threshold);
-                    if need_checkpoint {
-                        commit_info.state = CommitState::AutoCheckpoint;
-                    }
-                    return Ok(IOResult::Done(()));
-                }
-                CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
             }
         }
     }
@@ -5003,23 +4805,6 @@ impl Pager {
         tracing::debug!("prepare_collected_frames: offset={}", prepared.offset);
         commit_info.prepared_frames.push(prepared);
         Ok(())
-    }
-
-    /// The completion for the reads or writes of the current commit step.
-    /// Builds the step's group on first use and hands out the same
-    /// completion after that.
-    fn commit_completion(&self) -> Completion {
-        let mut commit_info = self.commit_info.write();
-        if let Some(c) = &commit_info.completion_group {
-            return c.clone();
-        }
-        let group = commit_info
-            .group
-            .take()
-            .expect("the commit step issued its IO before waiting on it");
-        let c = group.build();
-        commit_info.completion_group = Some(c.clone());
-        c
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -5171,7 +4956,7 @@ impl Pager {
 
     fn reset_checkpoint_state(&self) {
         self.clear_checkpoint_state();
-        self.commit_info.write().state = CommitState::PrepareWal;
+        self.commit_info.write().core = None;
         *self.header_ref_state.write() = HeaderRefState::Start;
     }
 
@@ -5620,6 +5405,9 @@ impl Pager {
                 CheckpointPhase::Finalize { clear_page_cache } => {
                     let mut state = self.checkpoint_state.write();
                     let mut res = state.result.take().expect("result should be set");
+                    // The DB file is durable here (or the sync mode is OFF). A
+                    // TRUNCATE checkpoint already did this in `truncate_wal`.
+                    wal.finish_restart_log(&mut res);
                     state.phase = CheckpointPhase::NotCheckpointing;
                     state.mode = None;
                     state.lock_source = CheckpointLockSource::Acquire;
@@ -5725,8 +5513,7 @@ impl Pager {
                 ));
             };
             // fsync the wal syncronously before beginning checkpoint
-            let c = wal.sync(self.get_sync_type())?;
-            self.io.wait_for_completion(c)?;
+            wait_for_wal_sync(self.io.as_ref(), || wal.sync(self.get_sync_type()))?;
         }
         if allowed_auto_actions.contains(WalAutoActions::Checkpoint) {
             while let Err(LimboError::Busy) = self.blocking_checkpoint(
@@ -6348,8 +6135,7 @@ impl Pager {
     #[instrument(skip_all, level = Level::DEBUG)]
     #[spec(
         requires: [
-            !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
-                if completions.iter().any(|c| !c.finished()))
+            self.spill_info.read().pending.as_ref().is_none_or(|c| c.finished())
         ],
     )]
     pub fn rollback(&self, schema_did_change: bool, connection: &Connection, is_write: bool) {
@@ -6410,6 +6196,8 @@ impl Pager {
         *self.allocate_page_state.write() = AllocatePageState::Start;
         *self.free_page_state.write() = FreePageState::Start;
         *self.spill_state.write() = SpillState::Idle;
+        self.spill_info.write().reset();
+        self.cacheflush_info.write().reset();
         #[cfg(feature = "autovacuum")]
         {
             let mut vacuum_state = self.vacuum_state.write();
@@ -6786,7 +6574,8 @@ mod tests {
     use crate::util::IOExt;
 
     use super::{
-        default_page1, CacheFlushState, CollectingState, Page, PageRef, Pager, SharedPagerState,
+        default_page1, CommitCfg, CommitCore, Effect, Mode, Page, PageRef, Pager,
+        PagerCommitShared, SharedPagerState, Step,
     };
     use crate::{Buffer, Completion, CompletionError, LimboError};
 
@@ -6830,7 +6619,10 @@ mod tests {
     }
 
     fn pager_with_cache_capacity(cache_capacity: usize, database_pages: u32) -> Arc<Pager> {
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        pager_with_io(Arc::new(MemoryIO::new()), cache_capacity, database_pages)
+    }
+
+    fn pager_with_io(io: Arc<dyn IO>, cache_capacity: usize, database_pages: u32) -> Arc<Pager> {
         let buffer_pool = BufferPool::begin_init(&io, 4096 * 128);
 
         let db_file = Arc::new(DatabaseFile::new(
@@ -6866,6 +6658,61 @@ mod tests {
             pager.io.block(|| pager.allocate_page()).unwrap();
         }
         pager
+    }
+
+    /// A spilled frame must not be visible to readers before its write
+    /// finishes: a reader would read bytes that are not on disk. MemoryYieldIO
+    /// keeps each write pending until `io.step()`, so the test can look at the
+    /// WAL while the frame write is in flight.
+    #[cfg(feature = "io_memory_yield")]
+    #[test]
+    fn spill_frame_hidden_until_write_is_durable() {
+        const CAP: usize = 10;
+        let io: Arc<dyn IO> = Arc::new(crate::io::MemoryYieldIO::new());
+        let pager = pager_with_io(io.clone(), CAP, 1);
+        // Fill the cache with dirty pages and spill none of them yet.
+        pager.set_spill_enabled(false);
+        for _ in 1..CAP {
+            pager.io.block(|| pager.allocate_page()).unwrap();
+        }
+        pager.set_spill_enabled(true);
+        let wal = pager.wal.as_ref().unwrap();
+        let page_ids = 2..=CAP as u64;
+
+        let mut saw_frame_write = false;
+        while let crate::IOResult::IO(_) = pager.try_spill_dirty_pages().unwrap() {
+            saw_frame_write |= matches!(
+                pager.spill_info.read().effect,
+                Some(Effect::WriteFrames { .. })
+            );
+            assert_eq!(wal.get_max_frame(), 0, "the spill published frames early");
+            for id in page_ids.clone() {
+                assert_eq!(
+                    wal.find_frame(id, None).unwrap(),
+                    None,
+                    "page {id} is visible before its frame write finished"
+                );
+            }
+            io.step().unwrap();
+        }
+        assert!(
+            saw_frame_write,
+            "the spill did not wait for its frame write"
+        );
+        assert!(wal.get_max_frame() > 0);
+        let spilled: Vec<u64> = page_ids
+            .filter(|&id| wal.find_frame(id, None).unwrap().is_some())
+            .collect();
+        assert!(!spilled.is_empty(), "the spill published no frames");
+        let mut cache = pager.page_cache.write();
+        for id in spilled {
+            if let Some(page) = cache.peek(&PageCacheKey::new(id as usize), false) {
+                assert!(
+                    page.is_spilled(),
+                    "page {id} has a frame but is not spilled"
+                );
+            }
+        }
     }
 
     /// The page cache capacity is a soft limit, as in SQLite: when every
@@ -6942,27 +6789,37 @@ mod tests {
     #[test]
     fn cacheflush_propagates_failed_page_codec_reread() {
         let pager = pager_with_cache_capacity(5, 2);
-        let page = Arc::new(Page::new(2));
-        page.set_loaded();
+        let wal = pager.wal.as_ref().unwrap();
+        let mut core = CommitCore::new(CommitCfg {
+            mode: Mode::Append,
+            sync_full: false,
+            data_sync_retry: true,
+            ckpt_threshold: 0,
+            auto_ckpt: false,
+            release_locks: false,
+        });
+        let mut shared = PagerCommitShared {
+            wal: wal.as_ref(),
+            prepared: &[],
+        };
+        assert_eq!(core.step(&mut shared), Step::Emit(Effect::LoadDirtyPages));
+        // The read of an evicted page failed while the flush waited for it.
         let completion =
             Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));
         completion.error(CompletionError::PageCodecError { page_idx: 2 });
-        *pager.cacheflush_state.write() = CacheFlushState::WaitingForRead {
-            state: CollectingState::default(),
-            page_id: 2,
-            page,
-            completion,
-        };
+        {
+            let mut info = pager.cacheflush_info.write();
+            info.core = Some(core);
+            info.effect = Some(Effect::LoadDirtyPages);
+            info.pending = Some(completion);
+        }
 
         let err = pager.cacheflush().unwrap_err();
         assert!(matches!(
             *err,
             LimboError::CompletionError(CompletionError::PageCodecError { page_idx: 2 })
         ));
-        assert!(matches!(
-            *pager.cacheflush_state.read(),
-            CacheFlushState::Init
-        ));
+        assert!(pager.cacheflush_info.read().core.is_none());
     }
 
     #[test]
