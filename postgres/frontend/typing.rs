@@ -170,14 +170,10 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
         } => Typed::from_core(cast_type(type_name, typer.schema())),
         ast::Expr::Unary(op, inner) => match op {
             ast::UnaryOperator::Not => registered(typer, "bool"),
-            ast::UnaryOperator::BitwiseNot => {
-                custom_operator_type(expr, &[sub(typer, inner)], typer)
-                    .unwrap_or(Typed::Engine(BuiltinType::Integer))
-            }
-            ast::UnaryOperator::Negative => {
+            ast::UnaryOperator::BitwiseNot | ast::UnaryOperator::Negative => {
                 let inner_type = sub(typer, inner);
                 custom_operator_type(expr, core::slice::from_ref(&inner_type), typer)
-                    .unwrap_or_else(|| negated_type(inner_type))
+                    .unwrap_or(Typed::Unknown)
             }
             ast::UnaryOperator::Positive => {
                 unreachable!("without_wrappers looks through unary +")
@@ -330,19 +326,13 @@ fn binary_type(
         | Operator::Divide
         | Operator::Modulus => {
             let types = [sub(typer, lhs), sub(typer, rhs)];
-            custom_operator_type(expr, &types, typer).unwrap_or_else(|| {
-                let [lhs_type, rhs_type] = types;
-                arithmetic_type(
-                    &sqlite_operand_type(lhs_type),
-                    &sqlite_operand_type(rhs_type),
-                )
-            })
+            custom_operator_type(expr, &types, typer).unwrap_or(Typed::Unknown)
         }
         Operator::BitwiseAnd | Operator::BitwiseOr | Operator::LeftShift | Operator::RightShift => {
             custom_operator_type(expr, &[sub(typer, lhs), sub(typer, rhs)], typer)
-                .unwrap_or(Typed::Engine(BuiltinType::Integer))
+                .unwrap_or(Typed::Unknown)
         }
-        Operator::BitwiseNot => Typed::Engine(BuiltinType::Integer),
+        Operator::BitwiseNot => Typed::Unknown,
         Operator::Equals
         | Operator::NotEquals
         | Operator::Less
@@ -385,13 +375,18 @@ fn binary_type(
     }
 }
 
-/// The type of the operator expression `expr` when a custom type's function runs
-/// it: what the function returns. `None` means SQLite's operator runs. An
-/// operator that does not exist, such as `date * 2`, has no type: emitting it
-/// fails. `types` are the operands' types.
+/// The type of the operator expression `expr` when the dialect or a custom
+/// type's function runs it: what the operator gives. `None` means that nothing
+/// chose the operator. An operator that does not exist, such as `date * 2`,
+/// has no type: emitting it fails. `types` are the operands' types.
 fn custom_operator_type(expr: &ast::Expr, types: &[Typed], typer: &ExprTyper) -> Option<Typed> {
     let core_types: Vec<ExprType> = types.iter().cloned().map(Typed::into_core).collect();
-    match typer.operator_call_result(expr, &core_types) {
+    let result = match typer.operator_call_result(expr, &core_types) {
+        Ok(Some(result)) => Ok(Some(result)),
+        Ok(None) => typer.chosen_operator_result(expr, &core_types),
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(Some(result)) => Some(call_result_type(&result, typer)),
         Ok(None) => None,
         Err(_) => Some(Typed::Unknown),
@@ -703,22 +698,16 @@ fn common_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
     }
 }
 
-/// The type of `-x` and `abs(x)`. Negating a decimal written in the statement
-/// gives a decimal, as `-0.5` is one.
+/// The type of `-x` and `abs(x)`: the type of `x`.
 fn negated_type(ty: Typed) -> Typed {
     match ty {
-        Typed::Engine(BuiltinType::Decimal) => ty,
+        Typed::Registered { .. } | Typed::NotKnownYet => ty,
         Typed::Engine(_)
-        | Typed::Registered { .. }
         | Typed::Array { .. }
         | Typed::Untyped
         | Typed::Null
         | Typed::Unknown
-        | Typed::NotKnownYet
-        | Typed::RowValue => arithmetic_type(
-            &Typed::Engine(BuiltinType::Integer),
-            &sqlite_operand_type(ty),
-        ),
+        | Typed::RowValue => Typed::Unknown,
     }
 }
 
@@ -726,10 +715,13 @@ fn negated_type(ty: Typed) -> Typed {
 /// arguments: `numeric_add` returns a numeric of any precision and scale.
 fn call_result_type(type_name: &ast::Type, typer: &ExprTyper) -> Typed {
     match typer.schema().get_type_def_unchecked(&type_name.name) {
-        Some(type_def) => Typed::Registered {
-            type_def: Arc::clone(type_def),
-            params: Vec::new(),
-        },
+        Some(type_def) => Typed::array(
+            Typed::Registered {
+                type_def: Arc::clone(type_def),
+                params: Vec::new(),
+            },
+            type_name.array_dimensions,
+        ),
         None => Typed::from_core(cast_type(type_name, typer.schema())),
     }
 }
