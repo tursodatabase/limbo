@@ -70,6 +70,7 @@ type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 /// Says whether the type with this name takes no modifier: its `typmodin` in
 /// `pg_type` is 0.
 type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
+type TypeIsUnsupportedCheck = Box<dyn Fn(&str) -> bool>;
 
 /// Translates a PostgreSQL query into Turso's AST
 #[derive(Default)]
@@ -84,6 +85,8 @@ pub struct PostgreSQLTranslator {
     is_scalar_function: Option<ScalarFunctionCheck>,
     /// None when nothing is known about the types, as in tests.
     type_takes_no_modifier: Option<TypeTakesNoModifierCheck>,
+    /// None when nothing is known about the types, as in tests.
+    type_is_unsupported: Option<TypeIsUnsupportedCheck>,
     /// Table name in scope while a generation expression is being translated.
     generation_expression_table: std::cell::RefCell<Option<String>>,
     /// Generated columns already present in the table, used for ADD COLUMN validation.
@@ -131,6 +134,17 @@ impl PostgreSQLTranslator {
         self
     }
 
+    /// A translator that refuses a column of a type with 0A000 when
+    /// `is_unsupported(name)` says that PostgreSQL has the type and tursopg
+    /// does not.
+    pub fn with_unsupported_type_check(
+        mut self,
+        is_unsupported: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
+        self.type_is_unsupported = Some(Box::new(is_unsupported));
+        self
+    }
+
     /// The error for a modifier written after the type `pg_type`, which is
     /// `otherwise` when the type may take a modifier.
     fn type_modifier_error(&self, pg_type: &str, otherwise: ParseError) -> ParseError {
@@ -153,7 +167,21 @@ impl PostgreSQLTranslator {
         otherwise
     }
 
-    fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
+    fn map_column_type(
+        &self,
+        col_def: &pg_query::protobuf::ColumnDef,
+        pg_type: &str,
+        typmods: &[i64],
+    ) -> Result<PgTypeMapping, ParseError> {
+        let element = pg_type.trim_end_matches("[]").to_lowercase();
+        if !col_def.type_name.as_ref().is_some_and(names_user_schema)
+            && self
+                .type_is_unsupported
+                .as_ref()
+                .is_some_and(|is_unsupported| is_unsupported(&element))
+        {
+            return Err(ParseError::not_supported(format!("type \"{element}\"")));
+        }
         let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
             ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -781,7 +809,7 @@ impl PostgreSQLTranslator {
 
         let is_serial = is_serial_type(&pg_type);
 
-        let mapping = self.map_column_type(&pg_type, &typmods)?;
+        let mapping = self.map_column_type(col_def, &pg_type, &typmods)?;
 
         // Serial does NOT imply PRIMARY KEY in PostgreSQL
         let mut is_primary_key = false;
@@ -1615,7 +1643,7 @@ impl PostgreSQLTranslator {
             );
         }
         let typmods = extract_integer_typmods(col_def)?;
-        let mapping = self.map_column_type(&pg_type, &typmods)?;
+        let mapping = self.map_column_type(col_def, &pg_type, &typmods)?;
         let size = match mapping.type_params.as_slice() {
             [p, s] => Some(ast::TypeSize::TypeSize(
                 Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
@@ -7645,7 +7673,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// built-in Turso type exists, otherwise returns the base SQLite type.
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. A pg_type lookup replaces this.
+// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and passes the name of a type that Turso does not have on. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || pg_type.starts_with('_') {
@@ -7716,17 +7744,10 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "CIDR" => "cidr".into(),
         "MACADDR" => "macaddr".into(),
         "MACADDR8" => "macaddr8".into(),
-        "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" => "TEXT".into(),
-        "XML" | "TSVECTOR" | "TSQUERY" => "TEXT".into(),
-        "MONEY" => "REAL".into(),
-        "BIT" | "VARBIT" => "TEXT".into(),
         "OID" => "oid".into(),
         "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
         "REGTYPE" => "regtype".into(),
-        "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" | "REGCONFIG" | "REGDICTIONARY"
-        | "REGNAMESPACE" | "REGROLE" => "INTEGER".into(),
-        "VOID" => "TEXT".into(),
 
         // Unknown types pass through as-is (e.g. user-defined enums).
         // The custom type system will validate at CREATE TABLE time.
@@ -8354,7 +8375,7 @@ fn pg_type_name_to_ast_type(
         // by their PostgreSQL names.
         ("REAL" | "FLOAT4", _) => "float4",
         ("DOUBLE PRECISION" | "FLOAT8", _) => "float8",
-        ("TEXT", false) => "text",
+        ("TEXT", _) => "text",
         ("UUID", _) => "uuid",
         ("MACADDR", false) => "macaddr",
         ("MACADDR8", false) => "macaddr8",
@@ -8364,10 +8385,7 @@ fn pg_type_name_to_ast_type(
         ("NAME", _) => "name",
         ("REGCLASS", _) => "regclass",
         ("REGTYPE", _) => "regtype",
-        ("SERIAL" | "SMALLSERIAL", _) => "INTEGER",
-        ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("MONEY", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -8384,11 +8402,9 @@ fn pg_type_name_to_ast_type(
         // each element so, and the operators see an array of that type.
         ("JSON", _) => "json",
         ("JSONB", _) => "jsonb",
-        // For CAST expressions, map all text-like PG types to TEXT.
         ("VARCHAR", _) => "varchar",
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
-        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
         ("BYTEA", _) => "bytea",
         _ => &pg_type,
     };
@@ -8489,6 +8505,18 @@ fn extract_type_name(col_def: &pg_query::protobuf::ColumnDef) -> Result<String, 
         .as_ref()
         .ok_or_else(|| ParseError::internal_error("column missing type"))?;
     extract_type_name_from_typename(type_name)
+}
+
+/// Whether the type is written with a schema that is not pg_catalog, such as
+/// `public.tid`, which names a type of the user and not the one of PostgreSQL.
+fn names_user_schema(type_name: &pg_query::protobuf::TypeName) -> bool {
+    use pg_query::protobuf::node::Node;
+    match type_name.names.as_slice() {
+        [schema, _] => {
+            !matches!(&schema.node, Some(Node::String(schema)) if schema.sval.eq_ignore_ascii_case("pg_catalog"))
+        }
+        _ => false,
+    }
 }
 
 /// Extract integer type modifiers from a column definition.
