@@ -3641,13 +3641,23 @@ impl Schema {
             // e.g. CREATE TABLE t (a, b, UNIQUE(a, b)), and you can't do something like CREATE TABLE t (a, b, UNIQUE(a, b), c);
             // Hence, we can process the singles first (unique_set.columns.len() == 1), and then the compounds (unique_set.columns.len() > 1).
             let (namespace, table_name) = self.demangle_name(&automatic_index.0);
-            let table = self.get_btree_table(namespace, table_name).ok_or_else(|| {
+            let mut table = self.get_btree_table(namespace, table_name).ok_or_else(|| {
                 LimboError::Corrupt(format!(
                     "sqlite_schema contains automatic index for missing table '{}': indexes={:?}",
                     automatic_index.0, automatic_index.1
                 ))
             })?;
             let mut automatic_indexes = automatic_index.1;
+            // In MVCC mode, rows can be missing during recovery (see below), so
+            // fewer rows do not show a file of an older Turso.
+            if !mvcc_enabled {
+                table = self.merge_unique_sets_like_older_turso(
+                    namespace,
+                    table_name,
+                    table,
+                    automatic_indexes.len(),
+                )?;
+            }
             automatic_indexes.reverse(); // reverse so we can pop() without shifting array elements, while still processing in left-to-right order
 
             // we must process unique_sets in this exact order in order to emit automatic indices schema entries in the same order
@@ -3757,6 +3767,47 @@ impl Schema {
             }
         }
         Ok(())
+    }
+
+    /// Older Turso versions merged two UNIQUE or PRIMARY KEY sets with the
+    /// same columns also when their collations differed, as in
+    /// `UNIQUE (a), UNIQUE (a COLLATE NOCASE)`, and wrote one automatic index
+    /// for them. If `table` has more sets that need an automatic index than
+    /// `index_count`, and that merge gives `index_count` such sets, this puts
+    /// the table with the merged sets in the schema and returns it. Each set
+    /// then has its index, and the file works as it did in these versions.
+    /// Otherwise it returns `table`, and populate_indices reports the missing
+    /// index.
+    fn merge_unique_sets_like_older_turso(
+        &mut self,
+        namespace: NamespaceId,
+        table_name: &str,
+        table: Arc<BTreeTable>,
+        index_count: usize,
+    ) -> Result<Arc<BTreeTable>> {
+        let needs_index = |set: &&UniqueSet| {
+            !(set.is_primary_key
+                && set.columns.len() == 1
+                && table
+                    .get_column(&set.columns[0].name)
+                    .is_some_and(|(_, column)| column.is_rowid_alias()))
+        };
+        if table.unique_sets.iter().filter(needs_index).count() <= index_count {
+            return Ok(table);
+        }
+        let mut unique_sets = table.unique_sets.try_clone()?;
+        remove_duplicate_unique_sets(&mut unique_sets, UniqueSet::has_same_column_names)?;
+        if unique_sets.iter().filter(needs_index).count() != index_count {
+            return Ok(table);
+        }
+        let mut merged = table.as_ref().try_clone()?;
+        merged.unique_sets = unique_sets;
+        let merged = Arc::new(merged);
+        let slot = self
+            .table_mut(namespace, table_name)
+            .expect("populate_indices found the table");
+        *slot = Arc::new(Table::BTree(merged.clone()));
+        Ok(merged)
     }
 
     fn order_persisted_views(
@@ -7976,8 +8027,9 @@ pub fn create_table(
 
     // Of two sets that make the same automatic index, keep the first one, for
     // example of PRIMARY KEY (a, b) and UNIQUE (a DESC, b). PRIMARY KEY (a, b)
-    // and UNIQUE (b, a) make two indexes.
-    remove_duplicate_unique_sets(&mut unique_sets, |a, b| a.has_same_columns(b))?;
+    // and UNIQUE (b, a) make two indexes, and so do UNIQUE (a) and
+    // UNIQUE (a COLLATE NOCASE).
+    remove_duplicate_unique_sets(&mut unique_sets, |a, b| a.has_same_columns(b, &cols))?;
 
     let mut table = BTreeTable {
         root_page,
@@ -8070,15 +8122,41 @@ fn remove_duplicate_unique_sets(
 }
 
 impl UniqueSet {
+    /// Whether `other` makes the same automatic index as this set, as SQLite
+    /// decides in sqlite3CreateIndex: the same columns in the same order, with
+    /// the same collation for each column. The sort orders do not count.
+    /// `table_columns` are the columns of the table. They give the collation
+    /// of a key that has no COLLATE.
+    pub fn has_same_columns(&self, other: &UniqueSet, table_columns: &[Column]) -> bool {
+        self.has_same_column_names(other)
+            && self.columns.iter().zip(&other.columns).all(|(a, b)| {
+                a.effective_collation(table_columns) == b.effective_collation(table_columns)
+            })
+    }
+
     /// Whether `other` has the same columns as this set, in the same order.
-    /// The sort orders do not count.
-    pub fn has_same_columns(&self, other: &UniqueSet) -> bool {
+    /// The sort orders and the collations do not count. Older Turso versions
+    /// merged such sets. See [Schema::merge_unique_sets_like_older_turso].
+    fn has_same_column_names(&self, other: &UniqueSet) -> bool {
         self.columns.len() == other.columns.len()
             && self
                 .columns
                 .iter()
                 .zip(&other.columns)
                 .all(|(a, b)| a.name.eq_ignore_ascii_case(&b.name))
+    }
+}
+
+impl UniqueSetColumn {
+    /// The collation of the key: its COLLATE, else the declared collation of
+    /// its column in `table_columns`, else BINARY.
+    fn effective_collation(&self, table_columns: &[Column]) -> TextCollation {
+        self.collation
+            .or_else(|| {
+                find_column_index_by_name(table_columns, &self.name)
+                    .and_then(|i| table_columns[i].text_collation())
+            })
+            .unwrap_or(TextCollation::Binary)
     }
 }
 

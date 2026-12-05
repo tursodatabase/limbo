@@ -268,6 +268,8 @@ CREATE TABLE assignments (
 );
 ```
 
+Two `UNIQUE` or `PRIMARY KEY` constraints with the same columns in the same order share one automatic index, as in SQLite. The sort directions do not count, but the collations do: each column uses the `COLLATE` of the constraint, else the collation of the column. So `UNIQUE (a), UNIQUE (a COLLATE NOCASE)` makes two indexes, and both are enforced.
+
 ### Sort Order and NULL Placement in Table Constraints
 
 <Info>
