@@ -32,40 +32,103 @@ theorem upd_upd (s : Sys) (i : Nat) (f g : Conn → Conn) :
   simp only [List.getElem?_modify, Function.comp_apply]
   cases s.conns[j]? <;> split <;> rfl
 
-theorem Norm.congr {s s' : Sys} {P X W} (h : Norm s P X W) (hc : s'.wal.map cnt = s.wal.map cnt)
-    (hk : linked 0 s.wal → linked 0 s'.wal) (hwr : s'.written = s.written) : Norm s' P X W :=
-  ⟨hc.trans h.1, hk h.2.1, hwr.trans h.2.2⟩
+/-! ## Frames that change only their state -/
 
-theorem NormIf.congr {s s' : Sys} {P X W} (h : NormIf s P X W) (hc : s'.wal.map cnt = s.wal.map cnt)
-    (hk : linked 0 s.wal → linked 0 s'.wal) (hwr : s'.written = s.written)
-    (hsf : s.syncFailed = true → s'.syncFailed = true) : NormIf s' P X W := by
+/-- `f'` is `f` with another state, and it is durable when `f` is. -/
+def SameF (f f' : Frame) : Prop := f' = { f with st := f'.st } ∧ (f.st = .durable → f'.st = .durable)
+
+theorem SameF.prev {f f' : Frame} (h : SameF f f') : f'.prev = f.prev := by
+  have := congrArg Frame.prev h.1; exact this
+theorem SameF.seq {f f' : Frame} (h : SameF f f') : f'.seq = f.seq := by
+  have := congrArg Frame.seq h.1; exact this
+theorem SameF.cnt {f f' : Frame} (h : SameF f f') : cnt f' = cnt f := by
+  have := congrArg Durability.cnt h.1; exact this
+
+theorem sameF_refl (w : List Frame) : List.Forall₂ SameF w w :=
+  List.forall₂_same.2 fun _ _ => ⟨rfl, id⟩
+
+theorem linked_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') :
+    ∀ {p : Nat}, linked p w → linked p w' := by
+  induction h with
+  | nil => exact id
+  | cons hf _ ih =>
+    intro p hl
+    refine ⟨hf.prev.trans hl.1, ?_⟩
+    rw [hf.seq]; exact ih hl.2
+
+theorem cnt_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') : w'.map cnt = w.map cnt := by
+  induction h with
+  | nil => rfl
+  | cons hf _ ih => simp only [List.map_cons, hf.cnt, ih]
+
+theorem dur_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') :
+    (∀ f ∈ w, f.st = .durable) → ∀ f ∈ w', f.st = .durable := by
+  induction h with
+  | nil => simp
+  | cons hf _ ih =>
+    intro hd f hm
+    simp only [List.mem_cons] at hm hd
+    rcases hm with rfl | hm
+    · exact hf.2 (hd _ (.inl rfl))
+    · exact ih (fun g hg => hd g (.inr hg)) f hm
+
+/-- A fact about the links and sequence numbers of the frames stays. -/
+theorem seq_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') {p : Nat → Nat → Prop} :
+    (∀ f ∈ w, p f.prev f.seq) → ∀ f ∈ w', p f.prev f.seq := by
+  induction h with
+  | nil => simp
+  | cons hf _ ih =>
+    intro hd f hm
+    simp only [List.mem_cons] at hm hd
+    rcases hm with rfl | hm
+    · rw [hf.prev, hf.seq]; exact hd _ (.inl rfl)
+    · exact ih (fun g hg => hd g (.inr hg)) f hm
+
+theorem Norm.congr {s s' : Sys} {B g P X W} (h : Norm s B g P X W)
+    (hw : List.Forall₂ SameF s.wal s'.wal) (hwr : s'.written = s.written) : Norm s' B g P X W := by
+  obtain ⟨A, J, he, hc, hk, hA, hJ, hwt⟩ := h
+  rw [he] at hw
+  have h1 := List.forall₂_take A.length hw
+  have h2 := List.forall₂_drop A.length hw
+  have e1 : (A ++ J).take A.length = A := by simp
+  have e2 : (A ++ J).drop A.length = J := by simp
+  rw [e1] at h1
+  rw [e2] at h2
+  exact ⟨_, _, (List.take_append_drop _ _).symm, (cnt_sameF h1).trans hc, linked_sameF h1 hk,
+    seq_sameF h1 (p := fun _ q => g < q) hA, seq_sameF h2 (p := fun _ q => q ≤ g) hJ, hwr.trans hwt⟩
+
+theorem NormIf.congr {s s' : Sys} {B g P X W} (h : NormIf s B g P X W)
+    (hw : List.Forall₂ SameF s.wal s'.wal) (hwr : s'.written = s.written)
+    (hsf : s.syncFailed = true → s'.syncFailed = true) : NormIf s' B g P X W := by
   intro hs
-  refine (h ?_).congr hc hk hwr
+  refine (h ?_).congr hw hwr
   cases h' : s.syncFailed
   · rfl
   · rw [hsf h'] at hs; exact absurd hs (by decide)
 
-theorem WSt.congr {s s' : Sys} {P i tx sp c b} (h : WSt s P i tx sp c b)
-    (hl : lmx s' i = lmx s i) (hm : mf s' = mf s) (hc : s'.wal.map cnt = s.wal.map cnt)
-    (hk : linked 0 s.wal → linked 0 s'.wal) (hd : allDur s → allDur s')
+theorem WSt.congr {s s' : Sys} {B g P i tx sp c b} (h : WSt s B g P i tx sp c b)
+    (hl : lmx s' i = lmx s i) (hm : mf s' = mf s) (hw : List.Forall₂ SameF s.wal s'.wal)
+    (hd : allDur s → allDur s')
     (hwr : s'.written = s.written) (hsf : s.syncFailed = true → s'.syncFailed = true) :
-    WSt s' P i tx sp c b := by
-  have hlen : s'.wal.length = s.wal.length := by simpa using congrArg List.length hc
-  have hN : ∀ {X W}, Norm s P X W → Norm s' P X W := fun h => h.congr hc hk hwr
-  have hNI : ∀ {X W}, NormIf s P X W → NormIf s' P X W := fun h => h.congr hc hk hwr hsf
+    WSt s' B g P i tx sp c b := by
+  have hlen : s'.wal.length = s.wal.length := hw.length_eq.symm
+  have hN : ∀ {X W}, Norm s B g P X W → Norm s' B g P X W := fun h => h.congr hw hwr
+  have hNI : ∀ {X W}, NormIf s B g P X W → NormIf s' B g P X W := fun h => h.congr hw hwr hsf
   cases h <;> constructor <;> first | assumption | exact hN ‹_› | exact hNI ‹_› | exact hd ‹_› | exact hsf ‹_› | (simp only [hl, hm, hlen]; assumption)
 
-theorem NJ.congr {s s' : Sys} {P P' : List Tx} {J : Job} (h : NJ s P J) (hm : mf s ≤ mf s')
-    (hP : ∀ t ∈ P, t ∈ P') : NJ s' P' J := by
+theorem RetOk.congr {B P B' P' : List Tx} {ret} (h : RetOk B P ret)
+    (hP : ∀ t ∈ B ++ P, t ∈ B' ++ P') : RetOk B' P' ret := by
+  rcases h with h | ⟨tx, rg, pg, ht, rfl⟩
+  · exact .inl h
+  · exact .inr ⟨tx, rg, pg, hP _ ht, rfl⟩
+
+theorem NJ.congr {B P B' P' : List Tx} {J : Job} (h : NJ B P J)
+    (hP : ∀ t ∈ B ++ P, t ∈ B' ++ P') : NJ B' P' J := by
   cases J with
   | idle => trivial
   | core tx sp c w => exact ⟨hP _ h.1, h.2⟩
-  | ckpt k ret =>
-    obtain ⟨h1, h2⟩ := h
-    refine ⟨le_trans h1 hm, ?_⟩
-    rcases h2 with h2 | ⟨tx, rg, pg, ht, rfl⟩
-    · exact .inl h2
-    · exact .inr ⟨tx, rg, pg, hP _ ht, rfl⟩
+  | wck c w ret => exact RetOk.congr (B := B) (P := P) h hP
+  | pck c ret => exact RetOk.congr (B := B) (P := P) h hP
 
 theorem OpsOk.congr {s s' : Sys} (h : OpsOk s) (ho : s'.ops = s.ops) (hw : s'.writer = s.writer)
     (hj : ∀ op ∈ s.ops, (s'.conn op.owner).job = (s.conn op.owner).job)
@@ -84,46 +147,104 @@ theorem OpsOk.congr {s s' : Sys} (h : OpsOk s) (ho : s'.ops = s.ops) (hw : s'.wr
 /-- No in-flight fsync belongs to a connection that does not wait for one. -/
 theorem OpsOk.not_owner {s : Sys} {i : Nat} (h : OpsOk s)
     (h1 : ∀ tx c, (s.conn i).job ≠ .core tx false c true)
-    (h2 : ∀ b ret, (s.conn i).job ≠ .ckpt (.syncWal b) ret) : ∀ op ∈ s.ops, op.owner ≠ i := by
+    (h2 : ∀ c ret, (s.conn i).job ≠ .wck c true ret) : ∀ op ∈ s.ops, op.owner ≠ i := by
   intro op hop he
   subst he
-  rcases (h.2 op hop).2 with ⟨_, ⟨tx, c, hj⟩, _⟩ | ⟨_, b, ret, hj⟩
+  rcases (h.2 op hop).2 with ⟨_, ⟨tx, c, hj⟩, _⟩ | ⟨_, c, ret, hj⟩
   · exact h1 tx c hj
-  · exact h2 b ret hj
+  · exact h2 c ret hj
 
-theorem TI.congr {sc} {s s' : Sys} {P} (h : TI sc s P) (hw : s'.wal = s.wal) (hm : mf s' = mf s)
-    (hwr : s.written <+: s'.written) : TI sc s' P := by
-  obtain ⟨L, Y, a, b, c, d, e, f⟩ := h
-  refine ⟨L, Y, hm ▸ a, hw ▸ b, hw ▸ c, hw ▸ d, ?_, ?_⟩
-  · simp only [hw]; exact e
-  · rcases f with f | ⟨F, h1, h2, h3⟩
-    · exact .inl f
+theorem TI.congr {sc} {s s' : Sys} {B g P} (h : TI sc s B g P) (hw : s'.wal = s.wal)
+    (hwr : s.written <+: s'.written) : TI sc s' B g P := by
+  obtain ⟨L, Y, B1, Q, a, b, c, d, e, f, q, y⟩ := h
+  refine ⟨L, Y, B1, Q, a, hw ▸ b, hw ▸ c, hw ▸ d, hw ▸ e, ?_, hw ▸ q, ?_⟩
+  · simp only [hw]; exact f
+  · rcases y with y | ⟨F, h1, h2, h3⟩
+    · exact .inl y
     · exact .inr ⟨F, h1, h2, h3.trans hwr⟩
 
+theorem Guard.congr {s s' : Sys} (h : Guard s) (hn : s'.conns.length = s.conns.length)
+    (hg : ∀ j, guardOf (s'.conn j).job = guardOf (s.conn j).job)
+    (hr : ∀ j, restartOf (s'.conn j).job = restartOf (s.conn j).job)
+    (hl : s'.ckptLock = s.ckptLock) (hc : s'.ckW = s.ckW) (hwr : s.ckW = true → s'.writer = s.writer)
+    (hsl : s'.slotW = s.slotW) : Guard s' where
+  lock := by rw [hl, h.lock, hn]; simp only [hg]
+  one := fun i hi i' hi' a b => h.one i (hn ▸ hi) i' (hn ▸ hi') (hg i ▸ a) (hg i' ▸ b)
+  rst := fun i hi a => hg i ▸ h.rst i (hn ▸ hi) (hr i ▸ a)
+  slots := fun n hn' => by
+    rw [hsl]
+    refine h.slots n ?_
+    rcases hn' with hn' | hn'
+    · exact .inl hn'
+    · exact .inr fun i hi => hr i ▸ hn' i (hn ▸ hi)
+  ckw := fun a => by rw [hl, hwr (hc ▸ a)]; exact h.ckw (hc ▸ a)
+
 /-- `G` holds after a change of the parts of the state that it does not read. -/
-theorem G_frame {sc z} {s s' : Sys} {P} (hG : G sc z s P)
-    (hc : s'.conns = s.conns) (hw : s'.wal = s.wal) (ho : s'.ops = s.ops) (hdd : s'.dbDur = s.dbDur)
-    (hdv : s'.dbVol = s.dbVol) (hm : s'.maxFrame = s.maxFrame) (hnb : s'.nbackfill = s.nbackfill)
-    (hsf : s'.syncFailed = s.syncFailed) (hwr : s'.writer = s.writer) (hwt : s'.written = s.written)
-    (hak : s'.acked = s.acked) : G sc z s' P := by
-  cases s'
-  simp only at hc hw ho hdd hdv hm hnb hsf hwr hwt hak
-  subst hc hw ho hdd hdv hm hnb hsf hwr hwt hak
+theorem G_frame {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P)
+    (h : { s' with errPending := s.errPending, errs := s.errs, marks := s.marks,
+                   ckpts := s.ckpts, cur := s.cur } = s) : G sc z s' B g P := by
+  cases s; cases s'
+  simp only [Sys.mk.injEq] at h
+  obtain ⟨rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, -, rfl, -, -, rfl, rfl⟩ := h
   exact { hG with
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl rfl id id rfl id⟩ }
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+    guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl }
+
+theorem mem_take_mono {α} {l : List α} {a b : Nat} {x : α} (h : a ≤ b) (hx : x ∈ l.take a) :
+    x ∈ l.take b := by
+  rw [show l.take a = (l.take b).take a by rw [List.take_take, Nat.min_eq_left h]] at hx
+  exact List.mem_of_mem_take hx
+
+theorem CkJ.congr {s s' : Sys} {k j : Nat} {J : Job} (h : CkJ s k j J)
+    (hnb : s'.nbackfill = s.nbackfill) (hm : s'.maxFrame = s.maxFrame) (hc : s'.ckW = s.ckW) :
+    CkJ s' k j J := by
+  cases J <;> simp only [CkJ, WckInv, PckInv, mf, hnb, hm, hc] at h ⊢ <;> exact h
+
+theorem conn_upd_job (s : Sys) (i j : Nat) (f : Conn → Conn) (hi : i < s.conns.length)
+    (h : j = i → (f (s.conn i)).job = (s.conn i).job) : ((s.updConn i f).conn j).job = (s.conn j).job := by
+  by_cases hji : j = i
+  · subst hji; rw [conn_upd_self s j f hi]; exact h rfl
+  · rw [conn_upd_ne s i j f hji]
 
 /-- `G` holds after a change of the job (and script) of a connection that
-does not hold the write lock and owns no in-flight fsync. -/
-theorem G_upd {sc z} {s : Sys} {P} {i : Nat} {f : Conn → Conn} (hG : G sc z s P)
+does not hold the write lock and owns no in-flight fsync, when the guard and the
+checkpoint facts stay. -/
+theorem G_upd {sc z} {s : Sys} {B g P} {i : Nat} {f : Conn → Conn} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hown : ∀ op ∈ s.ops, op.owner ≠ i)
     (hs : ∀ t ∈ (f (s.conn i)).script, t ∈ (s.conn i).script)
-    (hJ : NJ s P (f (s.conn i)).job) : G sc z (s.updConn i f) P := by
+    (hJ : NJ B P (f (s.conn i)).job)
+    (hck : ∀ k j, CkJ s k j (s.conn i).job → CkJ s k j (f (s.conn i)).job)
+    (hg : guardOf (f (s.conn i)).job = guardOf (s.conn i).job)
+    (hr : restartOf (f (s.conn i)).job = restartOf (s.conn i).job) : G sc z (s.updConn i f) B g P := by
   have hc : ∀ j, j ≠ i → (s.updConn i f).conn j = s.conn j := fun j h => conn_upd_ne s i j f h
   have hci : (s.updConn i f).conn i = f (s.conn i) := conn_upd_self s i f hi
   have hl := length_upd s i f
-  refine { hG with scr := ?_, wtr := ?_, oth := ?_, ops := ?_ }
+  have hgj : ∀ j, guardOf ((s.updConn i f).conn j).job = guardOf (s.conn j).job := fun j => by
+    by_cases hji : j = i
+    · subst hji; rw [hci]; exact hg
+    · rw [hc j hji]
+  have hrj : ∀ j, restartOf ((s.updConn i f).conn j).job = restartOf (s.conn j).job := fun j => by
+    by_cases hji : j = i
+    · subst hji; rw [hci]; exact hr
+    · rw [hc j hji]
+  obtain ⟨k, j, d1, d2, d3, d4, d5, d6⟩ := hG.db
+  refine { hG with
+    db := ⟨k, j, d1, d2, d3, d4, d5, fun n hn => ?_⟩
+    wnew := fun w hw' => by
+      have hwi : w ≠ i := by rintro rfl; exact hw hw'
+      show ∀ x ∈ List.take (wtop (Sys.conn _ w)) s.wal, g < x.seq
+      rw [hc w hwi]; exact hG.wnew w hw'
+    scr := ?_
+    wtr := ?_
+    oth := ?_
+    ops := ?_
+    guard := hG.guard.congr hl hgj hrj rfl rfl (fun _ => rfl) rfl }
+  · rw [hl] at hn
+    by_cases hni : n = i
+    · subst hni; show CkJ s k j _; rw [hci]; exact hck k j (d6 n hn)
+    · show CkJ s k j _; rw [hc n hni]; exact d6 n hn
   · intro j hj t ht
     rw [hl] at hj
     by_cases hji : j = i
@@ -132,14 +253,14 @@ theorem G_upd {sc z} {s : Sys} {P} {i : Nat} {f : Conn → Conn} (hG : G sc z s 
   · intro w hw'
     have hwi : w ≠ i := by rintro rfl; exact hw hw'
     obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl rfl id id rfl id⟩
+    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl (sameF_refl _) id rfl id⟩
     show (Sys.conn _ w).localMax.val = _
     rw [hc w hwi]
   · intro j hj hwj
     rw [hl] at hj
     by_cases hji : j = i
-    · subst hji; show NJ _ P _; rw [hci]; exact hJ
-    · show NJ _ P _; rw [hc j hji]; exact hG.oth j hj hwj
+    · subst hji; show NJ B P _; rw [hci]; exact hJ
+    · show NJ B P _; rw [hc j hji]; exact hG.oth j hj hwj
   · exact hG.ops.congr rfl rfl (fun op hop => by rw [hc _ (hown op hop)]) hl rfl id
 
 end TursoProtocols.System.EndToEnd

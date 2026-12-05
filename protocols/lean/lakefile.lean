@@ -7,9 +7,8 @@ package turso_protocols
 
 @[default_target] lean_lib TursoProtocols where
   roots := #[`TursoProtocols.Types, `TursoProtocols.FunsExternal, `TursoProtocols.Funs,
-    `TursoProtocols.Proofs.WalCommit, `TursoProtocols.Proofs.Steps, `TursoProtocols.Proofs.Theorems, `TursoProtocols.System.Model, `TursoProtocols.System.Durability]
-  -- FIXME: add `TursoProtocols.System.EndToEnd back when `durable_reach` is proved
-  -- again for the checkpoint cores.
+    `TursoProtocols.Proofs.WalCommit, `TursoProtocols.Proofs.Steps, `TursoProtocols.Proofs.Theorems, `TursoProtocols.System.Model, `TursoProtocols.System.Durability,
+    `TursoProtocols.System.EndToEnd]
 
 /-- Bounded search over the system model: `lake exe wal_search [config-name-part]`. -/
 lean_exe wal_search where

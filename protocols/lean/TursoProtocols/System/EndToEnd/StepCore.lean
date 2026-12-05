@@ -198,7 +198,7 @@ theorem coreStep_fail (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : 
 
 theorem coreStep_emit (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c c' : CommitCore) (s' : Sys) e
     (h : CommitCore.step_once inst c { s with cur := i } = ok (some (.Emit e), c', s')) :
-    (coreStep o s i tx sp c).2 = effect o s' i tx sp c' e := by
+    (coreStep o s i tx sp c).2 = effect s' i tx sp c' e := by
   rw [coreStep, h]; rfl
 
 theorem e_d2 (s : Sys) (i : Nat) (tx : Tx) rg pg r :
@@ -209,7 +209,7 @@ theorem e_d2 (s : Sys) (i : Nat) (tx : Tx) rg pg r :
 
 theorem e_d1 (s : Sys) (i : Nat) (tx : Tx) rg pg :
     (coreStep gateOpts s i tx false ⟨.CheckCheckpoint, commitCfg, rg, pg, none⟩).2 =
-      ckptStart gateOpts { s with cur := i } i (some (tx, ⟨.AwaitCheckpoint, commitCfg, rg, pg, none⟩)) ∨
+      ckptStart { s with cur := i } i (.Passive none) (some (tx, ⟨.AwaitCheckpoint, commitCfg, rg, pg, none⟩)) ∨
     (coreStep gateOpts s i tx false ⟨.CheckCheckpoint, commitCfg, rg, pg, none⟩).2 =
       setJ { s with cur := i } i tx false ⟨.Done .Committed, commitCfg, rg, pg, none⟩ false := by
   by_cases h : 0 < (u32 1).val ∧ (u32 1).val + s.nbackfill < s.maxFrame.val

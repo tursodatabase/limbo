@@ -28,12 +28,14 @@ theorem valid_stop : ∀ (p : Nat) (a : List Frame) (g : Frame) (b : List Frame)
     · simp
 
 /-- Recovery when the WAL holds `flat P ++ Y` up to `L`, linked and durable up
-to the end of `P`, and the frame at `L` (if any) is not durable. -/
+to the end of `P`, and the frame at `L` (if any) is not durable or does not
+link to the frame before it. -/
 theorem recover_gen (s : Sys) (P : List Tx) (L : Nat) (Y : List Cnt) (z : List Nat)
     (hML : (flat P).length ≤ L) (hL : L ≤ s.wal.length)
     (hsh : (s.wal.take L).map cnt = flat P ++ Y) (hlk : linked 0 (s.wal.take L))
     (hdur : ∀ f ∈ s.wal.take (flat P).length, f.st = .durable)
-    (hstop : ∀ h : L < s.wal.length, s.wal[L].st ≠ .durable)
+    (hstop : ∀ h : L < s.wal.length,
+      s.wal[L].st ≠ .durable ∨ s.wal[L].prev ≠ lastSeq 0 (s.wal.take L))
     (hP : ∀ t ∈ P, t.pages ≠ [])
     (Q : Tx → Prop) (hY : (∀ x ∈ Y, x.2.2 = false) ∨ ∃ F, Y = segs F ∧ F.pages ≠ [] ∧ Q F)
     (hdb : applyC (flat P) s.dbDur = applyC (flat P) z) :
@@ -55,7 +57,11 @@ theorem recover_gen (s : Sys) (P : List Tx) (L : Nat) (Y : List Cnt) (z : List N
     by_cases hL' : L < s.wal.length
     · have e := List.take_append_drop L s.wal
       rw [List.drop_eq_getElem_cons hL'] at e
-      have hb := valid_stop 0 (s.wal.take L) s.wal[L] (s.wal.drop (L + 1)) (hstop hL')
+      have hb : (recover.valid (s.wal.take L ++ s.wal[L] :: s.wal.drop (L + 1)) 0).length ≤
+          (s.wal.take L).length := by
+        rcases hstop hL' with h | h
+        · exact valid_stop 0 _ _ _ h
+        · exact valid_break 0 _ _ _ h
       rw [e] at hb
       simpa [Nat.min_eq_left (Nat.le_of_lt hL')] using hb
     · have := (valid_prefix s.wal 0).length_le; omega
@@ -109,6 +115,21 @@ theorem merge_none (d : List Nat) (v : List (Option Nat)) (h : d.length = v.leng
     merge d (v.map fun _ => none) = d := by
   apply List.ext_getElem <;> simp [merge, h]
 
+/-- A backfill of the frames `a + 1 .. m` over a page cache that holds the
+frames up to `j` gives the frames up to `m`, when `a ≤ j ≤ m`. -/
+theorem applyC_drop_take (l : List Cnt) {a j m : Nat} (haj : a ≤ j) (hjm : j ≤ m) (d : List Nat) :
+    applyC ((l.take m).drop a) (applyC (l.take j) d) = applyC (l.take m) d := by
+  have ej : l.take j = l.take a ++ ((l.take m).drop a).take (j - a) := by
+    rw [List.drop_take, List.take_take, Nat.min_eq_left (by omega), ← List.drop_take]
+    conv_lhs => rw [← List.take_append_drop a (l.take j)]
+    rw [List.take_take, Nat.min_eq_left haj]
+  have em : l.take m = l.take a ++ (l.take m).drop a := by
+    conv_lhs => rw [← List.take_append_drop a (l.take m)]
+    rw [List.take_take, Nat.min_eq_left (by omega)]
+  rw [ej, applyC_append, applyC_take]
+  conv_rhs => rw [em]
+  rw [applyC_append]
+
 /-! ## Writing frames -/
 
 theorem lastSeq_eq (p : Nat) (l : List Frame) (h : 0 < l.length) :
@@ -127,14 +148,15 @@ theorem wf_aux (s : Sys) (a : Nat) (ps : List Nat) (v : Nat) (c : Bool) (ha : a 
         { s with wal := s.wal.take a ++ nf ++ s.wal.drop (a + m), seq := s.seq + m } ∧
       nf.map cnt = (seg ps v c).take m ∧
       (linked 0 (s.wal.take a) → linked 0 (s.wal.take a ++ nf)) ∧
-      ∀ f ∈ nf, f.st = .volatile := by
+      (∀ f ∈ nf, f.st = .volatile) ∧
+      ((∀ f ∈ s.wal, f.seq ≤ s.seq) → ∀ f ∈ nf, f.prev < f.seq ∧ s.seq < f.seq ∧ f.seq ≤ s.seq + m) := by
   have hta : (s.wal.take a).length = a := by simp; omega
   intro m
   induction m with
-  | zero => intro _; exact ⟨[], rfl, by cases s; simp, by simp, by simp, by simp⟩
+  | zero => intro _; exact ⟨[], rfl, by cases s; simp, by simp, by simp, by simp, by simp⟩
   | succ m ih =>
     intro hm
-    obtain ⟨nf, hlen, hf, hc, hl, hv⟩ := ih (by omega)
+    obtain ⟨nf, hlen, hf, hc, hl, hv, hs⟩ := ih (by omega)
     rw [List.range_succ, List.foldl_append, hf]
     simp only [List.foldl_cons, List.foldl_nil]
     have hA : (s.wal.take a ++ nf).length = a + m := by simp [hta, hlen]
@@ -161,7 +183,7 @@ theorem wf_aux (s : Sys) (a : Nat) (ps : List Nat) (v : Nat) (c : Bool) (ha : a 
     refine ⟨nf ++ [Frame.mk (ps.getD m 0) v (c && m + 1 == ps.length) (s.seq + m + 1)
       (if a + 1 + m ≤ 1 then 0 else
         ((s.wal.take a ++ nf ++ s.wal.drop (a + m)).getD (a + 1 + m - 2) writeFrames.default).seq)
-      .volatile], by simp [hlen], ?_, ?_, ?_, ?_⟩
+      .volatile], by simp [hlen], ?_, ?_, ?_, ?_, ?_⟩
     · rw [hw, Nat.add_assoc s.seq m 1]
     · rw [List.map_append, hc, List.take_add_one]
       simp [seg, show m < ps.length by omega, cnt]
@@ -183,6 +205,28 @@ theorem wf_aux (s : Sys) (a : Nat) (ps : List Nat) (v : Nat) (c : Bool) (ha : a 
       rcases hf with hf | rfl
       · exact hv f hf
       · rfl
+    · intro hseq f hf
+      simp only [List.mem_append, List.mem_singleton] at hf
+      rcases hf with hf | rfl
+      · obtain ⟨a1, a2, a3⟩ := hs hseq f hf; exact ⟨a1, a2, by omega⟩
+      · have hL : ∀ x ∈ s.wal.take a ++ nf ++ s.wal.drop (a + m), x.seq ≤ s.seq + m := by
+          intro x hx
+          simp only [List.mem_append] at hx
+          rcases hx with (hx | hx) | hx
+          · have := hseq x (List.mem_of_mem_take hx); omega
+          · exact (hs hseq x hx).2.2
+          · have := hseq x (List.mem_of_mem_drop hx); omega
+        refine ⟨?_, by dsimp only; omega, by dsimp only; omega⟩
+        dsimp only
+        split
+        · omega
+        · rw [List.getD_eq_getElem?_getD]
+          cases h : (s.wal.take a ++ nf ++ s.wal.drop (a + m))[a + 1 + m - 2]? with
+          | none => simp [writeFrames.default]
+          | some x =>
+            obtain ⟨hk, e⟩ := List.getElem?_eq_some_iff.1 h
+            have := hL x (e ▸ List.getElem_mem hk)
+            simp only [Option.getD_some]; omega
 
 /-- `writeFrames` from position `a + 1` replaces the frames from `a` with new
 volatile frames that hold `seg ps v c`. -/
@@ -190,9 +234,10 @@ theorem writeFrames_eq (s : Sys) (a : Nat) (ps : List Nat) (v : Nat) (c : Bool) 
     ∃ nf : List Frame, writeFrames s (a + 1) ps v c =
         { s with wal := s.wal.take a ++ nf ++ s.wal.drop (a + ps.length), seq := s.seq + ps.length } ∧
       nf.length = ps.length ∧ nf.map cnt = seg ps v c ∧
-      (linked 0 (s.wal.take a) → linked 0 (s.wal.take a ++ nf)) ∧ ∀ f ∈ nf, f.st = .volatile := by
-  obtain ⟨nf, hlen, h1, h2, h3, h4⟩ := wf_aux s a ps v c ha ps.length le_rfl
-  refine ⟨nf, ?_, hlen, ?_, h3, h4⟩
+      (linked 0 (s.wal.take a) → linked 0 (s.wal.take a ++ nf)) ∧ (∀ f ∈ nf, f.st = .volatile) ∧
+      ((∀ f ∈ s.wal, f.seq ≤ s.seq) → ∀ f ∈ nf, f.prev < f.seq ∧ s.seq < f.seq ∧ f.seq ≤ s.seq + ps.length) := by
+  obtain ⟨nf, hlen, h1, h2, h3, h4, h5⟩ := wf_aux s a ps v c ha ps.length le_rfl
+  refine ⟨nf, ?_, hlen, ?_, h3, h4, h5⟩
   · unfold writeFrames; exact h1
   · rw [h2, List.take_of_length_le (by simp [seg_length])]
 
@@ -217,80 +262,92 @@ def ids (P : List Tx) : List Nat := P.map (·.id)
 
 def allDur (s : Sys) : Prop := ∀ f ∈ s.wal, f.st = .durable
 
-/-- The WAL holds the frames of `P` and then `X`, linked, and `written` holds the
-ids of `P` and then `W`. -/
-def Norm (s : Sys) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=
-  s.wal.map cnt = flat P ++ X ∧ linked 0 s.wal ∧ s.written = ids P ++ W
+/-- The WAL holds frames `A` of this generation (sequence numbers above `g`)
+with the frames of `P` and then `X`, linked, and then frames `J` of earlier WAL
+generations (sequence numbers up to `g`).
+`written` holds the ids of `B ++ P` and then `W`. -/
+def Norm (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=
+  ∃ A J, s.wal = A ++ J ∧ A.map cnt = flat P ++ X ∧ linked 0 A ∧ (∀ f ∈ A, g < f.seq) ∧
+    (∀ f ∈ J, f.seq ≤ g) ∧ s.written = ids (B ++ P) ++ W
 
 /-- `Norm` while no WAL fsync failed. -/
-def NormIf (s : Sys) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=
-  s.syncFailed = false → Norm s P X W
+def NormIf (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=
+  s.syncFailed = false → Norm s B g P X W
 
 abbrev lmx (s : Sys) (i : Nat) : Nat := (s.conn i).localMax.val
 abbrev mf (s : Sys) : Nat := s.maxFrame.val
 
-/-- The stages of the core of the writer `i` that runs `tx`. `P` are the
-published transactions. -/
-inductive WSt (s : Sys) (P : List Tx) (i : Nat) : Tx → Bool → CommitCore → Bool → Prop
-  | s1 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s P [] [] →
-      WSt s P i tx true ⟨.LoadPages, appendCfg, none, 0#u32, none⟩ false
-  | s2 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s P [] [] →
-      WSt s P i tx true ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages (u32 tx.spill.length))⟩ false
-  | s3 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s P [] [] →
-      WSt s P i tx true ⟨.CheckHeader, appendCfg, none, u32 tx.spill.length, none⟩ false
-  | s4 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s P [] [] →
-      WSt s P i tx true ⟨.ReserveRange 0#u32 (u32 tx.spill.length), appendCfg, none, u32 tx.spill.length, none⟩ false
+/-- The end of the frames that the connection `k` wrote: its local max frame,
+or the end of the range of its commit core. -/
+def wtop (k : Conn) : Nat :=
+  match k.job with
+  | .core _ _ c _ => max k.localMax.val ((c.range.map (·.last.val)).getD 0)
+  | _ => k.localMax.val
+
+/-- The stages of the core of the writer `i` that runs `tx`. `B` are the
+transactions of the earlier WAL generations, `g` the sequence number at the
+last restart, `P` the published transactions of this generation. -/
+inductive WSt (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (i : Nat) :
+    Tx → Bool → CommitCore → Bool → Prop
+  | s1 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
+      WSt s B g P i tx true ⟨.LoadPages, appendCfg, none, 0#u32, none⟩ false
+  | s2 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
+      WSt s B g P i tx true ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages (u32 tx.spill.length))⟩ false
+  | s3 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
+      WSt s B g P i tx true ⟨.CheckHeader, appendCfg, none, u32 tx.spill.length, none⟩ false
+  | s4 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
+      WSt s B g P i tx true ⟨.ReserveRange 0#u32 (u32 tx.spill.length), appendCfg, none, u32 tx.spill.length, none⟩ false
   | s5 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s → r.last.val = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s P (segS tx) [] →
-      WSt s P i tx true ⟨.AwaitWrites, appendCfg, some r, u32 tx.spill.length, some .Ok⟩ false
+      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
+      WSt s B g P i tx true ⟨.AwaitWrites, appendCfg, some r, u32 tx.spill.length, some .Ok⟩ false
   | s6 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s → r.last.val = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s P (segS tx) [] →
-      WSt s P i tx true ⟨.PublishFrames, appendCfg, some r, u32 tx.spill.length, none⟩ false
+      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
+      WSt s B g P i tx true ⟨.PublishFrames, appendCfg, some r, u32 tx.spill.length, none⟩ false
   | s7 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s P (segS tx) [] →
-      WSt s P i tx true ⟨.AwaitMarkSpilled, appendCfg, some r, u32 tx.spill.length, some .Ok⟩ false
+      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
+      WSt s B g P i tx true ⟨.AwaitMarkSpilled, appendCfg, some r, u32 tx.spill.length, some .Ok⟩ false
   | s8 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s P (segS tx) [] →
-      WSt s P i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩ false
+      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
+      WSt s B g P i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩ false
   | c1 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s P (segS tx) [] → WSt s P i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false
+      NormIf s B g P (segS tx) [] → WSt s B g P i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false
   | c2 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s P (segS tx) [] → WSt s P i tx false ⟨.GetDbSize, commitCfg, none, 0#u32, none⟩ false
+      NormIf s B g P (segS tx) [] → WSt s B g P i tx false ⟨.GetDbSize, commitCfg, none, 0#u32, none⟩ false
   | c3 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s P (segS tx) [] →
-      WSt s P i tx false ⟨.AwaitDbSize, commitCfg, none, 0#u32, some (.DbSize (u32 1))⟩ false
+      NormIf s B g P (segS tx) [] →
+      WSt s B g P i tx false ⟨.AwaitDbSize, commitCfg, none, 0#u32, some (.DbSize (u32 1))⟩ false
   | c4 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s P (segS tx) [] →
-      WSt s P i tx false ⟨.AwaitPages (u32 1), commitCfg, none, 0#u32, some (.Pages (u32 tx.pages.length))⟩ false
+      NormIf s B g P (segS tx) [] →
+      WSt s B g P i tx false ⟨.AwaitPages (u32 1), commitCfg, none, 0#u32, some (.Pages (u32 tx.pages.length))⟩ false
   | c5 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s P (segS tx) [] →
-      WSt s P i tx false ⟨.ReserveRange (u32 1) (u32 tx.pages.length), commitCfg, none, 0#u32, none⟩ false
+      NormIf s B g P (segS tx) [] →
+      WSt s B g P i tx false ⟨.ReserveRange (u32 1) (u32 tx.pages.length), commitCfg, none, 0#u32, none⟩ false
   | c6 {tx} (r : FrameRange) : lmx s i = mf s + tx.spill.length →
       r.last.val = mf s + tx.spill.length + tx.pages.length →
-      mf s + tx.spill.length + tx.pages.length ≤ s.wal.length → NormIf s P (segs tx) [tx.id] →
-      WSt s P i tx false ⟨.AwaitWrites, commitCfg, some r, 0#u32, some .Ok⟩ false
+      mf s + tx.spill.length + tx.pages.length ≤ s.wal.length → NormIf s B g P (segs tx) [tx.id] →
+      WSt s B g P i tx false ⟨.AwaitWrites, commitCfg, some r, 0#u32, some .Ok⟩ false
   | c7 {tx} (r : FrameRange) : lmx s i = mf s + tx.spill.length →
       r.last.val = mf s + tx.spill.length + tx.pages.length →
-      mf s + tx.spill.length + tx.pages.length ≤ s.wal.length → NormIf s P (segs tx) [tx.id] →
-      WSt s P i tx false ⟨.CheckSync, commitCfg, some r, 0#u32, none⟩ false
+      mf s + tx.spill.length + tx.pages.length ≤ s.wal.length → NormIf s B g P (segs tx) [tx.id] →
+      WSt s B g P i tx false ⟨.CheckSync, commitCfg, some r, 0#u32, none⟩ false
   | c8 {tx} (r : FrameRange) : lmx s i = mf s + tx.spill.length →
-      r.last.val = mf s + tx.spill.length + tx.pages.length → Norm s P (segs tx) [tx.id] →
-      WSt s P i tx false ⟨.AwaitSync, commitCfg, some r, 0#u32, none⟩ true
+      r.last.val = mf s + tx.spill.length + tx.pages.length → Norm s B g P (segs tx) [tx.id] →
+      WSt s B g P i tx false ⟨.AwaitSync, commitCfg, some r, 0#u32, none⟩ true
   | c9 {tx} (r : FrameRange) : lmx s i = mf s + tx.spill.length →
-      r.last.val = mf s + tx.spill.length + tx.pages.length → Norm s P (segs tx) [tx.id] → allDur s →
-      WSt s P i tx false ⟨.AwaitSync, commitCfg, some r, 0#u32, some .Ok⟩ false
+      r.last.val = mf s + tx.spill.length + tx.pages.length → Norm s B g P (segs tx) [tx.id] → allDur s →
+      WSt s B g P i tx false ⟨.AwaitSync, commitCfg, some r, 0#u32, some .Ok⟩ false
   | c10 {tx} (r : FrameRange) (e : IoError) : s.syncFailed = true →
-      WSt s P i tx false ⟨.AwaitSync, commitCfg, some r, 0#u32, some (.Err e)⟩ false
+      WSt s B g P i tx false ⟨.AwaitSync, commitCfg, some r, 0#u32, some (.Err e)⟩ false
   | c11 {tx} (r : FrameRange) : lmx s i = mf s + tx.spill.length →
-      r.last.val = mf s + tx.spill.length + tx.pages.length → Norm s P (segs tx) [tx.id] → allDur s →
-      WSt s P i tx false ⟨.PublishFrames, commitCfg, some r, 0#u32, none⟩ false
+      r.last.val = mf s + tx.spill.length + tx.pages.length → Norm s B g P (segs tx) [tx.id] → allDur s →
+      WSt s B g P i tx false ⟨.PublishFrames, commitCfg, some r, 0#u32, none⟩ false
   | c12 {tx} (r : FrameRange) : lmx s i = mf s + tx.spill.length + tx.pages.length →
-      Norm s P (segs tx) [tx.id] → allDur s →
-      WSt s P i tx false ⟨.PublishCommit, commitCfg, some r, 0#u32, none⟩ false
+      Norm s B g P (segs tx) [tx.id] → allDur s →
+      WSt s B g P i tx false ⟨.PublishCommit, commitCfg, some r, 0#u32, none⟩ false
   | c13 {tx} (r : FrameRange) (e : CommitError) : s.syncFailed = true →
-      WSt s P i tx false ⟨.Failed e, commitCfg, some r, 0#u32, none⟩ false
-  | c14 {tx} (r : FrameRange) : tx ∈ P → Norm s P [] [] →
-      WSt s P i tx false ⟨.ReleaseLocks, commitCfg, some r, 0#u32, some .Ok⟩ false
+      WSt s B g P i tx false ⟨.Failed e, commitCfg, some r, 0#u32, none⟩ false
+  | c14 {tx} (r : FrameRange) : tx ∈ P → Norm s B g P [] [] →
+      WSt s B g P i tx false ⟨.ReleaseLocks, commitCfg, some r, 0#u32, some .Ok⟩ false
 
 /-- The stages of a commit core after it released the write lock. -/
 inductive Post : CommitCore → Prop
@@ -298,82 +355,215 @@ inductive Post : CommitCore → Prop
   | d2 (rg pg r) : Post ⟨.AwaitCheckpoint, commitCfg, rg, pg, r⟩
   | d3 (rg pg o r) : Post ⟨.Done o, commitCfg, rg, pg, r⟩
 
-def ckBound : Ck → Nat
-  | .syncWal b | .copy b | .syncDb b => b
+/-! ### The checkpoint jobs -/
+
+open turso_protocols.wal_checkpoint (WalCkptCore PagerCkptCore CkptMode)
+
+/-- The mode copies all frames and blocks new writers (`requires_all`). -/
+def reqAll : CkptMode → Bool
+  | .Passive _ => false
+  | _ => true
+
+/-- The mode starts a new WAL generation (`restarts_log`). -/
+def restarts : CkptMode → Bool
+  | .Restart | .Truncate _ => true
+  | _ => false
+
+/-- The mode truncates the WAL file (`is_truncate`). -/
+def isTrunc : CkptMode → Bool
+  | .Truncate _ => true
+  | _ => false
+
+/-- The job holds the checkpoint guard. -/
+def guardOf : Job → Bool
+  | .wck c _ _ => c.guard_held
+  | .pck c _ => c.wal.guard_held
+  | _ => false
+
+/-- The job holds the read slots 1..4 for a restart. -/
+def restartOf : Job → Bool
+  | .wck c _ _ => c.restart_held
+  | .pck c _ => c.wal.restart_held
+  | _ => false
+
+/-- The WAL checkpoint core `c` of a connection; `waiting`: its `SyncWal` is in
+flight. `k j` are the indices of the database file in `G.db`. After `Start`
+the core holds the guard and copies the frames `nbackfill + 1 .. max_frame`;
+the `Backfill` effect runs in the same step that emits it, so from
+`AwaitBackfill` on the page cache holds the frames up to `max_frame`. -/
+def WckInv (s : Sys) (k j : Nat) (c : WalCkptCore) (waiting : Bool) : Prop :=
+  c.cfg.sync_off = false ∧ c.cfg.held_lock = false ∧ c.cfg.mode ∈ ckModes ∧
+  c.phase ≠ .Done ∧ c.phase ≠ .Failed ∧
+  (waiting = true → c.phase = .AwaitSyncWal ∧ c.result = none) ∧
+  (c.phase = .Start → c.result = none ∧ c.guard_held = false ∧ c.restart_held = false) ∧
+  (c.phase ≠ .Start → c.guard_held = true ∧ c.min_frame.val = s.nbackfill + 1 ∧
+    s.nbackfill ≤ c.max_frame.val ∧ c.max_frame.val ≤ mf s ∧
+    (reqAll c.cfg.mode = true → s.ckW = true ∧ c.max_frame.val = mf s) ∧
+    (c.phase = .AwaitPages ∨ c.phase = .AwaitSyncWal → j ≤ c.max_frame.val) ∧
+    (c.phase = .AwaitSyncWal → s.nbackfill < c.max_frame.val) ∧
+    (c.phase = .Finalize → (c.restart_held = true ↔ restarts c.cfg.mode = true)) ∧
+    (c.phase = .AwaitBackfill ∨ c.phase = .DetermineResult ∨ c.phase = .Finalize →
+      j = c.max_frame.val) ∧
+    (c.restart_held = true → c.phase = .Finalize ∧ restarts c.cfg.mode = true))
+
+/-- The pager checkpoint core `c` of a connection. `total`: the frames that the
+database file holds after the copy. The `SyncDb` effect runs in the same step
+that emits it. Before the restart (`restart_held`), the durable database file
+holds all frames up to `mf s`. -/
+def PckInv (s : Sys) (k j : Nat) (c : PagerCkptCore) : Prop :=
+  c.cfg.sync_off = false ∧ c.cfg.mode ∈ ckModes ∧ c.phase ≠ .Done ∧ c.phase ≠ .Failed ∧
+  (c.wal.guard_held = false → c.wal.backfilled.val = 0 ∧ c.wal.restart_held = false ∧
+    isTrunc c.cfg.mode = false ∧ (c.phase = .Start ∨ c.phase = .Finalize)) ∧
+  (c.wal.guard_held = true →
+    (c.phase = .Start ∨ c.phase = .AwaitTruncateDb →
+      c.wal.total.val ≤ j ∧ (c.wal.backfilled.val = 0 → c.wal.total.val ≤ k)) ∧
+    (c.phase = .AwaitSyncDb → c.result = some .Ok → c.wal.total.val ≤ k) ∧
+    (c.phase = .AwaitProof → c.wal.total.val ≤ k) ∧
+    (c.wal.restart_held = true → c.wal.total.val = mf s ∧ s.ckW = true ∧
+      restarts c.cfg.mode = true ∧
+      (c.phase = .TruncateWal ∨ c.phase = .Finalize → c.wal.total.val ≤ k)) ∧
+    (restarts c.cfg.mode = true → c.phase ≠ .AwaitTruncateWal → c.phase ≠ .Finalize →
+      c.wal.restart_held = true))
+
+/-- The checkpoint facts of a job. -/
+def CkJ (s : Sys) (k j : Nat) : Job → Prop
+  | .wck c w _ => WckInv s k j c w
+  | .pck c _ => PckInv s k j c
+  | _ => True
+
+/-- The commit core that a checkpoint returns to. -/
+def RetOk (B P : List Tx) (ret : Option (Tx × CommitCore)) : Prop :=
+  ret = none ∨ ∃ tx rg pg, tx ∈ B ++ P ∧ ret = some (tx, ⟨.AwaitCheckpoint, commitCfg, rg, pg, none⟩)
 
 /-- A job that a connection without the write lock can have. -/
-def NJ (s : Sys) (P : List Tx) : Job → Prop
+def NJ (B P : List Tx) : Job → Prop
   | .idle => True
-  | .core tx sp c w => tx ∈ P ∧ sp = false ∧ w = false ∧ Post c
-  | .ckpt k ret => ckBound k ≤ mf s ∧ (ret = none ∨ ∃ tx rg pg, tx ∈ P ∧
-      ret = some (tx, ⟨.AwaitCheckpoint, commitCfg, rg, pg, none⟩))
+  | .core tx sp c w => tx ∈ B ++ P ∧ sp = false ∧ w = false ∧ Post c
+  | .wck _ _ ret => RetOk B P ret
+  | .pck _ ret => RetOk B P ret
 
 /-- The job of a connection that does not hold the write lock. -/
-def NJob (s : Sys) (P : List Tx) (i : Nat) : Prop := NJ s P (s.conn i).job
+def NJob (s : Sys) (B P : List Tx) (i : Nat) : Prop := NJ B P (s.conn i).job
 
 /-- Each in-flight fsync belongs to a different connection, which waits for it:
-the writer at `AwaitSync`, or a checkpoint at `syncWal`. -/
+the writer at `AwaitSync`, or a WAL checkpoint core at `AwaitSyncWal`. -/
 def OpsOk (s : Sys) : Prop :=
   (s.ops.map (·.owner)).Nodup ∧ ∀ op ∈ s.ops, op.owner < s.conns.length ∧
     ((s.writer = some op.owner ∧ (∃ tx c, (s.conn op.owner).job = .core tx false c true) ∧
         op.upto = s.wal.length ∧ (op.res = some true → allDur s)) ∨
-      (s.writer ≠ some op.owner ∧ ∃ b ret, (s.conn op.owner).job = .ckpt (.syncWal b) ret))
+      (s.writer ≠ some op.owner ∧ ∃ c ret, (s.conn op.owner).job = .wck c true ret))
 
-/-- The tail of the WAL that recovery can read: up to `L` the WAL holds `P` and
-then `Y`, linked, and the frame at `L` is not durable. -/
-def TI (sc : List (List Tx)) (s : Sys) (P : List Tx) : Prop :=
-  ∃ L Y, mf s ≤ L ∧ L ≤ s.wal.length ∧ (s.wal.take L).map cnt = flat P ++ Y ∧
-    linked 0 (s.wal.take L) ∧ (∀ h : L < s.wal.length, s.wal[L].st ≠ .durable) ∧
-    ((∀ x ∈ Y, x.2.2 = false) ∨ ∃ F, Y = segs F ∧ InS sc F ∧ ids P ++ [F.id] <+: s.written)
+/-- The checkpoint guard: the lock is set when one connection holds it, the
+read slots are taken only for a restart, and the WAL write lock of the guard
+keeps out the writer. -/
+structure Guard (s : Sys) : Prop where
+  lock : s.ckptLock = true ↔ ∃ i < s.conns.length, guardOf (s.conn i).job = true
+  one : ∀ i < s.conns.length, ∀ i' < s.conns.length,
+    guardOf (s.conn i).job = true → guardOf (s.conn i').job = true → i = i'
+  rst : ∀ i < s.conns.length, restartOf (s.conn i).job = true → guardOf (s.conn i).job = true
+  slots : ∀ n, (n = 0 ∨ ∀ i < s.conns.length, restartOf (s.conn i).job = false) →
+    s.slotW.getD n false = false
+  ckw : s.ckW = true → s.ckptLock = true ∧ s.writer = none
 
-/-- The invariant of the reachable states. `P`: the published transactions. -/
-structure G (sc : List (List Tx)) (z : List Nat) (s : Sys) (P : List Tx) : Prop where
-  pin : ∀ t ∈ P, InS sc t
+/-- The tail of the WAL that recovery can read: up to `L` the WAL holds the
+frames of `Q` and then `Y`, linked, where `B ++ P = B1 ++ Q`. Either `Q = P`,
+or no frame of this generation is in the WAL up to `L` and `P = []` (after a
+restart, recovery still reads the frames of the earlier generation). The frame
+at `L` is not durable or does not link to the frame before it. -/
+def TI (sc : List (List Tx)) (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) : Prop :=
+  ∃ L Y B1 Q, B ++ P = B1 ++ Q ∧ L ≤ s.wal.length ∧ (s.wal.take L).map cnt = flat Q ++ Y ∧
+    linked 0 (s.wal.take L) ∧ (∀ f ∈ s.wal.take (flat Q).length, f.st = .durable) ∧
+    (∀ h : L < s.wal.length,
+      s.wal[L].st ≠ .durable ∨ s.wal[L].prev ≠ lastSeq 0 (s.wal.take L)) ∧
+    (Q = P ∨ (P = [] ∧ ∀ f ∈ s.wal.take L, f.seq ≤ g)) ∧
+    ((∀ x ∈ Y, x.2.2 = false) ∨
+      ∃ F, Y = segs F ∧ InS sc F ∧ ids (B ++ P) ++ [F.id] <+: s.written)
+
+/-- The invariant of the reachable states. `B`: the transactions of the earlier
+WAL generations. `g`: `s.seq` at the last restart. `P`: the published
+transactions of this generation. -/
+structure G (sc : List (List Tx)) (z : List Nat) (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) :
+    Prop where
+  pin : ∀ t ∈ B ++ P, InS sc t
   lenP : (flat P).length = mf s
   leM : mf s ≤ s.wal.length
   shape : (s.wal.take (mf s)).map cnt = flat P
   link : linked 0 (s.wal.take (mf s))
   dur : ∀ f ∈ s.wal.take (mf s), f.st = .durable
-  wr : ids P <+: s.written
-  db : applyC (flat P) s.dbDur = applyC (flat P) z
+  seqs : (∀ f ∈ s.wal, f.prev < f.seq ∧ f.seq ≤ s.seq) ∧ g ≤ s.seq
+  gen : ∀ f ∈ s.wal.take (mf s), g < f.seq
+  wnew : ∀ w, s.writer = some w → ∀ f ∈ s.wal.take (wtop (s.conn w)), g < f.seq
+  wr : ids (B ++ P) <+: s.written
   vlen : s.dbVol.length = s.dbDur.length
-  vol : applyC (flat P) (merge s.dbDur s.dbVol) = applyC (flat P) z
-  ack : ∀ a ∈ s.acked, a ∈ ids P
-  nb : s.nbackfill ≤ mf s
-  tail : TI sc s P
+  /-- The durable database file holds the frames up to `k`, the page cache the
+  frames up to `j`. -/
+  db : ∃ k j, s.nbackfill ≤ k ∧ k ≤ j ∧ j ≤ mf s ∧
+    s.dbDur = applyC ((flat P).take k) (applyTxs z B) ∧
+    merge s.dbDur s.dbVol = applyC ((flat P).take j) (applyTxs z B) ∧
+    ∀ i < s.conns.length, CkJ s k j (s.conn i).job
+  ack : ∀ a ∈ s.acked, a ∈ ids (B ++ P)
+  tail : TI sc s B g P
   scr : ∀ i < s.conns.length, ∀ t ∈ (s.conn i).script, InS sc t
-  idle : s.writer = none → NormIf s P [] []
+  idle : s.writer = none → NormIf s B g P [] []
   wtr : ∀ w, s.writer = some w → w < s.conns.length ∧
-    ∃ tx sp c b, (s.conn w).job = .core tx sp c b ∧ InS sc tx ∧ WSt s P w tx sp c b
-  oth : ∀ i < s.conns.length, s.writer ≠ some i → NJob s P i
+    ∃ tx sp c b, (s.conn w).job = .core tx sp c b ∧ InS sc tx ∧ WSt s B g P w tx sp c b
+  oth : ∀ i < s.conns.length, s.writer ≠ some i → NJob s B P i
   ops : OpsOk s
+  guard : Guard s
 
 /-! ## Recovery from the invariant -/
 
-theorem recover_of_G {sc : List (List Tx)} {z : List Nat} {s : Sys} {P : List Tx}
-    (hgd : GoodScripts sc) (hG : G sc z s P) :
+theorem applyTxs_append (d : List Nat) (a b : List Tx) :
+    applyTxs d (a ++ b) = applyTxs (applyTxs d a) b := by
+  simp [applyTxs, List.foldl_append]
+
+theorem recover_of_G {sc : List (List Tx)} {z : List Nat} {s : Sys} {B : List Tx} {g : Nat}
+    {P : List Tx} (hgd : GoodScripts sc) (hG : G sc z s B g P) :
     ∃ S : List Tx, recover s = applyTxs z S ∧ ids S <+: s.written ∧ (∀ t ∈ S, InS sc t) ∧
       ∀ a ∈ s.acked, a ∈ ids S := by
   have hpg : ∀ t, InS sc t → t.pages ≠ [] := fun t ⟨l, hl, ht⟩ => (hgd l hl t ht).1
-  obtain ⟨L, Y, hML, hL, hsh, hlk, hst, hY⟩ := hG.tail
+  obtain ⟨L, Y, B1, Q, hBQ, hL, hsh, hlk, hdur, hst, hQ, hY⟩ := hG.tail
+  obtain ⟨k, j, -, hkj, hjm, hk, -, -⟩ := hG.db
   have hY' : (∀ x ∈ Y, x.2.2 = false) ∨
-      ∃ F, Y = segs F ∧ F.pages ≠ [] ∧ (InS sc F ∧ ids P ++ [F.id] <+: s.written) := by
+      ∃ F, Y = segs F ∧ F.pages ≠ [] ∧ (InS sc F ∧ ids (B ++ P) ++ [F.id] <+: s.written) := by
     rcases hY with h | ⟨F, rfl, hF, hw⟩
     · exact .inl h
     · exact .inr ⟨F, rfl, hpg F hF, hF, hw⟩
-  have hdur : ∀ f ∈ s.wal.take (flat P).length, f.st = .durable := by rw [hG.lenP]; exact hG.dur
-  rcases recover_gen s P L Y z (by rw [hG.lenP]; exact hML) hL hsh hlk hdur hst
-      (fun t ht => hpg t (hG.pin t ht)) _ hY' hG.db with h | ⟨F, ⟨hF, hw⟩, h⟩
-  · exact ⟨P, h, hG.wr, hG.pin, hG.ack⟩
-  · refine ⟨P ++ [F], h, by simpa [ids] using hw, ?_, ?_⟩
+  have hML : (flat Q).length ≤ L := by
+    have := congrArg List.length hsh
+    simp only [List.length_map, List.length_take, List.length_append] at this
+    omega
+  have hQin : ∀ t ∈ Q, t ∈ B ++ P := fun t ht => by rw [hBQ]; exact List.mem_append_right _ ht
+  -- The durable database file under the frames of `Q` is the state after `B1 ++ Q`.
+  have hdb : applyC (flat Q) s.dbDur = applyC (flat Q) (applyTxs z B1) := by
+    rcases hQ with rfl | ⟨rfl, -⟩
+    · obtain rfl : B = B1 := List.append_cancel_right hBQ
+      rw [hk, applyC_take]
+    · have hk0 : (flat ([] : List Tx)).take k = [] := by simp [flat]
+      rw [hk, hk0, List.append_nil] at *
+      subst hBQ
+      have e : applyC [] (applyTxs z (B1 ++ Q)) = applyC (flat Q) (applyTxs z B1) := by
+        rw [applyTxs_append, ← applyC_flat]; rfl
+      rw [e]
+      have := applyC_take (flat Q) (flat Q).length (applyTxs z B1)
+      rwa [List.take_length] at this
+  rcases recover_gen s Q L Y (applyTxs z B1) hML hL hsh hlk hdur hst
+      (fun t ht => hpg t (hG.pin t (hQin t ht))) _ hY' hdb with h | ⟨F, ⟨hF, hw⟩, h⟩
+  · refine ⟨B ++ P, ?_, hG.wr, hG.pin, hG.ack⟩
+    rw [h, hBQ, applyTxs_append]
+  · refine ⟨B ++ P ++ [F], ?_, by simpa [ids] using hw, ?_, ?_⟩
+    · rw [h, hBQ, applyTxs_append, applyTxs_append, applyTxs_append]
     · intro t ht
       simp only [List.mem_append, List.mem_singleton] at ht
-      rcases ht with ht | rfl
-      · exact hG.pin t ht
+      rcases ht with (ht | ht) | rfl
+      · exact hG.pin t (List.mem_append_left _ ht)
+      · exact hG.pin t (List.mem_append_right _ ht)
       · exact hF
     · intro a ha
       simp only [ids, List.map_append, List.mem_append]
-      exact .inl (hG.ack a ha)
+      have := hG.ack a ha
+      simp only [ids, List.map_append, List.mem_append] at this
+      exact .inl this
 
 /-! ## The initial state -/
 
@@ -381,54 +571,79 @@ theorem init_conn (sc : List (List Tx)) (pages errs ckpts i : Nat) (hi : i < sc.
     (init sc pages errs ckpts).conn i = ⟨sc[i], .idle, ⟨0⟩, false⟩ := by
   simp [Sys.conn, init, hi]
 
+theorem init_job (sc : List (List Tx)) (pages errs ckpts i : Nat) :
+    ((init sc pages errs ckpts).conn i).job = .idle := by
+  by_cases hi : i < sc.length
+  · rw [init_conn sc pages errs ckpts i hi]
+  · simp [Sys.conn, init, List.getD_eq_getElem?_getD, hi]
+
 theorem G_init (sc : List (List Tx)) (pages errs ckpts : Nat) :
-    G sc (List.replicate pages 0) (init sc pages errs ckpts) [] := by
+    G sc (List.replicate pages 0) (init sc pages errs ckpts) [] 0 [] := by
   have hl : (init sc pages errs ckpts).conns.length = sc.length := by simp [init]
-  have h0 : (init sc pages errs ckpts).maxFrame.val = 0 := rfl
-  refine ⟨by simp, by simp [flat, mf, h0], by simp [mf, h0], by simp [init, flat],
-    by simp [init, linked], by simp [init], by simp [ids, init], rfl, by simp [init], ?_,
-    by simp [init], by simp [mf, h0, init], ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · show merge (List.replicate pages 0) (List.replicate pages none) = List.replicate pages 0
+  have h0 : mf (init sc pages errs ckpts) = 0 := rfl
+  have hj := init_job sc pages errs ckpts
+  refine
+    { pin := by simp
+      lenP := by simp [flat, h0]
+      leM := by simp [h0]
+      shape := by simp [init, flat]
+      link := by simp [init, linked]
+      dur := by simp [init]
+      seqs := by simp [init]
+      gen := by simp [init]
+      wnew := by intro w hw; simp [init] at hw
+      wr := by simp [ids, init]
+      vlen := by simp [init]
+      db := ⟨0, 0, by simp [init], le_rfl, by simp [h0], by simp [init, flat, applyC, applyTxs], ?_,
+        fun i _ => by rw [hj]; trivial⟩
+      ack := by simp [init]
+      tail := ⟨0, [], [], [], rfl, by simp, by simp [init, flat], by simp [init, linked],
+        by simp [init], fun h => absurd h (by simp [init]), .inl rfl, .inl (by simp)⟩
+      scr := ?_
+      idle := fun _ _ => ⟨[], [], by simp [init], by simp [flat], by simp [linked], by simp, by simp,
+        by simp [init, ids]⟩
+      wtr := by intro w hw; simp [init] at hw
+      oth := by intro i _ _; simp only [NJob, hj, NJ]
+      ops := ⟨by simp [init], by simp [init]⟩
+      guard :=
+        { lock := by simp only [hj, guardOf]; simp [init]
+          one := by intro i _ i' _ h; simp [hj, guardOf] at h
+          rst := by intro i _ h; simp [hj, restartOf] at h
+          slots := by intro n _; rcases n with _ | _ | _ | _ | _ | n <;> simp [init]
+          ckw := by simp [init] } }
+  · show merge (List.replicate pages 0) (List.replicate pages none) = applyC [] (applyTxs _ [])
     have := merge_none (List.replicate pages 0) (List.replicate pages (none : Option Nat)) (by simp)
-    simpa using this
-  · exact ⟨0, [], by simp [mf, h0], by simp [init], by simp [init, flat], by simp [init, linked],
-      fun h => absurd h (by simp [init]), .inl (by simp)⟩
+    simpa [applyC, applyTxs] using this
   · intro i hi t ht
     rw [hl] at hi
     rw [init_conn sc pages errs ckpts i hi] at ht
     exact ⟨_, List.getElem_mem _, ht⟩
-  · intro _ _
-    exact ⟨by simp [init, flat], by simp [init, linked], by simp [init, ids]⟩
-  · intro w hw; simp [init] at hw
-  · intro i hi _
-    rw [hl] at hi
-    simp only [NJob, NJ, init_conn sc pages errs ckpts i hi]
-  · exact ⟨by simp [init], by simp [init]⟩
 
 /-! ## The end-to-end theorem, given the step lemma -/
 
-/-- The step lemma: each step of the gated system keeps `G`. -/
+/-- The step lemma: each step of the gated system keeps `G`, for some new ghost
+state `B g P`. -/
 def StepKeepsG (sc : List (List Tx)) (z : List Nat) : Prop :=
-  ∀ (s : Sys) (P : List Tx) (x : Label × Sys), GateInv s → G sc z s P → x ∈ succs gateOpts s →
-    ∃ P', G sc z x.2 P'
+  ∀ (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (x : Label × Sys), GateInv s →
+    G sc z s B g P → x ∈ succs gateOpts s → ∃ B' g' P', G sc z x.2 B' g' P'
 
 theorem G_reach {scripts : List (List Tx)} {pages errs ckpts : Nat} {s : Sys}
     (hstep : StepKeepsG scripts (List.replicate pages 0))
     (h : Relation.ReflTransGen (Step gateOpts) (init scripts pages errs ckpts) s) :
-    ∃ P, G scripts (List.replicate pages 0) s P := by
+    ∃ B g P, G scripts (List.replicate pages 0) s B g P := by
   induction h with
-  | refl => exact ⟨[], G_init scripts pages errs ckpts⟩
+  | refl => exact ⟨[], 0, [], G_init scripts pages errs ckpts⟩
   | tail hr hn ih =>
-    obtain ⟨P, hP⟩ := ih
+    obtain ⟨B, g, P, hP⟩ := ih
     obtain ⟨l, hl⟩ := hn
-    exact hstep _ P _ (gate_reach hr) hP hl
+    exact hstep _ B g P _ (gate_reach hr) hP hl
 
 theorem durable_reach_of_step {scripts : List (List Tx)} {pages errs ckpts : Nat} {s : Sys}
     (hgd : GoodScripts scripts) (hstep : StepKeepsG scripts (List.replicate pages 0))
     (h : Relation.ReflTransGen (Step gateOpts) (init scripts pages errs ckpts) s) :
     ∃ S : List Tx, recover s = applyTxs (List.replicate pages 0) S ∧ ids S <+: s.written ∧
       (∀ t ∈ S, InS scripts t) ∧ ∀ a ∈ s.acked, a ∈ ids S := by
-  obtain ⟨P, hP⟩ := G_reach hstep h
+  obtain ⟨B, g, P, hP⟩ := G_reach hstep h
   exact recover_of_G hgd hP
 
 end TursoProtocols.System.EndToEnd
