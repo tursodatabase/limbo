@@ -111,12 +111,16 @@ theorem unlockRestart_getD (k : CkSh) (n : Nat) :
 /-- The guard after the end of the checkpoint of `i`, which held the guard.
 The checkpoint state `k` has no guard, and a read slot other than slot 0 is
 free or stays as it was when `i` held no read slots. -/
+theorem unlockRestart_len (k : CkSh) : (unlockRestart k).slotW.length = k.slotW.length := by
+  simp [unlockRestart]
+
 theorem guard_endK {s : Sys} {i : Nat} {f : Conn → Conn} {k : CkSh} (h : Guard s)
     (hi : i < s.conns.length) (hg : guardOf (s.conn i).job = true)
     (hl0 : k.ckptLock = false) (hw0 : k.ckW = false)
     (hsl : ∀ n, k.slotW.getD n false = false ∨
       (k.slotW.getD n false = s.slotW.getD n false ∧ (n = 0 ∨ restartOf (s.conn i).job = false)))
-    (hfg : guardOf (f (s.conn i)).job = false) (hfr : restartOf (f (s.conn i)).job = false) :
+    (hfg : guardOf (f (s.conn i)).job = false) (hfr : restartOf (f (s.conn i)).job = false)
+    (hlen : k.slotW.length = 5 ∧ k.marks.length = 5) :
     Guard ((s.setCk k).updConn i f) := by
   have hoth := guard_others h hi hg
   have hro : ∀ n < s.conns.length, n ≠ i → restartOf (s.conn n).job = false := fun n hn hni => by
@@ -130,7 +134,7 @@ theorem guard_endK {s : Sys} {i : Nat} {f : Conn → Conn} {k : CkSh} (h : Guard
     · subst hni; rw [conn_upd_self (s.setCk k) n f hi]; exact ⟨hfg, hfr⟩
     · rw [conn_upd_ne (s.setCk k) i n f hni]; exact ⟨hoth n hn hni, hro n hn hni⟩
   have hl := length_upd (s.setCk k) i f
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, hlen⟩
   · show k.ckptLock = true ↔ _
     rw [hl0]
     refine ⟨fun h => (nomatch h), fun ⟨n, hn', h⟩ => ?_⟩
@@ -154,7 +158,7 @@ theorem guard_end {s : Sys} {i : Nat} {f : Conn → Conn} (h : Guard s) (hi : i 
     (hg : guardOf (s.conn i).job = true) (hr : restartOf (s.conn i).job = false)
     (hfg : guardOf (f (s.conn i)).job = false) (hfr : restartOf (f (s.conn i)).job = false) :
     Guard ((s.setCk (releaseGuard s.ck)).updConn i f) :=
-  guard_endK h hi hg rfl rfl (fun _ => .inr ⟨rfl, .inr hr⟩) hfg hfr
+  guard_endK h hi hg rfl rfl (fun _ => .inr ⟨rfl, .inr hr⟩) hfg hfr h.len
 
 /-- The end of a checkpoint that released the guard keeps `G`. -/
 theorem G_ckEndK {sc z} {s : Sys} {B g P} {i ret} {k : CkSh} (ok : Bool) (hG : G sc z s B g P)
@@ -163,11 +167,12 @@ theorem G_ckEndK {sc z} {s : Sys} {B g P} {i ret} {k : CkSh} (ok : Bool) (hG : G
     (hmf : k.maxFrame = s.maxFrame) (hnb : k.nbackfill = s.nbackfill)
     (hl0 : k.ckptLock = false) (hw0 : k.ckW = false)
     (hsl : ∀ n, k.slotW.getD n false = false ∨
-      (k.slotW.getD n false = s.slotW.getD n false ∧ (n = 0 ∨ restartOf (s.conn i).job = false))) :
+      (k.slotW.getD n false = s.slotW.getD n false ∧ (n = 0 ∨ restartOf (s.conn i).job = false)))
+    (hlen : k.slotW.length = 5 ∧ k.marks.length = 5) :
     G sc z (ckptEnd (s.setCk k) i ret ok) B g P := by
   unfold ckptEnd
   refine G_ck hG hi hw hown (fun t ht => ht) ?_ hmf hnb (guard_others hG.guard hi hg) ?_
-    (guard_endK hG.guard hi hg hl0 hw0 hsl ?_ ?_)
+    (guard_endK hG.guard hi hg hl0 hw0 hsl ?_ ?_ hlen)
   · rcases hret with rfl | ⟨tx, rg, pg, htx, rfl⟩
     · exact True.intro
     · exact ⟨htx, rfl, rfl, by rw [complete_none _ rfl]; exact .d2 _ _ _⟩
@@ -179,7 +184,7 @@ theorem G_ckEnd {sc z} {s : Sys} {B g P} {i ret} (ok : Bool) (hG : G sc z s B g 
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hown : ∀ op ∈ s.ops, op.owner ≠ i)
     (hret : RetOk B P ret) (hg : guardOf (s.conn i).job = true) (hr : restartOf (s.conn i).job = false) :
     G sc z (ckptEnd (s.setCk (releaseGuard s.ck)) i ret ok) B g P :=
-  G_ckEndK ok hG hi hw hown hret hg rfl rfl rfl rfl (fun _ => .inr ⟨rfl, .inr hr⟩)
+  G_ckEndK ok hG hi hw hown hret hg rfl rfl rfl rfl (fun _ => .inr ⟨rfl, .inr hr⟩) hG.guard.len
 
 /-- The pager core fails while it holds the guard and no read slots. -/
 theorem G_pckFail {sc z} {s : Sys} {B g P} {i ret} (ok : Bool) (hG : G sc z s B g P)
@@ -191,6 +196,7 @@ theorem G_pckFail {sc z} {s : Sys} {B g P} {i ret} (ok : Bool) (hG : G sc z s B 
     by_cases hn : n = 0
     · exact .inr ⟨by simp [hn]; rfl, .inl hn⟩
     · exact .inl (by simp [hn]))
+    ⟨(unlockRestart_len s.ck).trans hG.guard.len.1, hG.guard.len.2⟩
 
 theorem pck_job {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret) :
@@ -1174,7 +1180,7 @@ theorem G_restart {sc z} {s : Sys} {B g P} {i : Nat} {J : Job} {wl : List Frame}
     rcases b with ⟨b1, -⟩ | ⟨-, c, r, hj⟩
     · rw [hwn] at b1; cases b1
     · exact ⟨c, r, by rw [hc _ (hown op hop)]; exact hj⟩
-  · refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
     · show s.ckptLock = true ↔ _
       rw [hG.guard.lock, hl]
       exact ⟨fun ⟨n, hn, h⟩ => ⟨n, hn, (hgj n).trans h⟩, fun ⟨n, hn, h⟩ => ⟨n, hn, (hgj n).symm.trans h⟩⟩
@@ -1190,6 +1196,7 @@ theorem G_restart {sc z} {s : Sys} {B g P} {i : Nat} {J : Job} {wl : List Frame}
       · subst h0; exact hG.guard.slots 0 (.inl rfl)
       · rfl
     · intro _; exact ⟨(hG.guard.ckw hcw).1, hwn⟩
+    · exact ⟨(unlockRestart_len _).trans hG.guard.len.1, by show (unlockRestart (applyRestart s.ck)).marks.length = 5; rfl⟩
 
 theorem G_pck_truncWal {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)

@@ -123,7 +123,8 @@ theorem G_wf {sc z} {s V : Sys} {B g P} {i : Nat} {f : Conn → Conn} {tx sp c b
     (hcl : V.ckptLock = s.ckptLock) (hsl : V.slotW = s.slotW)
     (hgs : ∀ k, (f k).script = k.script) (hin : InS sc tx)
     (htop : wtop { f (s.conn i) with job := .core tx sp c b } ≤ a + nf.length)
-    (hW : WSt (setJ (V.updConn i f) i tx sp c b) B g P i tx sp c b) :
+    (hW : WSt (setJ (V.updConn i f) i tx sp c b) B g P i tx sp c b)
+    (hmk : V.marks = s.marks := by rfl) :
     G sc z (setJ (V.updConn i f) i tx sp c b) B g P := by
   have e := upd_upd V i f (fun k => { k with job := .core tx sp c b })
   rw [show setJ (V.updConn i f) i tx sp c b = _ from e] at hW ⊢
@@ -176,7 +177,7 @@ theorem G_wf {sc z} {s V : Sys} {B g P} {i : Nat} {f : Conn → Conn} {tx sp c b
       exact ⟨hl ▸ hi, tx, sp, c, b, by rw [hci], hin, hW⟩
     oth := ?_
     ops := ?_
-    guard := hG.guard.congr hl hgj hrj hcl hck (fun _ => by rw [huw, hw]) hsl }
+    guard := hG.guard.congr hl hgj hrj hcl hck (fun _ => by rw [huw, hw]) hsl (congrArg List.length hmk) }
   · intro x hx
     rw [hwV] at hx
     show x.prev < x.seq ∧ x.seq ≤ V.seq

@@ -61,11 +61,11 @@ in-flight fsyncs are still good. -/
 theorem G_wal {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P) (hw : List.Forall₂ SameF s.wal s'.wal)
     (hsf : s.syncFailed = true → s'.syncFailed = true)
     (h : { s' with wal := s.wal, ops := s.ops, syncFailed := s.syncFailed, errPending := s.errPending,
-                   errs := s.errs, marks := s.marks, ckpts := s.ckpts, cur := s.cur } = s)
+                   errs := s.errs, ckpts := s.ckpts, cur := s.cur } = s)
     (htail : TI sc s' B g P) (hops : OpsOk s') : G sc z s' B g P := by
   cases s; cases s'
   simp only [Sys.mk.injEq] at h
-  obtain ⟨rfl, -, rfl, -, -, -, rfl, rfl, rfl, rfl, -, rfl, rfl, rfl, -, rfl, -, -, rfl, rfl⟩ := h
+  obtain ⟨rfl, -, rfl, -, -, -, rfl, rfl, rfl, rfl, -, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl⟩ := h
   exact { hG with
     leM := hw.length_eq ▸ hG.leM
     shape := (cnt_sameF (List.forall₂_take _ hw)).trans hG.shape
@@ -87,7 +87,7 @@ does not read. -/
 theorem G_ops {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P)
     (hsf : s.syncFailed = true → s'.syncFailed = true)
     (h : { s' with ops := s.ops, syncFailed := s.syncFailed, errPending := s.errPending,
-                   errs := s.errs, marks := s.marks, ckpts := s.ckpts, cur := s.cur } = s)
+                   errs := s.errs, ckpts := s.ckpts, cur := s.cur } = s)
     (hops : OpsOk s') : G sc z s' B g P := by
   have hw : s'.wal = s.wal := by have := congrArg Sys.wal h; exact this
   have hwr : s'.written = s.written := by have := congrArg Sys.written h; exact this

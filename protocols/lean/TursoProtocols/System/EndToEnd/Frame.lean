@@ -167,7 +167,7 @@ theorem Guard.congr {s s' : Sys} (h : Guard s) (hn : s'.conns.length = s.conns.l
     (hg : ∀ j, guardOf (s'.conn j).job = guardOf (s.conn j).job)
     (hr : ∀ j, restartOf (s'.conn j).job = restartOf (s.conn j).job)
     (hl : s'.ckptLock = s.ckptLock) (hc : s'.ckW = s.ckW) (hwr : s.ckW = true → s'.writer = s.writer)
-    (hsl : s'.slotW = s.slotW) : Guard s' where
+    (hsl : s'.slotW = s.slotW) (hml : s'.marks.length = s.marks.length := by rfl) : Guard s' where
   lock := by rw [hl, h.lock, hn]; simp only [hg]
   one := fun i hi i' hi' a b => h.one i (hn ▸ hi) i' (hn ▸ hi') (hg i ▸ a) (hg i' ▸ b)
   rst := fun i hi a => hg i ▸ h.rst i (hn ▸ hi) (hr i ▸ a)
@@ -178,14 +178,15 @@ theorem Guard.congr {s s' : Sys} (h : Guard s) (hn : s'.conns.length = s.conns.l
     · exact .inl hn'
     · exact .inr fun i hi => hr i ▸ hn' i (hn ▸ hi)
   ckw := fun a => by rw [hl, hwr (hc ▸ a)]; exact h.ckw (hc ▸ a)
+  len := by rw [hsl, hml]; exact h.len
 
 /-- `G` holds after a change of the parts of the state that it does not read. -/
 theorem G_frame {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P)
-    (h : { s' with errPending := s.errPending, errs := s.errs, marks := s.marks,
+    (h : { s' with errPending := s.errPending, errs := s.errs,
                    ckpts := s.ckpts, cur := s.cur } = s) : G sc z s' B g P := by
   cases s; cases s'
   simp only [Sys.mk.injEq] at h
-  obtain ⟨rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, -, rfl, -, -, rfl, rfl⟩ := h
+  obtain ⟨rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl⟩ := h
   exact { hG with
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
