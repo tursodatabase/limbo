@@ -646,36 +646,26 @@ fn translate_leaf_condition_expr(
         ast::Expr::Binary(e1, ast::Operator::Is, e2)
             if matches!(e2.as_ref(), ast::Expr::Literal(ast::Literal::Null)) =>
         {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
-            } else {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
+            translate_null_test_condition(
+                program,
+                referenced_tables,
+                e1,
+                true,
+                condition_metadata,
+                resolver,
+            )?;
         }
         ast::Expr::Binary(e1, ast::Operator::IsNot, e2)
             if matches!(e2.as_ref(), ast::Expr::Literal(ast::Literal::Null)) =>
         {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
-            } else {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
+            translate_null_test_condition(
+                program,
+                referenced_tables,
+                e1,
+                false,
+                condition_metadata,
+                resolver,
+            )?;
         }
         ast::Expr::Binary(e1, op, e2) => {
             if let Some(result_reg) =
@@ -784,34 +774,24 @@ fn translate_leaf_condition_expr(
             );
         }
         ast::Expr::NotNull(expr) => {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), expr, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
-            } else {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
+            translate_null_test_condition(
+                program,
+                referenced_tables,
+                expr,
+                false,
+                condition_metadata,
+                resolver,
+            )?;
         }
         ast::Expr::IsNull(expr) => {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), expr, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
-            } else {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
+            translate_null_test_condition(
+                program,
+                referenced_tables,
+                expr,
+                true,
+                condition_metadata,
+                resolver,
+            )?;
         }
         // NOT is coded as jumps by translate_condition_expr(). The other unary
         // operators give a value, so the jump tests that value.
@@ -826,6 +806,32 @@ fn translate_leaf_condition_expr(
         ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
+    }
+    Ok(())
+}
+
+/// Jumps on whether `operand` is NULL (`is_null`) or is not NULL: `x IS NULL`,
+/// `x ISNULL`, `x IS NOT NULL` and `x NOTNULL`.
+fn translate_null_test_condition(
+    program: &mut ProgramBuilder,
+    referenced_tables: &TableReferences,
+    operand: &ast::Expr,
+    is_null: bool,
+    condition_metadata: ConditionMetadata,
+    resolver: &Resolver,
+) -> Result<()> {
+    let reg = program.alloc_register();
+    translate_expr(program, Some(referenced_tables), operand, reg, resolver)?;
+    // To jump when the condition is false, jump on the opposite test.
+    let (jump_if_null, target_pc) = if condition_metadata.jump_if_condition_is_true {
+        (is_null, condition_metadata.jump_target_when_true)
+    } else {
+        (!is_null, condition_metadata.jump_target_when_false)
+    };
+    if jump_if_null {
+        program.emit_insn(Insn::IsNull { reg, target_pc });
+    } else {
+        program.emit_insn(Insn::NotNull { reg, target_pc });
     }
     Ok(())
 }
