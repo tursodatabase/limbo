@@ -1100,6 +1100,9 @@ fn check_comparable(
     let (Some(x), Some(y)) = (schema.without_domains(x)?, schema.without_domains(y)?) else {
         return Ok(());
     };
+    if x.is_pseudo || y.is_pseudo {
+        return Ok(());
+    }
     if allow_timestamp_with_timestamptz && timestamp_compared_with_timestamptz(&x, &y) {
         return Ok(());
     }

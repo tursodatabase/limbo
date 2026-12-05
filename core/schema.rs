@@ -452,6 +452,9 @@ pub struct TypeDef {
     /// type (see `Type::is_type_of_conditions`). False for a domain, a user
     /// type and a STRUCT or UNION.
     pub is_type_of_conditions: bool,
+    /// Whether the type is a pseudo-type (see `Type::is_pseudo`), which no
+    /// column has.
+    pub is_pseudo: bool,
     /// FIXME(pg-catalog): This field hand-codes that pg_cast has entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric, and none from the other types that read text. A lookup in a pg_cast table replaces this.
     /// Whether values of the type may be cast to number and boolean types, as
     /// PostgreSQL casts jsonb to the integer types, real, double precision,
@@ -765,6 +768,7 @@ impl TypeDef {
                     accepts_collate: Some(false),
                     order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
+                    is_pseudo: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
                     subscript: None,
@@ -807,6 +811,7 @@ impl TypeDef {
                     accepts_collate: Some(false),
                     order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
+                    is_pseudo: false,
                     casts_to_numbers_and_booleans: false,
                     output: None,
                     subscript: None,
@@ -843,6 +848,7 @@ impl TypeDef {
             accepts_collate: Some(ty.accepts_collate()),
             order: ty.order(),
             is_type_of_conditions: ty.is_type_of_conditions(),
+            is_pseudo: ty.is_pseudo(),
             casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
             subscript: ty.subscript(),
@@ -886,6 +892,7 @@ impl TypeDef {
             accepts_collate: None,
             order: crate::types::Order::Stored,
             is_type_of_conditions: false,
+            is_pseudo: false,
             casts_to_numbers_and_booleans: false,
             output: None,
             subscript: None,

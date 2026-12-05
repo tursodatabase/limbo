@@ -452,6 +452,8 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         SQLSTATE_UNDEFINED_FUNCTION
     } else if msg.starts_with("cannot cast type ") {
         SQLSTATE_CANNOT_COERCE
+    } else if msg.contains("\" has pseudo-type ") {
+        SQLSTATE_INVALID_TABLE_DEFINITION
     } else if msg == turso_core::GENERATION_EXPRESSION_NOT_IMMUTABLE
         || msg == turso_core::INDEX_EXPRESSION_NOT_IMMUTABLE
         || msg == turso_core::INDEX_PREDICATE_NOT_IMMUTABLE

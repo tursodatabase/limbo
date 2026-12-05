@@ -1076,6 +1076,13 @@ pub(crate) fn check_column_type(
             type_name
         );
     };
+    if td.is_pseudo {
+        bail_parse_error!(
+            "column \"{}\" has pseudo-type {}",
+            column.col_name,
+            type_name
+        );
+    }
     // A column gives one modifier for each type parameter besides `value`, as
     // in `p(10)`, and none for a type without such parameters.
     let expected = td.user_params().count();
@@ -3767,6 +3774,7 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         range_offsets: _,
         order: _,
         is_type_of_conditions: _,
+        is_pseudo: _,
         casts_to_numbers_and_booleans: _,
         output: _,
         subscript: _,

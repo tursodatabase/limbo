@@ -590,6 +590,35 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
     }
 }
 
+#[turso_macros::test]
+fn test_pg_operators_and_functions_have_the_type_postgresql_gives_them(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for (sql, expected) in [
+        ("SELECT 1::int2 + 1", "int4"),
+        ("SELECT 1::float4 + 1", "float8"),
+        ("SELECT 1::int4 / 2::numeric", "numeric"),
+        ("SELECT 2::int8 * 2.5", "numeric"),
+        ("SELECT 1::numeric + 1", "numeric"),
+        ("SELECT 2.5 + 1", "numeric"),
+        ("SELECT 2.5 * 2.5", "numeric"),
+        ("SELECT 1::float4 / 2", "float8"),
+        ("SELECT 1::float8 + 2.5", "float8"),
+        ("SELECT 1::int2 + 1::numeric", "numeric"),
+        ("SELECT 5::numeric % 2", "numeric"),
+        ("SELECT -(2.5)", "numeric"),
+        ("SELECT -(1::int2)", "smallint"),
+        ("SELECT abs(-2.5)", "numeric"),
+        ("SELECT 1::int8 + 1::int2", "bigint"),
+        ("SELECT random() * 10", "float8"),
+        ("SELECT length('a') + 1", "int4"),
+        ("SELECT count(*) + 1", "bigint"),
+    ] {
+        let stmt = conn.prepare(sql).unwrap();
+        let info = stmt.get_column_type_info(0).unwrap().unwrap();
+        assert_eq!(info.declared_name, expected, "{sql}");
+    }
+}
+
 #[turso_macros::test(mvcc)]
 fn test_pg_backend_pid_is_positive_integer(db: TempDatabase) {
     let conn = db.connect_postgres();

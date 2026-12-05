@@ -1015,6 +1015,8 @@ pub struct ChosenOperator {
     pub cast_operands: Vec<bool>,
     /// `None` when the engine's own rules run the operator.
     pub function: Option<OperatorFunction>,
+    /// The type of the value that the operator gives.
+    pub result: ast::Type,
 }
 
 /// The function that runs an operator: it takes the operands in order.

@@ -7,7 +7,7 @@
 
 use crate::ast;
 
-use super::custom_type_operators::find_operator_call;
+use super::custom_type_operators::{chosen_operator_result, find_operator_call};
 use super::get_expr_affinity;
 use crate::dialect::{CastSource, Dialect, EngineType, OperandType, TypeIdentity, TypeRef};
 use crate::function::Func;
@@ -152,6 +152,12 @@ impl ExprType {
         matches!(self, Self::Array { .. })
     }
 
+    /// Whether this is a pseudo-type, whose value takes its type from where it
+    /// is used.
+    pub(crate) fn is_pseudo(&self) -> bool {
+        matches!(self, Self::Custom { type_def, .. } if type_def.is_pseudo)
+    }
+
     /// Whether this is an array whose element type nothing declares, such as
     /// `ARRAY[x]` over a column without a type, or `ARRAY[]`.
     pub(crate) fn is_array_of_unknown_elements(&self) -> bool {
@@ -160,14 +166,15 @@ impl ExprType {
 
     /// Whether nothing declares the type of this array element.
     pub fn is_unknown_element(&self) -> bool {
-        matches!(
-            self,
-            Self::Builtin(BuiltinType::Any)
-                | Self::Null
-                | Self::Unknown
-                | Self::NotKnownYet
-                | Self::RowValue
-        )
+        self.is_pseudo()
+            || matches!(
+                self,
+                Self::Builtin(BuiltinType::Any)
+                    | Self::Null
+                    | Self::Unknown
+                    | Self::NotKnownYet
+                    | Self::RowValue
+            )
     }
 
     pub(crate) fn array_dimensions(&self) -> u32 {
@@ -433,6 +440,16 @@ impl ExprTyper<'_, '_> {
     /// The type that the SQLite affinity of `expr` gives it.
     pub fn affinity_type(&self, expr: &ast::Expr) -> ExprType {
         affinity_type(expr, self.env)
+    }
+
+    /// The type of the value that the operator the dialect chooses for `expr`
+    /// gives, when the dialect knows it.
+    pub fn chosen_operator_result(
+        &self,
+        expr: &ast::Expr,
+        types: &[ExprType],
+    ) -> Result<Option<ast::Type>> {
+        chosen_operator_result(expr, types, self.env)
     }
 
     /// The type that the function of a custom type's operator returns for the
@@ -1077,6 +1094,7 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             _ => engine(EngineType::Text),
         },
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
+        ExprType::Custom { type_def, .. } if type_def.is_pseudo => OperandType::Untyped,
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {
                 name: type_def.name.clone(),
@@ -1152,7 +1170,7 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
 pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -> CastSource {
     let ty = type_of(expr, env);
     let is_parameter = matches!(without_wrappers(expr), ast::Expr::Parameter(_));
-    if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
+    if is_parameter && (ty.is_pseudo() || matches!(ty, ExprType::Builtin(BuiltinType::Any))) {
         return CastSource::Untyped;
     }
     dialect_cast_source(ty, schema)
@@ -1172,6 +1190,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
         ExprType::Untyped => CastSource::Untyped,
         // A value of any kind, such as the result of most functions.
         ExprType::Builtin(BuiltinType::Any) => CastSource::Unnamed,
+        ExprType::Custom { type_def, .. } if type_def.is_pseudo => CastSource::Unnamed,
         ExprType::Builtin(BuiltinType::Decimal | BuiltinType::Numeric) => named("NUMERIC"),
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => typed(TypeIdentity::Registered(Arc::clone(type_def)), 0),

@@ -139,9 +139,9 @@ test timestamptz-minus-timestamptz {
 expect {
     1 day
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    operator does not exist: timestamp with time zone - timestamp with time zone
+    the operator - of timestamp with time zone and timestamp with time zone is not supported
 }
 
 @compat-gap "type:interval"
