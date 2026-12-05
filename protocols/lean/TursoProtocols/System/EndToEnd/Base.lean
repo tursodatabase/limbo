@@ -404,7 +404,9 @@ def WckInv (s : Sys) (k j : Nat) (c : WalCkptCore) (waiting : Bool) : Prop :=
     (c.phase = .Finalize → (c.restart_held = true ↔ restarts c.cfg.mode = true)) ∧
     (c.phase = .AwaitBackfill ∨ c.phase = .DetermineResult ∨ c.phase = .Finalize →
       j = c.max_frame.val) ∧
-    (c.restart_held = true → c.phase = .Finalize ∧ restarts c.cfg.mode = true))
+    (c.restart_held = true → c.phase = .Finalize ∧ restarts c.cfg.mode = true) ∧
+    (c.phase = .AwaitPages → ∀ n, c.result = some (.Pages n) → n.val ≠ 0 →
+      s.nbackfill < c.max_frame.val))
 
 /-- The pager checkpoint core `c` of a connection. `total`: the frames that the
 database file holds after the copy. The `SyncDb` effect runs in the same step

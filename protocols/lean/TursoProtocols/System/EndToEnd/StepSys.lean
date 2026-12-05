@@ -419,7 +419,9 @@ theorem wckInv_complete {s : Sys} {k j : Nat} {c : WalCkptCore} {r} (h : WckInv 
   obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8⟩ := h
   obtain ⟨hp, hres⟩ := a6 rfl
   rw [completeW_none r hres]
-  exact ⟨a1, a2, a3, a4, a5, (fun h => nomatch h), (fun h => nomatch hp.symm.trans h), a8⟩
+  refine ⟨a1, a2, a3, a4, a5, (fun h => nomatch h), (fun h => nomatch hp.symm.trans h), fun h => ?_⟩
+  obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, -⟩ := a8 h
+  exact ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, fun h' => nomatch hp.symm.trans h'⟩
 
 theorem G_dlvTail {sc z} {s : Sys} {B g P} {w : Nat} {ok : Bool} (hG : G sc z s B g P)
     (hw : w < s.conns.length)
