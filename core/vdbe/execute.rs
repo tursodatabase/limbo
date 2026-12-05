@@ -18355,21 +18355,31 @@ pub fn op_hash_build(
     } else {
         data.mem_budget
     };
-    if let std::collections::hash_map::Entry::Vacant(e) =
-        state.hash_tables.entry(data.hash_table_id)
-    {
-        let config = HashTableConfig {
-            mem_budget,
-            num_keys: data.num_keys,
-            collations: data.collations.try_to_vec()?,
-            temp_store,
-            track_matched: data.track_matched,
-            partition_count: None,
-        };
-        e.insert(HashTable::new(config, pager.io.clone())?);
+    let ht = match state.hash_tables.entry(data.hash_table_id) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let config = HashTableConfig {
+                mem_budget,
+                num_keys: data.num_keys,
+                collations: data.collations.try_to_vec()?,
+                temp_store,
+                track_matched: data.track_matched,
+                partition_count: None,
+            };
+            e.insert(HashTable::new(config, pager.io.clone())?)
+        }
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+    };
+
+    // Skip cursor rowid lookup when HashTable will ignore this row.
+    if unlikely(ht.should_skip_build_key(registers_to_ref_values(
+        &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys],
+    ))) {
+        state.active_op_state.clear();
+        state.record_rows_read(1);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
     }
 
-    // Get the rowid from the cursor
     if op_state.rowid.is_none() {
         let cursor = state.get_cursor(data.cursor_id);
         let rowid_val = match cursor {
@@ -18400,24 +18410,18 @@ pub fn op_hash_build(
         op_state.rowid = Some(rowid_val);
     }
 
-    // Insert the row into the hash table. The key and payload values are read
-    // from their registers, which still hold them when this instruction runs
-    // again after an I/O.
     if let Some(ht) = state.hash_tables.get_mut(&data.hash_table_id) {
         let rowid = op_state.rowid.expect("rowid set");
-        let keys: SmallVec<[ValueRef; 4]> = registers_to_ref_values(
-            &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys],
-        )
-        .collect();
-        let payload: SmallVec<[ValueRef; 8]> = match data.payload_start_reg {
-            Some(payload_reg) => registers_to_ref_values(
-                &state.registers[payload_reg..payload_reg + data.num_payload],
-            )
-            .collect(),
-            None => SmallVec::new(),
+        let key_regs = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+        let payload_regs = match data.payload_start_reg {
+            Some(payload_reg) => &state.registers[payload_reg..payload_reg + data.num_payload],
+            None => &[],
         };
-        let inserted = ht.insert(&keys, rowid, &payload, Some(&mut state.metrics.hash_join))?;
-        drop((keys, payload));
+        let inserted = with_register_values(key_regs, |keys| {
+            with_register_values(payload_regs, |payload| {
+                ht.insert(keys, rowid, payload, Some(&mut state.metrics.hash_join))
+            })
+        })?;
         match inserted {
             IOResult::Done(()) => {}
             IOResult::IO(io) => {
@@ -18443,36 +18447,30 @@ pub fn op_hash_distinct(
     load_insn!(HashDistinct { data }, insn);
 
     let temp_store = connection.get_temp_store();
-    // When temp_store=memory, disable the memory limit entirely to avoid spilling.
     let mem_budget = if matches!(temp_store, crate::TempStore::Memory) {
         usize::MAX
     } else {
         DEFAULT_MEM_BUDGET
     };
-    if let std::collections::hash_map::Entry::Vacant(e) =
-        state.hash_tables.entry(data.hash_table_id)
-    {
-        let config = HashTableConfig {
-            mem_budget,
-            num_keys: data.num_keys,
-            collations: data.collations.try_to_vec()?,
-            temp_store,
-            track_matched: false,
-            partition_count: None,
-        };
-        e.insert(HashTable::new(config, pager.io.clone())?);
-    }
-    let hash_table = state
-        .hash_tables
-        .get_mut(&data.hash_table_id)
-        .expect("hash table exists");
+    let hash_table = match state.hash_tables.entry(data.hash_table_id) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let config = HashTableConfig {
+                mem_budget,
+                num_keys: data.num_keys,
+                collations: data.collations.try_to_vec()?,
+                temp_store,
+                track_matched: false,
+                partition_count: None,
+            };
+            e.insert(HashTable::new(config, pager.io.clone())?)
+        }
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+    };
 
-    let key_refs: SmallVec<[ValueRef; 4]> = registers_to_ref_values(
-        &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys],
-    )
-    .collect();
-    let inserted = hash_table.insert_distinct(&key_refs, Some(&mut state.metrics.hash_join))?;
-    drop(key_refs);
+    let key_regs = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let inserted = with_register_values(key_regs, |keys| {
+        hash_table.insert_distinct(keys, Some(&mut state.metrics.hash_join))
+    })?;
     match inserted {
         IOResult::Done(inserted) => {
             state.pc = if inserted {
@@ -18495,7 +18493,6 @@ pub fn op_hash_build_finalize(
 ) -> InsnResult {
     load_insn!(HashBuildFinalize { hash_table_id }, insn);
     if let Some(ht) = state.hash_tables.get_mut(hash_table_id) {
-        // Finalize the build phase, may flush remaining partitions to disk if spilled
         match ht.finalize_build(Some(&mut state.metrics.hash_join))? {
             crate::types::IOResult::Done(()) => {}
             crate::types::IOResult::IO(io) => {
@@ -18508,7 +18505,6 @@ pub fn op_hash_build_finalize(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Write the payload values of a hash table row to registers.
 fn write_hash_payload_to_registers(
     registers: &mut super::registers::Registers,
     row: HashRow,
@@ -18555,26 +18551,18 @@ pub fn op_hash_probe<C, P>(
         }
         _ => (None, false),
     };
-    let probe_keys: SmallVec<[ValueRef; 4]> =
-        registers_to_ref_values(&state.registers[key_start_reg..key_start_reg + num_keys])
-            .collect();
-
     let Some(hash_table) = state.hash_tables.get_mut(&hash_table_id) else {
-        // Empty build side: treat as no match and jump to target.
         state.active_op_state.clear();
         state.pc = target_pc.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     };
 
-    // For spilled hash tables, either buffer main-loop probe rows for grace
-    // processing or probe a partition that grace logic already loaded.
-    if hash_table.has_spilled() {
-        let partition_idx = match partition_idx {
-            Some(partition_idx) => partition_idx,
-            None => hash_table.partition_for_keys(&probe_keys)?,
-        };
+    let key_regs = &state.registers[key_start_reg..key_start_reg + num_keys];
+    let found = if unlikely(hash_table.has_spilled()) {
+        let probe_keys: SmallVec<[ValueRef; 4]> = registers_to_ref_values(key_regs).collect();
+        let hash = hash_table.hash_keys(&probe_keys);
+        let partition_idx = partition_idx.unwrap_or_else(|| hash_table.partition_index(hash));
 
-        // Main probe loop: buffer probe rows targeting spilled build partitions.
         if let Some(rowid_reg) = probe_rowid_reg {
             if probe_buffered {
                 state.pc = deferred_target_pc.as_offset_int();
@@ -18582,12 +18570,12 @@ pub fn op_hash_probe<C, P>(
                 return Ok(InsnFunctionStepResult::Step);
             }
             if !hash_table.is_partition_loaded(partition_idx) {
-                // Partition is on disk: buffer this probe row for grace processing
                 let probe_rowid = match state.registers[rowid_reg].get_value() {
                     Value::Numeric(Numeric::Integer(i)) => *i,
                     _ => 0,
                 };
-                match hash_table.buffer_probe_row(
+                match hash_table.buffer_probe_row_with_hash(
+                    hash,
                     &probe_keys,
                     probe_rowid,
                     Some(&mut state.metrics.hash_join),
@@ -18607,7 +18595,6 @@ pub fn op_hash_probe<C, P>(
                 state.active_op_state.clear();
                 return Ok(InsnFunctionStepResult::Step);
             }
-            // Partition is in memory: probe immediately (fast path)
             state.metrics.hash_join.grace_probe_rows_streamed = state
                 .metrics
                 .hash_join
@@ -18619,54 +18606,50 @@ pub fn op_hash_probe<C, P>(
             )).into());
         }
 
-        // Probe the loaded partition
-        let found = hash_table.probe_partition(
+        let found = hash_table.probe_partition_with_hash(
             partition_idx,
+            hash,
             &probe_keys,
             Some(&mut state.metrics.hash_join),
         )?;
         drop(probe_keys);
-        match found {
-            Some(row) => {
-                state.registers.set_int(dest_reg, row.rowid());
-                write_hash_payload_to_registers(
-                    &mut state.registers,
-                    row,
-                    payload_dest_reg,
-                    num_payload,
-                )?;
-                state.active_op_state.clear();
-                state.pc += 1;
-                Ok(InsnFunctionStepResult::Step)
-            }
-            None => {
-                state.active_op_state.clear();
-                state.pc = target_pc.as_offset_int();
-                Ok(InsnFunctionStepResult::Step)
-            }
-        }
+        found
     } else {
-        // Non-spilled hash table, use normal probe
-        let found = hash_table.probe(&probe_keys, Some(&mut state.metrics.hash_join))?;
-        drop(probe_keys);
-        match found {
-            Some(row) => {
-                state.registers.set_int(dest_reg, row.rowid());
-                write_hash_payload_to_registers(
-                    &mut state.registers,
-                    row,
-                    payload_dest_reg,
-                    num_payload,
-                )?;
-                state.active_op_state.clear();
-                state.pc += 1;
-                Ok(InsnFunctionStepResult::Step)
-            }
-            None => {
-                state.active_op_state.clear();
-                state.pc = target_pc.as_offset_int();
-                Ok(InsnFunctionStepResult::Step)
-            }
+        with_register_values(key_regs, |keys| {
+            hash_table.probe(keys, Some(&mut state.metrics.hash_join))
+        })?
+    };
+
+    match found {
+        Some(row) => {
+            state.registers.set_int(dest_reg, row.rowid());
+            write_hash_payload_to_registers(
+                &mut state.registers,
+                row,
+                payload_dest_reg,
+                num_payload,
+            )?;
+            state.active_op_state.clear();
+            state.pc += 1;
+            Ok(InsnFunctionStepResult::Step)
+        }
+        None => {
+            state.active_op_state.clear();
+            state.pc = target_pc.as_offset_int();
+            Ok(InsnFunctionStepResult::Step)
+        }
+    }
+}
+
+/// Passes borrowed register values to `f` without `SmallVec` overhead for 0 or 1 registers.
+#[inline(always)]
+fn with_register_values<R>(registers: &[Register], f: impl FnOnce(&[ValueRef<'_>]) -> R) -> R {
+    match registers {
+        [] => f(&[]),
+        [reg] => f(&[reg.get_value().as_ref()]),
+        _ => {
+            let values: SmallVec<[ValueRef; 8]> = registers_to_ref_values(registers).collect();
+            f(&values)
         }
     }
 }
