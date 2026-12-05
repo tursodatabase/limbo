@@ -629,8 +629,11 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     pub(super) check_constraints_pragma: AtomicBool,
     pub(super) automatic_index_pragma: AtomicBool,
-    /// Track when each virtual table instance is currently in transaction.
-    pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
+    /// The virtual tables in the current transaction, by id. A statement
+    /// gets each one from the schema it was prepared with, and the
+    /// transaction keeps it until COMMIT or ROLLBACK, even when ALTER TABLE
+    /// loads the schema again.
+    pub(crate) vtab_txn_states: RwLock<HashMap<u64, Arc<VirtualTable>>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -5183,7 +5186,6 @@ pub struct SymbolTable {
     pub functions: HashMap<String, Arc<function::ExternalFunc>>,
     /// Custom collations by normalized name.
     pub collations: HashMap<String, Arc<function::ExternalCollation>>,
-    pub vtabs: HashMap<String, Arc<VirtualTable>>,
     pub vtab_modules: HashMap<String, Arc<crate::ext::VTabImpl>>,
     pub index_methods: HashMap<String, Arc<dyn IndexMethod>>,
     /// The overlay of each stored table of the root namespace of the main
@@ -5228,7 +5230,6 @@ impl SymbolTable {
         Self {
             functions: HashMap::default(),
             collations: HashMap::default(),
-            vtabs: HashMap::default(),
             vtab_modules: HashMap::default(),
             index_methods: HashMap::default(),
             table_overlays: HashMap::default(),
@@ -5262,9 +5263,6 @@ impl SymbolTable {
         }
         for (name, collation) in &other.collations {
             self.collations.insert(name.clone(), collation.clone());
-        }
-        for (name, vtab) in &other.vtabs {
-            self.vtabs.insert(name.clone(), vtab.clone());
         }
         for (name, module) in &other.vtab_modules {
             self.vtab_modules.insert(name.clone(), module.clone());
