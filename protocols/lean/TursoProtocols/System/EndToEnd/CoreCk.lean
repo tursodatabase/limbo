@@ -278,6 +278,40 @@ theorem G_bf {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (by rw [setCk_ck]; exact hG1.guard.congr (length_upd _ _ _) hgj hrj rfl rfl (fun _ => rfl) rfl)
   rwa [setCk_ck] at this
 
+theorem wckInv_sw {s : Sys} {k j : Nat} {cfg mn mx wm n}
+    (h : WckInv s k j ⟨.AwaitPages, cfg, mn, mx, wm, true, false, some (.Pages n)⟩ false)
+    (hn : n.val ≠ 0) (r : Option wal_checkpoint.WalCkptEffectResult) (w : Bool)
+    (hw : w = true → r = none) :
+    WckInv s k j ⟨.AwaitSyncWal, cfg, mn, mx, wm, true, false, r⟩ w := by
+  obtain ⟨a1, a2, a3, -, -, -, -, a8⟩ := h
+  obtain ⟨b1, b2, b3, b4, b5, b6, -, -, -, -, b11⟩ := a8 (by simp)
+  exact ⟨a1, a2, a3, by simp, by simp, fun h => ⟨rfl, hw h⟩, fun h => by simp at h,
+    fun _ => ⟨b1, b2, b3, b4, b5, fun _ => b6 (.inl rfl), fun _ => b11 rfl n rfl hn,
+      fun h => by simp at h, fun h => by simp at h, fun h => by simp at h, fun h => by simp at h⟩⟩
+
+/-- The `SyncWal` effect: the WAL checkpoint core of connection `i` waits for a
+new in-flight fsync. -/
+theorem G_sync {sc z} {s : Sys} {B g P} {i c ret} {c' : WalCkptCore} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hown : ∀ op ∈ s.ops, op.owner ≠ i)
+    (hret : RetOk B P ret) (hj : (s.conn i).job = .wck c false ret)
+    (hck : ∀ k j, WckInv s k j c false → WckInv s k j c' true)
+    (hg : c'.guard_held = c.guard_held) (hr : c'.restart_held = c.restart_held) :
+    G sc z (({ s with ops := s.ops ++ [(⟨i, s.wal.length, none⟩ : Op)] }).updConn i
+      fun k => { k with job := .wck c' true ret }) B g P := by
+  have hG1 := G_upd (f := fun k => { k with job := .wck c' true ret }) hG hi hw hown
+    (fun t ht => ht) hret (fun k j h => by rw [hj] at h; exact hck k j h)
+    (by rw [hj]; exact hg) (by rw [hj]; exact hr)
+  exact { hG1 with
+    tail := hG1.tail.congr rfl (List.prefix_refl _)
+    idle := fun h => (hG1.idle h).congr (sameF_refl _) rfl id
+    wtr := fun w hw' => by
+      obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG1.wtr w hw'
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+    guard := hG1.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl
+    ops := hG.ops.push hown rfl (length_upd _ _ _) hi rfl
+      (fun j hj => congrArg Conn.job (conn_upd_ne s i j _ hj)) rfl
+      (.inr ⟨hw, c', ret, congrArg Conn.job (conn_upd_self s i _ hi)⟩) }
+
 theorem G_wck_start {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .wck c false ret)
     (hp : c.phase = .Start) :
@@ -288,7 +322,59 @@ theorem G_wck_pages {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .wck c false ret)
     (hp : c.phase = .AwaitPages) :
     ∃ B' g' P', G sc z (wckStep gateOpts s i c ret).2 B' g' P' := by
-  sorry
+  obtain ⟨hown, hret, k, j, -, -, -, hinv⟩ := wck_job hG hi hw hj
+  refine ⟨B, g, P, ?_⟩
+  obtain ⟨hso, -, -, -, -, -, -, a8⟩ := hinv
+  obtain ⟨hgh, -, -, -, -, -, -, -, -, hrh, -⟩ := a8 (by rw [hp]; simp)
+  have hbf := G_bf hG hi hw hj (.inl hp)
+  rcases c with ⟨ph, cfg, mn, mx, wm, gh, rh, res⟩
+  simp only at hp hgh hrh hso
+  subst hp hgh
+  have hrh : rh = false := by cases rh <;> simp_all
+  subst hrh
+  rcases res with _ | _ | n | _
+  · have e : WalCkptCore.step_once walCkInst ⟨.AwaitPages, cfg, mn, mx, wm, true, false, none⟩ s.ck =
+        fail .panic := by
+      simp [WalCkptCore.step_once, WalCkptCore.take_result, core.option.Option.take,
+        core.option.Option.expect]
+    simp only [wckStep, e, Result.match.fail]; exact hG
+  · have e : WalCkptCore.step_once walCkInst ⟨.AwaitPages, cfg, mn, mx, wm, true, false, some .Ok⟩ s.ck =
+        fail .panic := by
+      simp [WalCkptCore.step_once, WalCkptCore.take_result, core.option.Option.take,
+        core.option.Option.expect]
+    simp only [wckStep, e, Result.match.fail]; exact hG
+  · by_cases hn : n.val = 0
+    · have hn0 : n = 0#u64 := by scalar_tac
+      subst hn0
+      have e : WalCkptCore.step_once walCkInst ⟨.AwaitPages, cfg, mn, mx, wm, true, false, some (.Pages 0#u64)⟩
+          s.ck = ok (some (.Emit .Backfill), ⟨.AwaitBackfill, cfg, mn, mx, wm, true, false, none⟩, s.ck) := by
+        simp [WalCkptCore.step_once, WalCkptCore.take_result, core.option.Option.take,
+          core.option.Option.expect, WalCkptCore.emit]
+      simp only [wckStep, e, Result.match.ok, setCk_ck, wckEffect]
+      rw [completeW_none _ rfl]
+      exact hbf
+    · have e : WalCkptCore.step_once walCkInst ⟨.AwaitPages, cfg, mn, mx, wm, true, false, some (.Pages n)⟩
+          s.ck = ok (some (.Emit .SyncWal), ⟨.AwaitSyncWal, cfg, mn, mx, wm, true, false, none⟩, s.ck) := by
+        simp [WalCkptCore.step_once, WalCkptCore.take_result, core.option.Option.take,
+          core.option.Option.expect, WalCkptCore.emit, hn, hso]
+      simp only [wckStep, e, Result.match.ok, setCk_ck, wckEffect]
+      cases hsf : s.syncFailed
+      · simp only [submitSync, hsf, Bool.false_eq_true, ite_false]
+        have := G_sync hG hi hw hown hret hj (fun k j h => wckInv_sw h hn none true (fun _ => rfl)) rfl rfl
+        rw [hsf] at this
+        exact this
+      · simp only [submitSync, hsf, ite_true]
+        rw [completeW_none _ rfl]
+        refine G_upd hG hi hw hown (fun t ht => ht) hret ?_ (by rw [hj]; rfl) (by rw [hj]; rfl)
+        intro k j h
+        rw [hj] at h
+        exact wckInv_sw (k := k) (j := j) h hn (some .Err) false (fun h => nomatch h)
+  · have e : WalCkptCore.step_once walCkInst ⟨.AwaitPages, cfg, mn, mx, wm, true, false, some .Err⟩ s.ck =
+        ok (some (.Failed .Io), ⟨.Failed, cfg, mn, mx, wm, false, false, none⟩, releaseGuard s.ck) := by
+      simp [WalCkptCore.step_once, WalCkptCore.take_result, core.option.Option.take,
+        core.option.Option.expect, WalCkptCore.fail_with, walCkInst]
+    simp only [wckStep, e, Result.match.ok]
+    exact G_ckEnd false hG hi hw hown hret (by rw [hj]; rfl) (by rw [hj]; rfl)
 
 theorem G_wck_syncWal {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .wck c false ret)
@@ -356,10 +442,66 @@ theorem G_wckStep {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
   · exact absurd hp a4
   · exact absurd hp a5
 
+/-! ## The pager checkpoint core -/
+
+theorem G_pck_start {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)
+    (hp : c.phase = .Start) :
+    ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
+  sorry
+
+theorem G_pck_truncDb {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)
+    (hp : c.phase = .AwaitTruncateDb) :
+    ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
+  sorry
+
+theorem G_pck_syncDb {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)
+    (hp : c.phase = .AwaitSyncDb) :
+    ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
+  sorry
+
+theorem G_pck_proof {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)
+    (hp : c.phase = .AwaitProof) :
+    ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
+  sorry
+
+theorem G_pck_truncWal {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)
+    (hp : c.phase = .TruncateWal) :
+    ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
+  sorry
+
+theorem G_pck_awaitTruncWal {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)
+    (hp : c.phase = .AwaitTruncateWal) :
+    ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
+  sorry
+
+theorem G_pck_finalize {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
+    (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret)
+    (hp : c.phase = .Finalize) :
+    ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
+  sorry
+
 /-- One step of the pager checkpoint core keeps `G`. -/
 theorem G_pckStep {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .pck c ret) :
     ∀ x ∈ pckStep s i c ret, ∃ B' g' P', G sc z x.2 B' g' P' := by
-  sorry
+  obtain ⟨k, j, -, -, -, -, -, d6⟩ := hG.db
+  have hinv : PckInv s k j c := by have := d6 i hi; rw [hj] at this; exact this
+  obtain ⟨-, -, a3, a4, -⟩ := hinv
+  cases hp : c.phase
+  · exact G_pck_start hG hi hw hj hp
+  · exact G_pck_truncDb hG hi hw hj hp
+  · exact G_pck_syncDb hG hi hw hj hp
+  · exact G_pck_proof hG hi hw hj hp
+  · exact G_pck_truncWal hG hi hw hj hp
+  · exact G_pck_awaitTruncWal hG hi hw hj hp
+  · exact G_pck_finalize hG hi hw hj hp
+  · exact absurd hp a3
+  · exact absurd hp a4
 
 end TursoProtocols.System.EndToEnd
