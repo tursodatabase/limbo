@@ -524,12 +524,18 @@ fn bind_self_reference_of(
         Ok(WalkControl::Continue)
     })?;
     bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
-    match place {
-        Some(place) if qualified => {
-            crate::bail_parse_error!("the \".\" operator prohibited in {place}")
-        }
-        _ => Ok(()),
+    if let Some(place) = place.filter(|_| qualified) {
+        crate::bail_parse_error!("the \".\" operator prohibited in {place}")
     }
+    // PostgreSQL checks each generated column after it binds the names of
+    // that column. It checks the expressions of an index only after it binds
+    // the names of all of them, so CREATE INDEX does that check.
+    if let (SelfReference::GeneratedColumn, Some(table)) = (kind, table.btree()) {
+        crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
+            expr, &table, kind, resolver,
+        )?;
+    }
+    Ok(())
 }
 
 #[turso_macros::trace_stack]

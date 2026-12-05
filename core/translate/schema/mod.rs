@@ -1670,20 +1670,6 @@ pub fn translate_create_table(
         resolver.catalog.dialect.supports_namespaces(),
         resolver.catalog.dialect.foreign_key_column_count_check(),
     )?;
-    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
-    for column in table.columns() {
-        if let crate::schema::GeneratedType::Virtual { expr, .. }
-        | crate::schema::GeneratedType::Stored { expr, .. } = column.generated_type()
-        {
-            crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-                expr,
-                &table,
-                namespace,
-                SelfReference::GeneratedColumn,
-                resolver,
-            )?;
-        }
-    }
     // The schema of the table's database does the same when it loads the
     // table, so the catalog sees the table as a later statement will.
     resolver.with_schema(database_id, |schema| {

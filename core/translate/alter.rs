@@ -1040,24 +1040,11 @@ pub fn translate_alter_table(
             });
             if is_generated {
                 for c in &col_def.constraints {
-                    match &c.constraint {
-                        ast::ColumnConstraint::Generated { expr, .. } => {
-                            // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
-                            crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-                                expr,
-                                &btree,
-                                namespace,
-                                SelfReference::GeneratedColumn,
-                                resolver,
-                            )?;
-                        }
-                        ast::ColumnConstraint::Default(_) => {
-                            return Err(LimboError::ParseError(format!(
-                                "generated column \"{}\" cannot have a DEFAULT value",
-                                col_def.col_name
-                            )));
-                        }
-                        _ => {}
+                    if let ast::ColumnConstraint::Default(_) = &c.constraint {
+                        return Err(LimboError::ParseError(format!(
+                            "generated column \"{}\" cannot have a DEFAULT value",
+                            col_def.col_name
+                        )));
                     }
                 }
             }

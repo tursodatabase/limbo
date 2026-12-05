@@ -1161,31 +1161,35 @@ pub const INDEX_EXPRESSION_NOT_IMMUTABLE: &str =
 pub const INDEX_PREDICATE_NOT_IMMUTABLE: &str =
     "functions in index predicate must be marked IMMUTABLE";
 
-/// Fails when `expr`, an expression stored in the schema (a generated column,
-/// an index expression or a partial index WHERE, as `kind` says) of `table` in
-/// `namespace`, compares a timestamp with a timestamptz. PostgreSQL refuses that there,
-/// because its comparison functions of the two types are STABLE and a schema
-/// expression must be IMMUTABLE. CHECK and DEFAULT expressions are not checked,
-/// since PostgreSQL allows them. Does nothing when the dialect does not allow the
-/// comparison, as it is refused everywhere then.
+/// Fails when `expr` compares a timestamp with a timestamptz. `expr` is a bound
+/// generated column, index expression or partial index WHERE of `table`, as
+/// `kind` says. PostgreSQL refuses the comparison there, because its comparison
+/// functions of the two types are STABLE and such an expression must be
+/// IMMUTABLE. CHECK and policy expressions are not checked, since PostgreSQL
+/// allows the comparison in them. Does nothing when the dialect does not allow
+/// the comparison, as it is refused everywhere then.
 ///
 /// FIXME(pg-catalog): HACK. This stands in for pg_proc.provolatile of the
 /// comparison functions of timestamp with timestamptz. Delete it together with
 /// [timestamp_compared_with_timestamptz].
 ///
-/// FIXME: Turso has no single place where a schema expression is type-checked
-/// at DDL time, so each DDL statement that stores one (CREATE TABLE, ALTER TABLE ADD
-/// COLUMN, CREATE INDEX) calls this on its own.
-/// It must not be called when the schema loads: databases that have such an
-/// expression must keep opening.
+/// The binder of schema expressions calls this for a generated column, so
+/// each statement that binds one does the check. CREATE INDEX calls it for
+/// its expressions after it binds the names of all of them, because PostgreSQL
+/// reports an unknown name in one of them first.
 pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     expr: &Expr,
     table: &crate::schema::BTreeTable,
-    namespace: crate::namespace::NamespaceRef,
     kind: crate::translate::expr::SelfReference,
     resolver: &Resolver,
 ) -> Result<()> {
     use crate::translate::expr::SelfReference;
+    let message = match kind {
+        SelfReference::GeneratedColumn => GENERATION_EXPRESSION_NOT_IMMUTABLE,
+        SelfReference::IndexExpression => INDEX_EXPRESSION_NOT_IMMUTABLE,
+        SelfReference::PartialIndexWhere => INDEX_PREDICATE_NOT_IMMUTABLE,
+        SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
+    };
     if !resolver
         .catalog
         .dialect
@@ -1198,26 +1202,9 @@ pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     // timestamp with a timestamptz refused and once as the dialect allows it.
     // It is the mixed comparison that is refused when the first fails and
     // the second passes. Other errors are the translator's to report.
-    let message = match kind {
-        SelfReference::GeneratedColumn => GENERATION_EXPRESSION_NOT_IMMUTABLE,
-        SelfReference::IndexExpression => INDEX_EXPRESSION_NOT_IMMUTABLE,
-        SelfReference::PartialIndexWhere => INDEX_PREDICATE_NOT_IMMUTABLE,
-        SelfReference::Check | SelfReference::RowSecurityPolicy => {
-            crate::turso_assert_unreachable!("CHECK and policy expressions may compare them")
-        }
-    };
-    let mut expr = expr.clone();
-    crate::translate::expr::bind_self_reference(
-        &mut expr,
-        &crate::schema::Table::BTree(Arc::new(table.clone())),
-        crate::ast::TableInternalId::SELF_TABLE,
-        namespace,
-        kind,
-        resolver,
-    )?;
     let refusing = ExprContext::over_schema_table(table, resolver, true);
     let allowing = ExprContext::over_schema_table(table, resolver, false);
-    crate::translate::expr::walk_expr(&expr, &mut |e: &Expr| {
+    crate::translate::expr::walk_expr(expr, &mut |e: &Expr| {
         if check_expr_collation(e, &refusing).is_err() && check_expr_collation(e, &allowing).is_ok()
         {
             return Err(LimboError::ParseError(message.to_string()));
