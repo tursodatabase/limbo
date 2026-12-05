@@ -9,6 +9,7 @@ use crate::pg_type::{
     built_in_array_element, built_in_type, type_input, DateOperator, FloatOperator, FloatType,
     IntegerOperator, IntegerType,
 };
+use std::sync::LazyLock;
 use turso_core::ast;
 use turso_core::dialect::{
     CastContext, ChosenFunction, ChosenOperator, EngineType, FunctionChoice, OperandType,
@@ -73,7 +74,7 @@ fn result_of(row: &Operator) -> ast::Type {
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     match choose_special_operator(op, operands)? {
-        OperatorChoice::LeftToTheEngine => Ok(checked_operand_types(operands)
+        OperatorChoice::LeftToTheEngine => Ok(row_operand_types(operands)
             .and_then(|types| row_choice(op, &types))
             .unwrap_or(OperatorChoice::LeftToTheEngine)),
         chosen => Ok(chosen),
@@ -86,20 +87,86 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
 /// cast.
 fn row_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
     let oid = |ty: &Option<Checked>| ty.as_ref().map(|ty| ty.oid);
-    let row = match types {
-        [operand] => OPERATORS
+    let find = |rows: &'static [Operator]| match types {
+        [operand] => rows
             .iter()
             .find(|row| row.name == op && row.left == NONE && Some(row.right) == oid(operand)),
-        [left, right] => select_candidate(op, [oid(left), oid(right)], guesses(types)).ok()?,
+        [left, right] => {
+            select_candidate_in(rows, op, [oid(left), oid(right)], guesses(types)).ok()?
+        }
         _ => None,
-    }?;
+    };
+    let row = find(OPERATORS).or_else(|| find(generated_operators()))?;
     Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
-        result: result_of(row),
+        result: type_of_oid(row.result)?,
         operands: vec![],
         cast_operands: vec![],
         function: None,
     }))
+}
+
+/// The types of `operands` for the lookup of a row: every registered type has
+/// its pg_type oid, not only the types that `CHECKED_TYPES` lists. `None` when
+/// an operand has no type that a row names yet.
+fn row_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>>> {
+    operands
+        .iter()
+        .map(|operand| match operand {
+            OperandType::StringLiteral(_) | OperandType::Untyped => Some(None),
+            OperandType::Registered(ty) => {
+                let element = pg_type_oid(&ty.name)?;
+                let oid = match ty.array_dimensions {
+                    0 => element,
+                    1 => array_type_oid(element)?,
+                    _ => return None,
+                };
+                Some(Some(Checked {
+                    oid,
+                    cast_to: ty.clone(),
+                    engine: None,
+                }))
+            }
+            OperandType::Engine {
+                ty,
+                array_dimensions,
+            } => checked_engine_type(*ty, *array_dimensions).map(Some),
+            OperandType::Enum(_) | OperandType::Unnamed => None,
+        })
+        .collect()
+}
+
+/// The rows of `pg_operator` of PostgreSQL 18 that take and give types that
+/// tursopg has, which `OPERATORS` does not list.
+fn generated_operators() -> &'static [Operator] {
+    static ROWS: LazyLock<Vec<Operator>> = LazyLock::new(|| {
+        let has = |oid: i64| oid == NONE || pg_type_name(oid).is_some();
+        turso_pg_catalog::PG_OPERATOR
+            .iter()
+            .map(|row| Operator {
+                oid: i64::from(row.oid),
+                name: row.oprname,
+                left: i64::from(row.oprleft),
+                right: i64::from(row.oprright),
+                result: i64::from(row.oprresult),
+                commutator: i64::from(row.oprcom),
+                negator: i64::from(row.oprnegate),
+                can_merge: row.oprcanmerge,
+                can_hash: row.oprcanhash,
+            })
+            .filter(|row| has(row.left) && has(row.right) && has(row.result))
+            .collect()
+    });
+    &ROWS
+}
+
+/// The type with the pg_type oid `oid`, when tursopg has the type.
+fn type_of_oid(oid: i64) -> Option<ast::Type> {
+    Some(ast::Type {
+        name: pg_type_name(oid)?.to_string(),
+        size: None,
+        array_dimensions: 0,
+    })
 }
 
 fn choose_special_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
@@ -862,6 +929,15 @@ fn select_candidate(
     given: [Option<i64>; 2],
     guesses: Guesses,
 ) -> Result<Option<&'static Operator>> {
+    select_candidate_in(OPERATORS, op, given, guesses)
+}
+
+fn select_candidate_in(
+    rows: &'static [Operator],
+    op: &str,
+    given: [Option<i64>; 2],
+    guesses: Guesses,
+) -> Result<Option<&'static Operator>> {
     let slot_type = |row: &Operator, slot: usize| if slot == 0 { row.left } else { row.right };
     let takes = |row: &Operator, slot: usize| {
         given[slot].is_none_or(|oid| implicitly_casts(oid, slot_type(row, slot)))
@@ -882,7 +958,7 @@ fn select_candidate(
             })
             .count()
     };
-    let mut candidates: Vec<&'static Operator> = OPERATORS
+    let mut candidates: Vec<&'static Operator> = rows
         .iter()
         .filter(|row| {
             row.name == op
@@ -2409,6 +2485,30 @@ mod tests {
             assert_eq!(chosen.result.name, "bool");
             assert!(chosen.function.is_none());
             assert!(chosen.operands.is_empty() && chosen.cast_operands.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_operator_that_only_the_generated_rows_have_is_chosen_from_them() {
+        let literal = || OperandType::StringLiteral("{}".to_string());
+        for (op, operands) in [
+            ("@>", vec![registered("jsonb"), registered("jsonb")]),
+            ("@>", vec![registered("jsonb"), literal()]),
+            ("-", vec![registered("numeric")]),
+            (
+                "=",
+                vec![registered("int2vector"), registered("int2vector")],
+            ),
+        ] {
+            let Ok(OperatorChoice::Chosen(chosen)) = choose_operator(op, &operands) else {
+                panic!("a row takes {op} of {operands:?}");
+            };
+            let row = generated_operators()
+                .iter()
+                .find(|row| row.oid == chosen.id)
+                .expect("the id is the oid of a row");
+            assert_eq!(row.name, op);
+            assert_eq!(chosen.result.name, pg_type_name(row.result).unwrap());
         }
     }
 
