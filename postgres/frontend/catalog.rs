@@ -894,12 +894,11 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         None => ty_str,
     };
     let name = base.to_lowercase();
-    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, money as REAL, bytea as BLOB, and time. A column keeps the PostgreSQL type when the translator stops lowering.
+    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, money as REAL, bytea as BLOB. A column keeps the PostgreSQL type when the translator stops lowering.
     let lowered = match name.as_str() {
         "integer" => Some(23),
         "real" => Some(701),
         "blob" => Some(17),
-        "time" => Some(1083),
         _ => None,
     };
     lowered.or_else(|| {

@@ -365,7 +365,7 @@ fn is_time_type(source: CastSource) -> bool {
         CastSource::Typed(source) => {
             source.array_dimensions == 0
                 && matches!(&source.identity, TypeIdentity::Registered(type_def)
-                    if matches!(type_def.name.as_str(), "date" | "timestamp" | "timestamptz"))
+                    if matches!(type_def.name.as_str(), "date" | "timestamp" | "timestamptz" | "interval"))
         }
         _ => false,
     }
@@ -498,8 +498,10 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "oidvector" => OidVector,
         "bytea" => Bytea,
         "date" => Date,
+        "time" => Time,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
+        "interval" => Interval,
         "json" => Json,
         "jsonb" => Jsonb,
         "float4" => Float4,

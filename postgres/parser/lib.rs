@@ -18,11 +18,6 @@ pub mod sqlstate;
 pub mod translator;
 mod type_name;
 
-/// The frontend function that the translator calls for `timestamp + interval`
-/// and `timestamp - interval` with an interval literal. Its arguments are the
-/// timestamp and the interval's months, days and microseconds.
-pub const TIMESTAMP_PLUS_INTERVAL_FUNCTION: &str = "pg_timestamp_plus_interval";
-
 pub use pg_query_error::PgQueryError;
 
 mod pg_query_error {

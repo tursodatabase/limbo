@@ -216,15 +216,12 @@ expect {
 }
 
 # A-42: interval input forms
-@compat-gap "type:interval"
 test interval-input-forms {
     SELECT '1 day 2 hours'::interval, '90 minutes'::interval, 'P1DT2H'::interval;
 }
 expect {
     1 day 02:00:00|01:30:00|1 day 02:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A-43: timestamptz + interval
 test timestamptz-interval {

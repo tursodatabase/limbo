@@ -3,8 +3,9 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::datetime_unit::DatetimeUnit;
-use crate::functions::{datetime_result_type, is_system_column, pg_func, Immutability};
+use crate::functions::{
+    datetime_result_type, is_operator_function_of_time, is_system_column, pg_func, Immutability,
+};
 use crate::names::{
     extract_key_columns, is_default_schema, is_pg_catalog, object_name, schema_qualifier,
     unqualified_name,
@@ -3973,8 +3974,7 @@ impl PostgreSQLTranslator {
                         },
                     );
                 }
-                // CURRENT_TIME and LOCALTIME are refused if tursopg does not
-                // support the type each returns in PostgreSQL.
+                // CURRENT_TIME returns a timetz, which tursopg refuses.
                 match SqlValueFunctionOp::try_from(svf.op) {
                     // CURRENT_DATE is the date of now(), the time the
                     // transaction started, in the session time zone (UTC).
@@ -3995,10 +3995,14 @@ impl PostgreSQLTranslator {
                     }
                     Ok(
                         SqlValueFunctionOp::SvfopLocaltime | SqlValueFunctionOp::SvfopLocaltimeN,
-                    ) => {
-                        check_type_is_supported("time", 0)?;
-                        Ok(ast::Expr::Literal(ast::Literal::CurrentTime))
-                    }
+                    ) => Ok(ast::Expr::Cast {
+                        expr: Box::new(function_call("now", vec![])),
+                        type_name: Some(ast::Type {
+                            name: "time".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    }),
                     // CURRENT_TIMESTAMP is now(), the time the transaction
                     // started, and LOCALTIMESTAMP is that time as a timestamp
                     // in the session's time zone, which is always UTC.
@@ -4421,23 +4425,6 @@ impl PostgreSQLTranslator {
             };
         }
 
-        // FIXME(pg-catalog): PostgreSQL picks the operator for `lhs + rhs` from
-        // pg_operator by the types of both operands when it plans the statement.
-        // This matches the syntax of the right operand instead, so it misses
-        // `interval '1 day' + ts` (interval_pl_timestamp) and `ts + '1 day'`, whose
-        // untyped literal PostgreSQL resolves as interval. A pg_operator lookup on an
-        // expression tree that carries PostgreSQL types replaces this.
-        if matches!(op_name, "+" | "-") {
-            let rhs = a_expr.rexpr.as_deref();
-            if let Some(interval) = rhs.map(interval_literal).transpose()?.flatten() {
-                return self.translate_plus_interval(
-                    a_expr.lexpr.as_deref().unwrap(),
-                    op_name == "-",
-                    interval,
-                );
-            }
-        }
-
         // Translate left and right expressions
         let left = Box::new(self.translate_operand(a_expr.lexpr.as_ref().unwrap())?);
 
@@ -4634,62 +4621,6 @@ impl PostgreSQLTranslator {
         Ok(ast::Expr::Binary(left, binary_op, right))
     }
 
-    /// `lhs + interval '...'` or `lhs - interval '...'`, as a call of the
-    /// frontend function that adds the interval's parts. The function refuses
-    /// a `lhs` whose type is not timestamp or timestamptz, and its result has
-    /// the type of `lhs`.
-    fn translate_plus_interval(
-        &self,
-        lhs: &pg_query::protobuf::Node,
-        subtract: bool,
-        interval: IntervalParts,
-    ) -> Result<ast::Expr, ParseError> {
-        // Index and generation expressions run without the frontend's
-        // functions.
-        if self.translating_index.get() {
-            return Err(ParseError::not_supported(
-                "an interval in an index expression",
-            ));
-        }
-        if self.generation_expression_table.borrow().is_some() {
-            return Err(ParseError::not_supported(
-                "an interval in a generated column",
-            ));
-        }
-        let interval = if subtract {
-            interval.negated()
-        } else {
-            Some(interval)
-        }
-        .ok_or_else(|| ParseError::not_supported("this interval value"))?;
-        let integer = |value: i64| {
-            let literal = Box::new(ast::Expr::Literal(ast::Literal::Numeric(
-                value.unsigned_abs().to_string(),
-            )));
-            Box::new(if value < 0 {
-                ast::Expr::Unary(ast::UnaryOperator::Negative, literal)
-            } else {
-                *literal
-            })
-        };
-        Ok(ast::Expr::FunctionCall {
-            name: exact_name(crate::TIMESTAMP_PLUS_INTERVAL_FUNCTION),
-            distinctness: None,
-            args: vec![
-                Box::new(self.translate_operand(lhs)?),
-                integer(i64::from(interval.months)),
-                integer(i64::from(interval.days)),
-                integer(interval.micros),
-            ],
-            order_by: vec![],
-            within_group: vec![],
-            filter_over: ast::FunctionTail {
-                filter_clause: None,
-                over_clause: None,
-            },
-            schema_expr: Default::default(),
-        })
-    }
     fn translate_in_expr(
         &self,
         a_expr: &pg_query::protobuf::AExpr,
@@ -4938,10 +4869,14 @@ impl PostgreSQLTranslator {
         {
             return Err(star_argument_error(&func_call.funcname));
         }
+        if is_operator_function_of_time(&func_name) {
+            return Err(ParseError::not_supported(format!("{func_name}()")));
+        }
         if let Some(result_type) = datetime_result_type(&func_name) {
-            // tursopg implements none of the functions that return a date,
-            // and SQLite's date() would run in their place.
-            if result_type == "date" {
+            // tursopg implements none of the functions that the table lists
+            // for a date or an interval, and SQLite's date() would run in
+            // place of `date`.
+            if result_type == "date" || result_type == "interval" {
                 let error = ParseError::not_supported(format!("{func_name}()"));
                 return Err(if func_name.eq_ignore_ascii_case("date") {
                     error.with_hint("Cast to date: x::date.")
@@ -6387,6 +6322,22 @@ struct RewrittenFunction {
     columns: fn(usize) -> Vec<(ast::Expr, String)>,
 }
 
+fn is_cast_to_interval_or_time(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Cast {
+            type_name: Some(ty),
+            ..
+        } => {
+            ty.array_dimensions == 0
+                && matches!(ty.name.to_ascii_lowercase().as_str(), "interval" | "time")
+        }
+        ast::Expr::Parenthesized(inner) => {
+            inner.iter().any(|expr| is_cast_to_interval_or_time(expr))
+        }
+        _ => false,
+    }
+}
+
 /// The most arrays one call of unnest() in FROM can take.
 pub const MAX_UNNEST_ARRAYS: usize = 100;
 
@@ -6521,6 +6472,16 @@ fn translate_rewritten_function(
     call: CallShape,
 ) -> Result<ast::SelectTable, ParseError> {
     (function.check_call)(call)?;
+    // FIXME(pg-catalog): The engine's generate_series reads an interval as a step
+    // of 1 and never ends. A call is refused only when an argument is written as
+    // an interval or a time: the types of a column or a function result are not
+    // known here. Resolving the call by the pg_proc rows of generate_series replaces this.
+    if function.name == "generate_series" && args.iter().any(|arg| is_cast_to_interval_or_time(arg))
+    {
+        return Err(ParseError::not_supported(
+            "generate_series with an interval or time argument",
+        ));
+    }
     if call.has_column_definition_list {
         return Err(ParseError::syntax_error(
             "a column definition list is only allowed for functions returning \"record\"",
@@ -8480,7 +8441,8 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
         "interval",
     ];
     // The date and time types tursopg supports, as scalars only.
-    const SUPPORTED_DATETIME_TYPES: &[&str] = &["date", "timestamp", "timestamptz"];
+    const SUPPORTED_DATETIME_TYPES: &[&str] =
+        &["date", "time", "timestamp", "timestamptz", "interval"];
     let (element, is_array) = match name.strip_prefix('_') {
         Some(element) => (element, true),
         None => (name, array_dimensions > 0),
@@ -8496,145 +8458,10 @@ fn check_type_is_supported(name: &str, array_dimensions: usize) -> Result<(), Pa
     if is_supported {
         return Ok(());
     }
-    let quoted = format!("type \"{name}{}\"", "[]".repeat(array_dimensions));
-    if element == "interval" {
-        // Tells the user what does work, as a workaround for the refusal.
-        // FIXME(pg-interval): tursopg has no interval type. An interval literal
-        // works only on the right of `timestamp + ` or `timestamp - `, which the
-        // translator rewrites into pg_timestamp_plus_interval. An interval type
-        // with its input function and pg_operator rows replaces this refusal.
-        return Err(ParseError::sqlstate(crate::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED, format!(
-                "{quoted} is not supported, except in a timestamp plus or minus an interval literal, such as now() - interval '7 days'"
-            )));
-    }
-    Err(ParseError::not_supported(quoted))
-}
-
-/// The months, days and microseconds of an interval literal, the three fields
-/// PostgreSQL keeps an interval in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IntervalParts {
-    months: i32,
-    days: i32,
-    micros: i64,
-}
-
-impl IntervalParts {
-    /// The interval with each part negated, as PostgreSQL's interval_um
-    /// negates it, or None if a part has no negation in its range.
-    fn negated(self) -> Option<Self> {
-        Some(Self {
-            months: self.months.checked_neg()?,
-            days: self.days.checked_neg()?,
-            micros: self.micros.checked_neg()?,
-        })
-    }
-}
-
-/// The parts of `node` if it is an interval literal, `interval '...'` or
-/// `'...'::interval`, or None if it is something else. An interval literal
-/// with a type modifier, such as `interval '1' day`, or with text that
-/// `interval_parts` does not read is an error.
-fn interval_literal(node: &pg_query::protobuf::Node) -> Result<Option<IntervalParts>, ParseError> {
-    use pg_query::protobuf::{a_const::Val, node::Node};
-    let Some(Node::TypeCast(cast)) = &node.node else {
-        return Ok(None);
-    };
-    let Some(type_name) = cast.type_name.as_ref() else {
-        return Ok(None);
-    };
-    let names: Vec<_> = type_name
-        .names
-        .iter()
-        .map(|name| match &name.node {
-            Some(Node::String(name)) => Some(name.sval.as_str()),
-            _ => None,
-        })
-        .collect();
-    if !matches!(
-        names.as_slice(),
-        [Some("interval")] | [Some("pg_catalog"), Some("interval")]
-    ) || !type_name.array_bounds.is_empty()
-    {
-        return Ok(None);
-    }
-    let text = match cast.arg.as_deref().and_then(|arg| arg.node.as_ref()) {
-        Some(Node::AConst(constant)) => match &constant.val {
-            Some(Val::Sval(text)) => text.sval.as_str(),
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-    if !type_name.typmods.is_empty() {
-        return Err(ParseError::not_supported(
-            "an interval literal with a type modifier",
-        ));
-    }
-    interval_parts(text)
-        .map(Some)
-        .ok_or_else(|| ParseError::not_supported(format!("the interval literal \"{text}\"")))
-}
-
-/// The parts of the interval text `text`, or None unless it is a list of
-/// optionally signed integers, each followed by a unit: microsecond,
-/// millisecond, second, minute, hour, day, week, month or year, in any
-/// spelling of `DatetimeUnit::parse`. As in PostgreSQL, the units are read without regard to case, a
-/// unit may appear only once, and a value out of the range of its part is an
-/// error. PostgreSQL reads many more forms, such as `1:30` or `1 day ago`,
-/// which are not supported.
-// FIXME(pg-interval): this reads a subset of PostgreSQL's interval input
-// (DecodeInterval in src/backend/utils/adt/datetime.c) by hand. The input
-// function of an interval type replaces it.
-fn interval_parts(text: &str) -> Option<IntervalParts> {
-    let mut words = text.split_ascii_whitespace();
-    let mut parts = IntervalParts {
-        months: 0,
-        days: 0,
-        micros: 0,
-    };
-    let mut seen_units = Vec::new();
-    let mut any = false;
-    while let Some(number) = words.next() {
-        let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let value: i64 = number.parse().ok()?;
-        let unit = DatetimeUnit::parse(words.next()?)?;
-        if seen_units.contains(&unit) {
-            return None;
-        }
-        let small = |value: i64| i32::try_from(value).ok();
-        match unit {
-            DatetimeUnit::Microsecond => parts.micros = parts.micros.checked_add(value)?,
-            DatetimeUnit::Millisecond => {
-                parts.micros = parts.micros.checked_add(value.checked_mul(1_000)?)?
-            }
-            DatetimeUnit::Second => {
-                parts.micros = parts.micros.checked_add(value.checked_mul(1_000_000)?)?
-            }
-            DatetimeUnit::Minute => {
-                parts.micros = parts.micros.checked_add(value.checked_mul(60_000_000)?)?
-            }
-            DatetimeUnit::Hour => {
-                parts.micros = parts
-                    .micros
-                    .checked_add(value.checked_mul(3_600_000_000)?)?
-            }
-            DatetimeUnit::Day => parts.days = parts.days.checked_add(small(value)?)?,
-            DatetimeUnit::Week => {
-                parts.days = parts.days.checked_add(small(value.checked_mul(7)?)?)?
-            }
-            DatetimeUnit::Month => parts.months = parts.months.checked_add(small(value)?)?,
-            DatetimeUnit::Year => {
-                parts.months = parts.months.checked_add(small(value.checked_mul(12)?)?)?
-            }
-            _ => return None,
-        }
-        seen_units.push(unit);
-        any = true;
-    }
-    any.then_some(parts)
+    Err(ParseError::not_supported(format!(
+        "type \"{name}{}\"",
+        "[]".repeat(array_dimensions)
+    )))
 }
 
 /// Extract an integer value from a DefElem's arg node.
@@ -14921,7 +14748,7 @@ mod tests {
     #[test]
     fn fail_closed_column_type_modifiers() {
         assert_not_supported("CREATE TABLE t (a timestamp(3))", "a type modifier");
-        assert_not_supported("CREATE TABLE t (a time(0))", "type \"time\"");
+        assert_not_supported("CREATE TABLE t (a time(0))", "a type modifier");
         assert_not_supported("CREATE TABLE t (a bit(8))", "a type modifier");
         assert_not_supported(
             "ALTER TABLE t ADD COLUMN a timestamptz(0)",

@@ -16,9 +16,10 @@ use crate::pg_type::{
     int_to_bytea, name_input, type_input, IntegerType, NumericType,
 };
 use crate::pg_type::{
-    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, mac_address_text, network_text,
-    regtype_text, timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamptz_text,
-    vector_text,
+    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, interval_text, interval_to_time,
+    mac_address_text, network_text, regtype_text, time_out_of_range, time_text, time_to_interval,
+    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_text,
+    vector_text, Interval,
 };
 use crate::text::encode_bytea;
 use std::sync::Arc;
@@ -56,8 +57,10 @@ pub(crate) enum CastType {
     OidVector,
     Bytea,
     Date,
+    Time,
     Timestamp,
     TimestampTz,
+    Interval,
     Json,
     Jsonb,
     MacAddr,
@@ -95,8 +98,10 @@ impl CastType {
             Self::OidVector => "oidvector",
             Self::Bytea => "bytea",
             Self::Date => "date",
+            Self::Time => "time",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
+            Self::Interval => "interval",
             Self::Json => "json",
             Self::Jsonb => "jsonb",
             Self::MacAddr => "macaddr",
@@ -139,8 +144,10 @@ impl CastType {
             "oidvector" => Self::OidVector,
             "bytea" => Self::Bytea,
             "date" => Self::Date,
+            "time" => Self::Time,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
+            "interval" => Self::Interval,
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
             "macaddr" => Self::MacAddr,
@@ -295,6 +302,10 @@ const CASTS: &[Cast] = &[
     cast(TimestampTz, Date, A),
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
+    cast(Timestamp, Time, A),
+    cast(Time, Interval, I),
+    cast(Interval, Time, A),
+    cast(TimestampTz, Time, A),
     cast(Json, Jsonb, A),
     cast(Jsonb, Json, A),
     cast(Jsonb, Bool, E),
@@ -454,7 +465,7 @@ pub(crate) fn convert(
     {
         return read(Some(connection), text.as_str());
     }
-    if let (Value::Numeric(number), true, Date | Timestamp | TimestampTz) =
+    if let (Value::Numeric(number), true, Date | Time | Timestamp | TimestampTz) =
         (value, source.is_string(), target)
     {
         let read = type_input(target.oid()).expect("a date or time type has an INPUT");
@@ -474,6 +485,9 @@ pub(crate) fn convert(
         return read(Some(connection), text.as_str());
     }
     if let Some(converted) = between_date_and_timestamps(value, source, target) {
+        return converted;
+    }
+    if let Some(converted) = between_time_and_interval(value, source, target) {
         return converted;
     }
     if let (Inet, Cidr) = (source, target) {
@@ -524,6 +538,29 @@ fn between_date_and_timestamps(
         (Timestamp | TimestampTz, Date) => {
             Some(timestamp_to_date(*stored).map(|days| Value::from_i64(i64::from(days))))
         }
+        (Timestamp | TimestampTz, Time) => {
+            Some(timestamp_to_time(*stored).map(|time| time.map_or(Value::Null, Value::from_i64)))
+        }
+        _ => None,
+    }
+}
+
+/// The cast between time and interval: a time is the interval since midnight,
+/// and an interval is the time of its fraction of a day.
+fn between_time_and_interval(
+    value: &Value,
+    source: CastType,
+    target: CastType,
+) -> Option<Result<Value>> {
+    match (source, target, value) {
+        (Time, Interval, Value::Numeric(Numeric::Integer(stored))) => {
+            Some(Ok(time_to_interval(*stored).to_value()))
+        }
+        (Interval, Time, Value::Blob(_)) => Some(
+            crate::pg_type::Interval::from_value(value)
+                .and_then(interval_to_time)
+                .map(Value::from_i64),
+        ),
         _ => None,
     }
 }
@@ -761,6 +798,9 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Numeric(Numeric::Integer(stored)), CastType::Date) => i32::try_from(*stored)
             .map(date_text)
             .map_err(|_| date_out_of_range())?,
+        (Value::Numeric(Numeric::Integer(stored)), CastType::Time) => {
+            time_text(*stored).ok_or_else(time_out_of_range)?
+        }
         (Value::Numeric(Numeric::Integer(stored)), CastType::Timestamp) => {
             timestamp_text(*stored).ok_or_else(timestamp_out_of_range)?
         }
@@ -777,6 +817,7 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Blob(bytes), CastType::MacAddr | CastType::MacAddr8) => mac_address_text(bytes),
         (Value::Blob(_), CastType::Inet | CastType::Cidr) => network_text(value)?,
         (Value::Blob(_), CastType::Uuid) => crate::pg_type::uuid_output(value)?,
+        (Value::Blob(_), CastType::Interval) => interval_text(Interval::from_value(value)?),
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,

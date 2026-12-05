@@ -7,12 +7,14 @@ use crate::catalog::{pg_type_category, pg_type_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
-use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
+use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
 use crate::procs::PROCS;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
+};
 
 /// What a call of a function does when an argument is a numeric.
 #[derive(Clone, Copy)]
@@ -84,7 +86,7 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("acos", NumericRow::CastToFloat8),
     ("atan", NumericRow::CastToFloat8),
     ("to_char", NumericRow::CastToFloat8),
-    ("pg_timestamp_plus_interval", NumericRow::CastToFloat8),
+    ("make_interval", NumericRow::CastToFloat8),
 ];
 
 fn numeric_row(name: &str) -> Option<NumericRow> {
@@ -131,6 +133,9 @@ pub(crate) fn choose_function(
     if name == NUMERIC_SUM || name == NUMERIC_AVG {
         return Ok(cast_result("numeric"));
     }
+    if name == INTERVAL_SUM || name == INTERVAL_AVG {
+        return Ok(cast_result("interval"));
+    }
     let args = args();
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
@@ -146,6 +151,12 @@ pub(crate) fn choose_function(
         if let Some(choice) = cast_to_text(&name, &args) {
             return Ok(choice);
         }
+    }
+    if name == "age" && matches!(args.len(), 1 | 2) {
+        return choose_age(&args);
+    }
+    if name == "date_trunc" && matches!(args.len(), 2 | 3) {
+        return choose_date_trunc(&args);
     }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
@@ -173,6 +184,50 @@ pub(crate) fn choose_function(
             FunctionChoice::Chosen(ChosenFunction {
                 function: Some("to_char_of_time_type".to_string()),
                 cast_args: vec![],
+                cast_result: None,
+            })
+        }
+        "sum" | "avg"
+            if matches!(
+                args.first().and_then(registered_time_type),
+                Some("interval" | "time")
+            ) =>
+        {
+            // FIXME(pg-catalog): A native aggregate cannot be a window function yet, as for numeric.
+            if windowed {
+                return Err(sqlstate_error(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("{name} of an interval as a window function is not supported"),
+                    None,
+                ));
+            }
+            // A time has no sum or avg of its own: it casts to interval implicitly.
+            let cast_args = match args.first().and_then(registered_time_type) {
+                Some("time") => vec![Some(type_named("interval"))],
+                _ => vec![],
+            };
+            FunctionChoice::Chosen(ChosenFunction {
+                function: Some(
+                    if name == "sum" {
+                        INTERVAL_SUM
+                    } else {
+                        INTERVAL_AVG
+                    }
+                    .to_string(),
+                ),
+                cast_args,
+                cast_result: Some(type_named("interval")),
+            })
+        }
+        "justify_days" | "justify_hours" | "justify_interval"
+            if matches!(
+                args.as_slice(),
+                [OperandType::StringLiteral(_) | OperandType::Untyped]
+            ) =>
+        {
+            FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![Some(type_named("interval"))],
                 cast_result: None,
             })
         }
@@ -504,7 +559,105 @@ fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice 
     })
 }
 
-/// The registered date, timestamp or timestamptz type of an operand.
+/// The choice of `age(timestamp)` and `age(timestamp, timestamp)`, and of the
+/// versions for timestamptz, which compute alike in UTC. A date is cast to a
+/// timestamp, and an untyped literal to the type of the other argument, or to
+/// timestamptz. An argument of any other type finds no function.
+///
+/// FIXME(pg-catalog): This hand-codes the four rows of `age` in pg_proc and the
+/// implicit casts to their arguments. Resolving the call by the rows replaces it.
+fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
+    let other_is_timestamp = args.len() == 2
+        && args
+            .iter()
+            .any(|arg| registered_time_type(arg) == Some("timestamp"));
+    if let [OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed] = args {
+        return Err(sqlstate_error_with_hint(
+            SQLSTATE_AMBIGUOUS_FUNCTION,
+            "function age(unknown) is not unique",
+            "Could not choose a best candidate function. You might need to add explicit type casts.",
+        ));
+    }
+    let mut cast_args = Vec::new();
+    for arg in args {
+        cast_args.push(match arg {
+            OperandType::StringLiteral(_) | OperandType::Untyped => {
+                Some(type_named(if other_is_timestamp {
+                    "timestamp"
+                } else {
+                    "timestamptz"
+                }))
+            }
+            OperandType::Unnamed => None,
+            _ => match registered_time_type(arg) {
+                Some("timestamp" | "timestamptz") => None,
+                Some("date") => Some(type_named("timestamp")),
+                _ => {
+                    let names: Vec<String> = args.iter().map(operand_type_name).collect();
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    return Err(undefined_function("age", &names));
+                }
+            },
+        });
+    }
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
+}
+
+/// The choice of `date_trunc(text, timestamp)`, `date_trunc(text, timestamptz)`,
+/// `date_trunc(text, timestamptz, text)` and `date_trunc(text, interval)`. A date in
+/// the second place is cast to timestamptz, the preferred type of the
+/// timestamps, and a time to interval. An untyped literal there is ambiguous
+/// (42725) unless a time zone follows. A second argument of any other type finds
+/// no function.
+///
+/// FIXME(pg-catalog): This hand-codes the rows of `date_trunc` in pg_proc and the
+/// implicit casts to their arguments. Resolving the call by the rows replaces it.
+fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
+    let names = || -> Vec<String> { args.iter().map(operand_type_name).collect() };
+    let cast = match &args[1] {
+        // With a time zone, the one row takes a timestamptz.
+        OperandType::StringLiteral(_) | OperandType::Untyped if args.len() == 3 => {
+            Some(type_named("timestamptz"))
+        }
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+            if args.len() == 2 =>
+        {
+            let names = names();
+            return Err(sqlstate_error_with_hint(
+                SQLSTATE_AMBIGUOUS_FUNCTION,
+                format!(
+                    "function date_trunc({}) is not unique",
+                    names.join(", ")
+                ),
+                "Could not choose a best candidate function. You might need to add explicit type casts.",
+            ));
+        }
+        OperandType::Unnamed => None,
+        arg => match registered_time_type(arg) {
+            Some("timestamp" | "timestamptz" | "interval") => None,
+            Some("date") => Some(type_named("timestamptz")),
+            Some("time") => Some(type_named("interval")),
+            _ => {
+                let names = names();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                return Err(undefined_function("date_trunc", &names));
+            }
+        },
+    };
+    let mut cast_args = vec![None; args.len()];
+    cast_args[1] = cast;
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
+}
+
+/// The registered date, timestamp, timestamptz or interval type of an operand.
 fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
     let OperandType::Registered(ty) = arg else {
         return None;
@@ -514,14 +667,16 @@ fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
     }
     match ty.name.to_ascii_lowercase().as_str() {
         "date" => Some("date"),
+        "time" => Some("time"),
         "timestamp" => Some("timestamp"),
         "timestamptz" => Some("timestamptz"),
+        "interval" => Some("interval"),
         _ => None,
     }
 }
 
-/// Fails with 42883 for the function `name` of a date, timestamp or
-/// timestamptz, which PostgreSQL has no such function for.
+/// Fails with 42883 for the function `name` of a date, timestamp,
+/// timestamptz or interval, which PostgreSQL has no such function for.
 ///
 /// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg`, `abs` and `length` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
 fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {

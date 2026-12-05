@@ -1236,6 +1236,7 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "TIME" | "TIMETZ" => Type::TIME,
         "TIMESTAMP" => Type::TIMESTAMP,
         "TIMESTAMPTZ" => Type::TIMESTAMPTZ,
+        "INTERVAL" => Type::INTERVAL,
         "INET" => Type::INET,
         "CIDR" => Type::CIDR,
         "MACADDR" => Type::MACADDR,
@@ -1934,6 +1935,49 @@ mod tests {
         let mut stmt = conn.prepare("SELECT count(*) FROM w WHERE d = $1").unwrap();
         bind_portal_parameters(&mut stmt, &portal).unwrap();
         assert_eq!(stmt.run_collect_rows().unwrap(), [[Value::from_i64(1)]]);
+    }
+
+    /// An untyped parameter next to a date, a time or an interval is read as
+    /// the type that the chosen operator takes, so the function of the operator
+    /// gets the stored form and not the text that the client bound.
+    #[test]
+    fn untyped_parameter_in_date_and_time_arithmetic_is_read_as_the_operand_type() {
+        let conn = memory_connection();
+        let run = |sql: &str, text: &str| {
+            let mut portal = Portal::<String>::default();
+            portal.statement = Arc::new(StoredStatement::new(
+                String::new(),
+                String::new(),
+                vec![None],
+            ));
+            portal.parameters = vec![Some(text.as_bytes().to_vec().into())];
+            let mut stmt = conn.prepare(sql).unwrap();
+            bind_portal_parameters(&mut stmt, &portal).unwrap();
+            stmt.run_collect_rows()
+        };
+        let text = |sql: &str, parameter: &str| match run(sql, parameter).unwrap().as_slice() {
+            [row] => row[0].to_string(),
+            rows => panic!("{sql}: {rows:?}"),
+        };
+        assert_eq!(
+            text("SELECT (time '10:00' - $1)::text", "09:00"),
+            "01:00:00"
+        );
+        assert_eq!(
+            text("SELECT (interval '1 day' + $1)::text", "1 hour"),
+            "1 day 01:00:00"
+        );
+        assert_eq!(
+            text("SELECT (timestamp '2020-01-01' + $1)::text", "1 day"),
+            "2020-01-02 00:00:00"
+        );
+        let error = run("SELECT date '2020-01-10' - $1", "5").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid input syntax for type date"),
+            "{error}"
+        );
     }
 
     /// PostgreSQL reads the text '1' of an untyped parameter on the right of
