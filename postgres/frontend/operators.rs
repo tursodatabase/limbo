@@ -72,6 +72,37 @@ fn result_of(row: &Operator) -> ast::Type {
 /// `~~` is LIKE, and always has a function of the frontend that runs it: see
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
+    match choose_special_operator(op, operands)? {
+        OperatorChoice::LeftToTheEngine => Ok(checked_operand_types(operands)
+            .and_then(|types| row_choice(op, &types))
+            .unwrap_or(OperatorChoice::LeftToTheEngine)),
+        chosen => Ok(chosen),
+    }
+}
+
+/// The choice of the row of `pg_operator` that `op` takes for these operands,
+/// when `OPERATORS` has one: the operator that the engine runs, with the result
+/// of the row. It casts no operand, as the engine ran the operator without a
+/// cast.
+fn row_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
+    let oid = |ty: &Option<Checked>| ty.as_ref().map(|ty| ty.oid);
+    let row = match types {
+        [operand] => OPERATORS
+            .iter()
+            .find(|row| row.name == op && row.left == NONE && Some(row.right) == oid(operand)),
+        [left, right] => select_candidate(op, [oid(left), oid(right)], guesses(types)).ok()?,
+        _ => None,
+    }?;
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        result: result_of(row),
+        operands: vec![],
+        cast_operands: vec![],
+        function: None,
+    }))
+}
+
+fn choose_special_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     check_enum_operands(op, operands)?;
     if matches!(op, "~~" | "~~*") {
         return choose_like(op, operands);
@@ -1144,7 +1175,7 @@ pub(crate) fn choose_list_operator(
         }
     }
     let Some(types) = checked_operand_types(operands) else {
-        return Ok(Some(OperatorChoice::LeftToTheEngine));
+        return Ok(None);
     };
     let oids: Vec<Option<i64>> = types
         .iter()
@@ -1169,7 +1200,7 @@ pub(crate) fn choose_list_operator(
         .flatten()
         .find(|ty| ty.oid == common || (common == INET && ty.oid == CIDR))
     else {
-        return Ok(Some(OperatorChoice::LeftToTheEngine));
+        return Ok(None);
     };
     let as_inet;
     let ty = if ty.oid == CIDR {
@@ -1188,7 +1219,7 @@ pub(crate) fn choose_list_operator(
     };
     let is_number = pg_type_category(common) == Some("N");
     let Some(row) = row.filter(|_| is_number || type_input(common).is_some()) else {
-        return Ok(Some(OperatorChoice::LeftToTheEngine));
+        return Ok(None);
     };
     let literals: Vec<&String> = operands
         .iter()
@@ -1216,7 +1247,7 @@ pub(crate) fn choose_list_operator(
         }
     }
     if left_to_the_engine {
-        return Ok(Some(OperatorChoice::LeftToTheEngine));
+        return Ok(None);
     }
     Ok(Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
@@ -2364,6 +2395,24 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_that_the_engine_runs_has_the_row_and_the_result_of_pg_operator() {
+        for (op, operands, id) in [
+            ("=", [registered("text"), registered("text")], 98),
+            ("=", [registered("int4"), registered("int4")], 96),
+            ("<", [registered("oid"), registered("oid")], 609),
+            ("=", [registered("int4"), registered("bigint")], 15),
+        ] {
+            let Ok(OperatorChoice::Chosen(chosen)) = choose_operator(op, &operands) else {
+                panic!("a row takes {op} of {operands:?}");
+            };
+            assert_eq!(chosen.id, id, "{op} {operands:?}");
+            assert_eq!(chosen.result.name, "bool");
+            assert!(chosen.function.is_none());
+            assert!(chosen.operands.is_empty() && chosen.cast_operands.is_empty());
+        }
+    }
+
+    #[test]
     fn a_literal_next_to_a_number_chooses_the_row_of_that_type() {
         let literal = || OperandType::StringLiteral("1".to_string());
         let integer = || engine(EngineType::Integer);
@@ -2381,7 +2430,7 @@ mod tests {
             chosen_id("=", &[engine(EngineType::Decimal), literal()]),
             Some(1752)
         );
-        assert_eq!(chosen_id("=", &[integer(), integer()]), None);
+        assert_eq!(chosen_id("=", &[integer(), integer()]), Some(96));
     }
 
     fn list_choice(op: &str, operands: &[OperandType]) -> Option<OperatorChoice> {
@@ -2472,14 +2521,16 @@ mod tests {
     }
 
     #[test]
-    fn core_decides_the_arithmetic_of_a_registered_numeric() {
+    fn core_runs_the_arithmetic_of_a_registered_numeric() {
         let integer = || engine(EngineType::Integer);
         for op in ["+", "*", "&"] {
             for operands in [
                 [integer(), registered("numeric")],
                 [registered("numeric"), engine(EngineType::Decimal)],
             ] {
-                assert_eq!(chosen_id(op, &operands), None, "{op}");
+                if let OperatorChoice::Chosen(chosen) = choose_operator(op, &operands).unwrap() {
+                    assert!(chosen.function.is_none(), "{op}");
+                }
             }
         }
     }
@@ -2746,16 +2797,12 @@ mod tests {
     }
 
     #[test]
-    fn an_overlap_of_arrays_is_left_to_the_engine() {
+    fn an_overlap_of_arrays_chooses_the_row_of_anyarray() {
         let array = OperandType::Engine {
             ty: EngineType::Text,
             array_dimensions: 1,
         };
-        assert_eq!(
-            chosen_id("&&", &[array.clone(), array]),
-            None,
-            "arrays are not checked"
-        );
+        assert_eq!(chosen_id("&&", &[array.clone(), array]), Some(2750));
     }
 
     #[test]

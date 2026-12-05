@@ -550,17 +550,12 @@ expect {
     2|2
 }
 
-@compat-gap "operator:timestamptz = date"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-literal-in-timestamptz-scan {
     SELECT id FROM ts WHERE tz IN (CAST('2024-01-05' AS date), CAST('2024-01-06' AS date));
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type date
 }
 
 @setup datetime-compare-date-no-index
@@ -650,17 +645,12 @@ expect {
     2|2
 }
 
-@compat-gap "operator:timestamptz = date"
 @setup datetime-compare-date-index
 test datetime-compare-date-literal-in-timestamptz-index {
     SELECT id FROM ts WHERE tz IN (CAST('2024-01-05' AS date), CAST('2024-01-06' AS date));
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type date
 }
 
 @setup datetime-compare-date-index
