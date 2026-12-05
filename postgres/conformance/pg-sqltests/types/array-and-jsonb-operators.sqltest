@@ -577,3 +577,11 @@ test arr-contained-int {
 expect {
     f
 }
+
+test containment-of-arrays-of-different-element-types {
+    SELECT ARRAY[1]::int[] @> ARRAY['a']::text[];
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] @> text\[\]
+}

@@ -76,13 +76,6 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     let Some(types) = checked_operand_types(operands) else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
-    // FIXME(pg-catalog): `OPERATORS` has no row of `@>`, where PostgreSQL has rows for arrays, jsonb and ranges. Until it has them all, the engine runs this operator when no operand is bytea.
-    if op == "@>" && !has_bytea(&types) {
-        return Ok(OperatorChoice::LeftToTheEngine);
-    }
-    if op == "&&" && !has_network(&types) {
-        return Ok(OperatorChoice::LeftToTheEngine);
-    }
     // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb, `jsonb || jsonb` and the rows of `jsonb - x`, which `jsonb_operator_choice` decides, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text` and `jsonb ? text`. Until it has them all, the engine runs every other operator on an operand of these types, and `||` when the engine's text may be a jsonb value.
     let has_json = types
         .iter()

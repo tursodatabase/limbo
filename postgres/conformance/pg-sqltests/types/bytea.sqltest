@@ -288,16 +288,12 @@ expect @tursopg error {
     operator does not exist: bytea @> bytea
 }
 
-@compat-gap "operator:bytea && bytea"
 test bytea-has-no-overlap-operator {
     SELECT '\x01'::bytea && '\x01'::bytea;
 }
 @sqlstate 42883
 expect error {
     operator does not exist: bytea && bytea
-}
-expect @tursopg {
-    f
 }
 
 test bytea-column-has-no-contains-operator {
