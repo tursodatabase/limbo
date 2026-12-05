@@ -847,7 +847,8 @@ pub trait Wal: Debug + Send + Sync {
     fn release_vacuum_checkpoint_lock(&self);
 
     /// Try to acquire the checkpoint lock in every process that shares the
-    /// WAL. Returns `Busy` if a checkpoint or VACUUM holds it.
+    /// WAL. Returns `Busy` if a checkpoint, VACUUM or the page 1 step of
+    /// another write holds it.
     fn try_lock_checkpoint(&self) -> Result<()>;
 
     /// Release the lock acquired by `try_lock_checkpoint`.

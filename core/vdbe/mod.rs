@@ -1280,6 +1280,9 @@ pub struct ProgramState {
     /// `TransactionState::PendingUpgrade`, while `Pager::begin_write_tx` waits
     /// for I/O.
     pub(crate) upgrading_to_write: bool,
+    /// The pager whose page 1 step (`Pager::maybe_sync_page1`) this statement
+    /// waits for in its `Transaction` instruction.
+    pub(crate) page1_step_pager: Option<Arc<Pager>>,
     /// Whether this statement has passed a `Transaction` instruction and is
     /// counted in `Connection::n_active_read_statements`.
     pub(crate) is_active_read: bool,
@@ -1409,6 +1412,7 @@ impl ProgramState {
             uses_subjournal: false,
             is_active_write: false,
             upgrading_to_write: false,
+            page1_step_pager: None,
             is_active_read: false,
             is_active_destroy: false,
             tx_read_only_at_start: false,
@@ -1636,6 +1640,7 @@ impl ProgramState {
         self.uses_subjournal = false;
         self.is_active_write = false;
         self.upgrading_to_write = false;
+        self.page1_step_pager = None;
         self.tx_read_only_at_start = false;
         self.write_baseline = WriteBaseline::None;
         self.has_stmt_transaction = false;
@@ -4051,6 +4056,15 @@ impl Program {
         // Errors from nested statements are handled by the parent statement.
         if !connection.is_nested_stmt() && !self.is_trigger_subprogram() {
             state.pending_fresh_tx = None;
+            // A statement that stops during the page 1 step must not keep the
+            // checkpoint lock.
+            let stopped_during_page1_step = match state.page1_step_pager.take() {
+                Some(page1_step_pager) => {
+                    page1_step_pager.abandon_page1_step();
+                    true
+                }
+                None => false,
+            };
             // If the statement stopped while `begin_write_tx` waited for I/O,
             // undo the upgrade, as a `Busy` from `begin_write_tx` does.
             // Otherwise the next statement finds `PendingUpgrade`.
@@ -4069,9 +4083,10 @@ impl Program {
             let unfinished_statement_reset_or_drop =
                 err.is_none() && state.execution_state.is_running();
             let inside_explicit_transaction = !connection.get_auto_commit();
-            // A write statement that stopped during its upgrade is unfinished
-            // too, although it did not write yet.
-            let unfinished_writer = state.is_active_write || stopped_during_upgrade;
+            // A write statement that stopped during the page 1 step or during
+            // its upgrade is unfinished too, although it did not write yet.
+            let unfinished_writer =
+                state.is_active_write || stopped_during_page1_step || stopped_during_upgrade;
             let can_rollback_just_this_statement =
                 state.auto_txn_cleanup == TxnCleanup::RollbackSavepoint;
 

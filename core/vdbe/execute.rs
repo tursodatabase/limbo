@@ -4881,6 +4881,19 @@ pub fn op_transaction_inner(
                     }
                 }
 
+                // Make page 1 durable before the first write of this
+                // `Database` object. The step waits for I/O, so it runs before
+                // the transaction state changes: a statement that stops here
+                // holds no transaction state, and its abort only stops the
+                // step. `Pager::begin_write_tx` then finds the step done.
+                if write && mv_store.is_none() && !conn.is_nested_stmt() {
+                    if let IOResult::IO(io) = pager.maybe_sync_page1()? {
+                        state.page1_step_pager = Some(pager.clone());
+                        return Ok(state.suspend_on_io(io));
+                    }
+                    state.page1_step_pager = None;
+                }
+
                 // 1. We try to upgrade current version
                 let current_state = conn.get_tx_state();
                 let (new_transaction_state, updated) = if conn.is_nested_stmt() {
