@@ -2424,6 +2424,22 @@ expect error {
     function age\(text, text\) does not exist
 }
 
+test age-of-one-null-errors {
+    SELECT age(NULL);
+}
+@sqlstate 42725
+expect error {
+    function age\(unknown\) is not unique
+}
+
+test age-of-one-untyped-literal-errors {
+    SELECT age('2024-01-01');
+}
+@sqlstate 42725
+expect error {
+    function age\(unknown\) is not unique
+}
+
 test age-with-null-is-null {
     SELECT coalesce(age(NULL, '2025-01-01'::timestamp)::text, '<null>'),
            coalesce(age(NULL::timestamp)::text, '<null>');

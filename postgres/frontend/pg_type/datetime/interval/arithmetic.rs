@@ -557,17 +557,23 @@ pub(crate) fn time_minus_interval(time: i64, span: Interval) -> Result<i64> {
 }
 
 /// `time_mi_time`.
-pub(crate) fn time_difference(first: i64, second: i64) -> Interval {
-    Interval {
+pub(crate) fn time_difference(first: i64, second: i64) -> Result<Interval> {
+    Ok(Interval {
         month: 0,
         day: 0,
-        time: first - second,
-    }
+        time: first
+            .checked_sub(second)
+            .ok_or_else(interval_out_of_range)?,
+    })
 }
 
 /// `time_interval`: the interval of the time since midnight.
 pub(crate) fn time_to_interval(time: i64) -> Interval {
-    time_difference(time, 0)
+    Interval {
+        month: 0,
+        day: 0,
+        time,
+    }
 }
 
 /// `interval_time`: the fraction of a day of the interval, as a time.

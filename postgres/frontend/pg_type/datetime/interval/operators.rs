@@ -183,7 +183,7 @@ impl IntervalOperator {
             TimePlusInterval => stored(time_plus_interval(integer(0)?, interval(1)?)),
             IntervalPlusTime => stored(time_plus_interval(integer(1)?, interval(0)?)),
             TimeMinusInterval => stored(time_minus_interval(integer(0)?, interval(1)?)),
-            TimeMinusTime => Ok(time_difference(integer(0)?, integer(1)?).to_value()),
+            TimeMinusTime => time_difference(integer(0)?, integer(1)?).map(Interval::to_value),
             DatePlusTime => stored(date_plus_time(date(integer(0)?)?, integer(1)?)),
             TimePlusDate => stored(date_plus_time(date(integer(1)?)?, integer(0)?)),
             JustifyDays => interval_justify_days(interval(0)?).map(Interval::to_value),

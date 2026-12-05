@@ -571,6 +571,13 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
         && args
             .iter()
             .any(|arg| registered_time_type(arg) == Some("timestamp"));
+    if let [OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed] = args {
+        return Err(sqlstate_error_with_hint(
+            SQLSTATE_AMBIGUOUS_FUNCTION,
+            "function age(unknown) is not unique",
+            "Could not choose a best candidate function. You might need to add explicit type casts.",
+        ));
+    }
     let mut cast_args = Vec::new();
     for arg in args {
         cast_args.push(match arg {
@@ -616,7 +623,9 @@ fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
         OperandType::StringLiteral(_) | OperandType::Untyped if args.len() == 3 => {
             Some(type_named("timestamptz"))
         }
-        OperandType::StringLiteral(_) | OperandType::Untyped => {
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+            if args.len() == 2 =>
+        {
             let names = names();
             return Err(sqlstate_error_with_hint(
                 SQLSTATE_AMBIGUOUS_FUNCTION,

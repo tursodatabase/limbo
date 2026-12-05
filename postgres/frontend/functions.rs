@@ -199,7 +199,14 @@ fn exec_date_trunc(args: &[Register]) -> Result<Value> {
         "timestamp" => "timestamp without time zone",
         "timestamptz" => "timestamp with time zone",
         "interval" => "interval",
-        other => unreachable!("choose_function refuses date_trunc of {other}"),
+        // A NULL of no type, which has no other value to refuse.
+        _ if matches!(args[1].get_value(), Value::Null) => return Ok(Value::Null),
+        other => {
+            return Err(undefined_function(
+                "date_trunc",
+                &[types[0].get_value().to_string().as_str(), other],
+            ))
+        }
     };
     let not_supported = |what: String| sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, what, None);
     let field = match args[0].get_value() {

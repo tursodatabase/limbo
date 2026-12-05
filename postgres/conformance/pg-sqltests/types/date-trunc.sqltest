@@ -103,6 +103,25 @@ expect {
     none
 }
 
+test null-truncated-is-ambiguous {
+    SELECT date_trunc('day', NULL);
+}
+@sqlstate 42725
+expect error {}
+
+test null-unit-and-null-value-truncated-is-ambiguous {
+    SELECT date_trunc(NULL, NULL);
+}
+@sqlstate 42725
+expect error {}
+
+test typed-null-truncated-is-null {
+    SELECT date_trunc('day', NULL::timestamp) IS NULL, date_trunc('day', NULL::date) IS NULL, date_trunc('day', NULL::time) IS NULL;
+}
+expect {
+    t|t|t
+}
+
 test integer-truncated-is-refused {
     SELECT date_trunc('hour', 1);
 }
