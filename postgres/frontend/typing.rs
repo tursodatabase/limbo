@@ -12,7 +12,9 @@ use turso_core::{Numeric, Value};
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
-    type_of_expression(expr, typer).into_core()
+    type_of_expression(expr, typer)
+        .registered_equivalent(typer)
+        .into_core()
 }
 
 /// The type of an expression in this module.
@@ -80,6 +82,30 @@ impl Typed {
 
     fn without_domain(self, schema: &Schema) -> Typed {
         Typed::from_core(without_domain(self.into_core(), schema))
+    }
+
+    /// This type with each engine type replaced by the registered type that
+    /// PostgreSQL gives the same values. An engine integer is int4, the integer
+    /// that the engine described before. A value of any kind stays `Any`, which
+    /// core reads as untyped.
+    fn registered_equivalent(self, typer: &ExprTyper) -> Typed {
+        match self {
+            Typed::Engine(builtin) => match builtin {
+                BuiltinType::Integer => registered(typer, "int4"),
+                BuiltinType::Boolean => registered(typer, "bool"),
+                BuiltinType::Real => registered(typer, "float8"),
+                BuiltinType::Decimal => registered(typer, "numeric"),
+                BuiltinType::Text => registered(typer, "text"),
+                BuiltinType::Blob => registered(typer, "bytea"),
+                BuiltinType::Numeric => Typed::Unknown,
+                BuiltinType::Any => self,
+            },
+            Typed::Array {
+                element,
+                dimensions,
+            } => Typed::array(element.registered_equivalent(typer), dimensions),
+            other => other,
+        }
     }
 
     /// The type that core gives a value, as this module sees it.
