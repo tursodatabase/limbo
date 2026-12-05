@@ -17,6 +17,7 @@ use crate::translate::expr::{
 use crate::translate::index::{resolve_index_method_parameters, resolve_sorted_columns};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::schema::type_def_uses_type;
+use crate::turso_assert;
 use crate::type_ordering::TypeOrdering;
 use crate::types::IOResultOr;
 use crate::types::StrictType;
@@ -25,7 +26,6 @@ use crate::types::{IOResult, ImmutableRecord, ImmutableRecordRef};
 use crate::util::{is_builtin_strict_type, normalize_ident};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::CursorID;
-use crate::{turso_assert, turso_debug_assert};
 use smallvec::SmallVec;
 
 /// Simple view structure for non-materialized views
@@ -210,6 +210,7 @@ use crate::util::quote_identifier as quote_ident;
 pub mod alter_table;
 pub mod builtin;
 pub mod ident;
+mod indexes;
 pub(crate) mod load;
 pub mod view;
 
@@ -1298,8 +1299,8 @@ pub struct NamespaceSchema {
     /// table_name to list of triggers
     triggers: HashMap<String, VecDeque<Arc<Trigger>>>,
 
-    /// table_name to list of indexes for the table
-    indexes: HashMap<String, VecDeque<Arc<Index>>>,
+    /// The indexes, by table and by name.
+    indexes: indexes::NamespaceIndexes,
 
     /// Mapping from table names to the materialized views that depend on them
     table_to_materialized_views: HashMap<String, Vec<String>>,
@@ -1328,7 +1329,7 @@ impl NamespaceSchema {
             || !self.views.is_empty()
             || !self.incremental_views.is_empty()
             || !self.triggers.is_empty()
-            || !self.indexes.is_empty()
+            || !self.indexes.by_table().is_empty()
             || !self.sequences.is_empty()
             || !self.incompatible_views.is_empty()
             || !self.broken_views.is_empty()
@@ -1699,7 +1700,7 @@ impl Schema {
                 }
                 relations.push((*namespace, name.clone(), RelationKind::Sequence));
             }
-            for (table_name, indexes) in &objects.indexes {
+            for (table_name, indexes) in objects.indexes.by_table() {
                 if !is_user_relation_name(RelationKind::Table, table_name) {
                     continue;
                 }
@@ -1734,10 +1735,7 @@ impl Schema {
             Some(RelationKind::View)
         } else if self.get_sequence(namespace, name).is_some() {
             Some(RelationKind::Sequence)
-        } else if self
-            .indexes(namespace)
-            .any(|index| index.name.eq_ignore_ascii_case(name))
-        {
+        } else if self.get_index_by_name(namespace, name).is_some() {
             Some(RelationKind::Index)
         } else {
             None
@@ -1771,14 +1769,14 @@ impl Schema {
     pub fn all_indexes(&self) -> impl Iterator<Item = &Arc<Index>> {
         self.namespaces
             .values()
-            .flat_map(|objects| objects.indexes.values().flatten())
+            .flat_map(|objects| objects.indexes.by_table().values().flatten())
     }
 
     /// The indexes of every namespace of the schema, to change.
     pub fn all_indexes_mut(&mut self) -> impl Iterator<Item = &mut Arc<Index>> {
         self.namespaces
             .values_mut()
-            .flat_map(|objects| objects.indexes.values_mut().flatten())
+            .flat_map(|objects| objects.indexes.all_mut())
     }
 
     /// The sequences of every namespace of the schema, with the namespace
@@ -1910,7 +1908,11 @@ impl Schema {
 
     /// Every index of the namespace, backing B-tree indexes included.
     pub fn indexes(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Index>> {
-        self.namespace(namespace).indexes.values().flatten()
+        self.namespace(namespace)
+            .indexes
+            .by_table()
+            .values()
+            .flatten()
     }
 
     /// The indexes stored for `table_name`, backing B-tree indexes included.
@@ -1922,6 +1924,7 @@ impl Schema {
     ) -> impl Iterator<Item = &Arc<Index>> {
         self.namespace(namespace)
             .indexes
+            .by_table()
             .get(table_name)
             .map(|v| v.iter())
             .unwrap_or_default()
@@ -1934,7 +1937,7 @@ impl Schema {
         table_name: &str,
     ) -> Option<VecDeque<Arc<Index>>> {
         let name = normalize_ident(table_name);
-        self.namespace_mut(namespace).indexes.remove(&name)
+        self.namespace_mut(namespace).indexes.take_table(&name)
     }
 
     /// Puts `indexes` in the namespace as the indexes of `table_name`.
@@ -1946,7 +1949,7 @@ impl Schema {
     ) {
         self.namespace_mut(namespace)
             .indexes
-            .insert(table_name, indexes);
+            .insert_table(table_name, indexes);
     }
 
     pub fn triggers(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Trigger>> {
@@ -2646,11 +2649,7 @@ impl Schema {
     }
 
     pub fn is_unique_idx_name(&self, namespace: NamespaceId, name: &str) -> bool {
-        let objects = self.namespace(namespace);
-        !objects
-            .indexes
-            .iter()
-            .any(|idx| idx.1.iter().any(|i| i.name.eq_ignore_ascii_case(name)))
+        self.get_index_by_name(namespace, name).is_none()
     }
 
     pub fn add_materialized_view(
@@ -3181,41 +3180,9 @@ impl Schema {
     pub fn add_index(&mut self, namespace: NamespaceId, index: Arc<Index>) -> Result<()> {
         self.check_object_name_conflict(namespace, index.name.as_str(), SchemaObjectType::Index)?;
         let table_name = normalize_ident(&index.table_name);
-        // We must add the new index to the front of the deque, because SQLite stores index definitions as a linked list
-        // where the newest parsed index entry is at the head of list. If we would add it to the back of a regular Vec for example,
-        // then we would evaluate ON CONFLICT DO UPDATE clauses in the wrong index iteration order and UPDATE the wrong row.
-        // Additionally, REPLACE indexes must go after all the non-REPLACE indexes so that
-        // non-mutating conflict resolutions all happen before mutating ones, ensuring that
-        // no half-committed state is left behind.
-        let is_replace = index.on_conflict == Some(ResolveType::Replace);
-        let indexes_for_table = self
-            .namespace_mut(namespace)
+        self.namespace_mut(namespace)
             .indexes
-            .entry(table_name)
-            .or_default();
-        if is_replace {
-            // REPLACE indexes sort newest-first among themselves.
-            let first_replace = indexes_for_table
-                .iter()
-                .position(|idx| idx.on_conflict == Some(ResolveType::Replace));
-            let pos = first_replace.unwrap_or(indexes_for_table.len());
-            indexes_for_table.insert(pos, index);
-        } else {
-            // Non-REPLACE indexes go at the front, newest first.
-            indexes_for_table.push_front(index);
-        }
-        turso_debug_assert!(
-            indexes_for_table
-                .iter()
-                .position(|idx| idx.on_conflict == Some(ResolveType::Replace))
-                .is_none_or(|first_replace| {
-                    indexes_for_table
-                        .iter()
-                        .skip(first_replace)
-                        .all(|idx| idx.on_conflict == Some(ResolveType::Replace))
-                }),
-            "REPLACE indexes must form a contiguous suffix"
-        );
+            .insert(table_name, index);
         Ok(())
     }
 
@@ -3227,6 +3194,7 @@ impl Schema {
         let name = normalize_ident(table_name);
         self.namespace(namespace)
             .indexes
+            .by_table()
             .get(&name)
             .map(|v| v.iter())
             .unwrap_or_default()
@@ -3241,6 +3209,7 @@ impl Schema {
         let name = normalize_ident(table_name);
         self.namespace(namespace)
             .indexes
+            .by_table()
             .get(&name)
             .map(|v| v.iter())
             .unwrap_or_default()
@@ -3253,6 +3222,7 @@ impl Schema {
         let objects = self.namespace(namespace);
         objects
             .indexes
+            .by_table()
             .values()
             .flatten()
             .filter_map(|index| index.index_method.as_ref())
@@ -3282,14 +3252,21 @@ impl Schema {
         let name = normalize_ident(table_name);
         self.namespace(namespace)
             .indexes
+            .by_table()
             .get(&name)?
             .iter()
             .find(|index| index.name.eq_ignore_ascii_case(index_name))
     }
 
+    /// The index of the namespace named `name`, in any case of ASCII
+    /// letters.
+    pub fn get_index_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&Arc<Index>> {
+        self.namespace(namespace).indexes.by_name(name)
+    }
+
     pub fn remove_indices_for_table(&mut self, namespace: NamespaceId, table_name: &str) {
         let name = normalize_ident(table_name);
-        self.namespace_mut(namespace).indexes.remove(&name);
+        self.namespace_mut(namespace).indexes.take_table(&name);
         self.analyze_stats.remove_table(namespace, &name);
     }
 
@@ -3297,9 +3274,7 @@ impl Schema {
         let name = normalize_ident(&idx.table_name);
         self.namespace_mut(namespace)
             .indexes
-            .get_mut(&name)
-            .expect("Must have the index")
-            .retain_mut(|other_idx| !other_idx.name.eq_ignore_ascii_case(idx.name.as_str()));
+            .remove(&name, idx.name.as_str());
         self.analyze_stats
             .remove_index(namespace, &name, idx.name.as_str());
     }
@@ -4163,8 +4138,7 @@ impl Schema {
         let btree = Arc::make_mut(btree);
         let indexes = objects
             .indexes
-            .get_mut(&table_name)
-            .map(|v| v.make_contiguous())
+            .of_table_mut(&table_name)
             .unwrap_or_default();
         let result = change(btree, indexes)?;
         for check in &mut btree.check_constraints {
@@ -4286,7 +4260,7 @@ impl Schema {
                         bound_generated.push((id, name.clone(), generated));
                     }
                 }
-                for (table_name, indexes) in &namespace.indexes {
+                for (table_name, indexes) in namespace.indexes.by_table() {
                     if skip(id, table_name) {
                         continue;
                     }
@@ -4372,9 +4346,14 @@ impl Schema {
                 .expect("namespace was read above");
             let indexes = namespace
                 .indexes
-                .get_mut(&table_name)
+                .of_table_mut(&table_name)
                 .expect("index was read above");
             Arc::make_mut(&mut indexes[pos]).bound = Some(bound);
+        }
+        // A schema load and each ALTER TABLE end here, so debug builds check
+        // here that no change of the indexes skipped the index name map.
+        for namespace in self.namespaces.values() {
+            namespace.indexes.debug_assert_maps_agree();
         }
         Ok(())
     }
@@ -5218,10 +5197,8 @@ impl Schema {
             return Some(SchemaObjectType::View);
         }
 
-        for index_list in objects.indexes.values() {
-            if index_list.iter().any(|i| i.name.eq_ignore_ascii_case(name)) {
-                return Some(SchemaObjectType::Index);
-            }
+        if objects.indexes.by_name(name).is_some() {
+            return Some(SchemaObjectType::Index);
         }
 
         None
@@ -5494,17 +5471,7 @@ impl TryClone for NamespaceSchema {
             .iter()
             .map(|(name, table)| (name.clone(), Arc::clone(table)))
             .try_collect()?;
-        let indexes = self
-            .indexes
-            .iter()
-            .map(|(name, indexes)| {
-                let indexes = indexes
-                    .iter()
-                    .map(Arc::clone)
-                    .try_collect::<VecDeque<_>>()?;
-                Ok::<_, TryReserveError>((name.clone(), indexes))
-            })
-            .try_collect::<Result<_, TryReserveError>>()??;
+        let indexes = self.indexes.try_clone()?;
         let incremental_views = self
             .incremental_views
             .iter()

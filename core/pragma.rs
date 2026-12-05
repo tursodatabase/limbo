@@ -478,9 +478,7 @@ impl PragmaVirtualTableCursor {
             let id = namespace.target.id;
             self.conn.with_schema(namespace.database_id(), |schema| {
                 if names_an_index {
-                    schema
-                        .indexes(id)
-                        .any(|index| index.name.eq_ignore_ascii_case(&name))
+                    schema.get_index_by_name(id, &name).is_some()
                 } else {
                     schema.get_table(id, &name).is_some()
                         || schema.get_view(id, &name).is_some()

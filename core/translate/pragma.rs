@@ -1954,10 +1954,7 @@ fn find_index_by_name(
     namespace: NamespaceId,
     index_name: &str,
 ) -> Result<Option<Arc<Index>>> {
-    if let Some(index) = schema
-        .indexes(namespace)
-        .find(|idx| idx.name.eq_ignore_ascii_case(index_name))
-    {
+    if let Some(index) = schema.get_index_by_name(namespace, index_name) {
         return Ok(Some(index.clone()));
     }
     let Some(table) = index_name

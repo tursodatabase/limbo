@@ -1021,10 +1021,7 @@ fn find_reindex_index_in_db(
 ) -> Option<ReindexTarget> {
     resolver.with_schema(database_id, |schema| {
         for namespace in schema.namespace_ids() {
-            if let Some(index) = schema
-                .indexes(namespace)
-                .find(|index| index.name.eq_ignore_ascii_case(index_name))
-            {
+            if let Some(index) = schema.get_index_by_name(namespace, index_name) {
                 let table = schema.get_btree_table(namespace, &index.table_name)?;
                 return Some((
                     NamespaceRef {
@@ -1378,16 +1375,9 @@ pub fn translate_drop_index(
     program.begin_write_on_database(database_id, schema_cookie)?;
 
     // Find the index in Schema
-    let mut maybe_index = None;
-    let indexes: Vec<_> = resolver.with_schema(database_id, |s| {
-        s.indexes(namespace.id)
-            .filter(|idx| idx.name.eq_ignore_ascii_case(&idx_name))
-            .cloned()
-            .collect()
+    let maybe_index = resolver.with_schema(database_id, |s| {
+        s.get_index_by_name(namespace.id, &idx_name).cloned()
     });
-    if let Some(idx) = indexes.first() {
-        maybe_index = Some(idx.clone());
-    }
 
     // If there's no index if_exist is true,
     // then return normaly, otherwise show an error.
@@ -1489,20 +1479,17 @@ pub fn translate_optimize(
         let mut found = false;
 
         resolver.with_schema(database_id, |schema| {
-            for idx in schema.indexes(namespace.id) {
-                if idx.name.eq_ignore_ascii_case(&idx_name) {
-                    if idx.index_method.is_some() && !idx.is_backing_btree_index() {
-                        indexes_to_optimize.push((database_id, idx.clone()));
-                    } else {
-                        // Not an index method index - nothing to optimize
-                        tracing::debug!(
-                            "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
-                            idx_name
-                        );
-                    }
-                    found = true;
-                    break;
+            if let Some(idx) = schema.get_index_by_name(namespace.id, &idx_name) {
+                if idx.index_method.is_some() && !idx.is_backing_btree_index() {
+                    indexes_to_optimize.push((database_id, idx.clone()));
+                } else {
+                    // Not an index method index - nothing to optimize
+                    tracing::debug!(
+                        "OPTIMIZE INDEX: {} is not an index method index, nothing to optimize",
+                        idx_name
+                    );
                 }
+                found = true;
             }
         });
 
