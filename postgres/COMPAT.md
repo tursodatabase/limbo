@@ -141,15 +141,11 @@ leaves out every other operator of jsonb, `<<=` and `>>=` of inet, every operato
 time, interval, json and the array types, and every other
 operator name, such as `^` and `@`, and `~~` and `!~~` of any type but text and bytea. `oprcode`, `oprrest` and `oprjoin`
 are 0, because `pg_proc` does not have PostgreSQL's functions under their oids.
-`pg_proc` has the rows of PostgreSQL 18, with PostgreSQL's oids, for 95 functions:
-the aggregates `count`, `sum`, `avg`, `min`, `max`, `stddev` and `string_agg` over
-the number, text, bytea, date, timestamp and timestamptz types that tursopg
-accepts, `abs` for the six number types, and `now`, `quote_ident`,
-`format_type`, `pg_get_constraintdef` and `pg_is_in_recovery`, and the functions of bytea: `byteacat`,
-`bytealike`, `byteanlike` and the casts `bytea(int2)`, `bytea(int4)`, `bytea(int8)`, `int2(bytea)`, `int4(bytea)` and
-`int8(bytea)`, and the functions of inet: `host`, `text`, `abbrev`, `masklen`, `family`, `broadcast`, `network`, `netmask`, `hostmask`, `set_masklen`, `cidr`, `inet_merge`, `inet_same_family` and the functions of its operators. It does not list
-the other functions of PostgreSQL, and it does not list any function that
-only tursopg has.
+`pg_proc` has the rows of PostgreSQL 18, with PostgreSQL's oids, for the functions
+that the frontend implements itself, such as the functions of bytea and inet,
+`concat`, `format`, `now` and `quote_ident`. It has no row for an aggregate or a
+window function, which the engine runs, for a function that only the SQLite
+functions of the engine implement, nor for a function that only tursopg has.
 A comparison (also of BETWEEN, an IN list, `IN (SELECT ...)`, `CASE x WHEN`,
 NULLIF and each pair of two row values), an arithmetic operator or a
 bit operator is refused with 42883 (`operator does not exist`) when no row of
@@ -302,6 +298,8 @@ casts, typed parameters, literal checks, `pg_input_is_valid` and
 it does not round through float8 first. Integer casts to float4 also round
 directly to single precision. Float INPUT accepts hexadecimal significands
 and binary exponents, such as `0x1.8p2`.
+
+String functions run as native functions of the frontend, translated from `varlena.c`, `oracle_compat.c`, `encode.c` and `cryptohashfuncs.c`, with the rows of `pg_proc` and the answers and errors of PostgreSQL: `length`, `char_length`, `character_length`, `octet_length`, `bit_length`, `lower`, `upper`, `initcap`, `lpad`, `rpad`, `btrim`, `ltrim`, `rtrim`, `substr`, `substring`, `left`, `right`, `overlay`, `strpos`, `position`, `starts_with`, `replace`, `translate`, `repeat`, `reverse`, `split_part`, `ascii`, `chr`, `unistr`, `get_byte`, `set_byte`, `get_bit`, `set_bit`, `encode`, `decode`, `md5`, `quote_literal` and `quote_nullable`. They count characters, not bytes. `choose_function` picks the row of a call from the argument types, as `func_select_candidate` does: a char(n) argument is cast to text, which drops its spaces at the end, except in `octet_length`, which has a row for char(n) and counts them; a string literal or a parameter is read as the type of the row, so `btrim('\x6162'::bytea, 'a')` works on bytes; `length`, `octet_length`, `bit_length`, `btrim`, `ltrim`, `rtrim`, `substr`, `substring`, `overlay`, `position`, `reverse` and `md5` have rows for bytea; an argument that has no implicit cast to the type of any row, such as an integer given to `lower`, fails with 42883. `lower`, `upper` and `initcap` map each character with the simple case mapping of Unicode, as `towlower` and `towupper` do under a libc collation such as `en_US.UTF-8`, the collation of the PostgreSQL Docker image; for a `name` argument they change ASCII letters only, as the C collation of `name` does. `quote_literal` and `quote_nullable` write an argument that is not text as its cast to text. Gaps: `substring(text, text)` and `substring(text FROM pattern)` with a regular expression or a SIMILAR pattern, `length(bytea, name)`, the functions of `bit` and `quote_literal` and `quote_nullable` of an array fail with 0A000; a call with an integer written with more digits than an integer holds fails with 42883 and names the type as integer instead of bigint; an error for a call written with the SQL syntax (`overlay(... PLACING ...)`, `position(... IN ...)`, `substring(... FROM ...)`) names the function without `pg_catalog.`; the operator `^@` is not supported; `right(text, -2147483648)` follows the PostgreSQL source, which the PostgreSQL 18.6 release does not.
 A column stores the float as a REAL of the engine, so NaN, the infinities
 and -0 are kept, and a float4 is rounded to single precision. NaN equals
 itself and sorts after every number, as in PostgreSQL. A value is written as PostgreSQL's float
@@ -319,17 +317,40 @@ float4, any float8 makes a float8, and `avg` is a float8. `||` with a text, `con
 `concat_ws` and `format` write a float with the output of its type, and a `CASE`
 gives its results their common type. Still different from PostgreSQL: the
 result of other functions of a float has no registered type and is written as
-a plain REAL (`abs('-Infinity'::float8)` is `inf`), a column of a UNION has the
+a plain REAL, a column of a UNION has the
 type of its first SELECT (a UNION of a float4 and a float8 keeps the digits of
 the float4), and an overflow in a function gives an infinity where PostgreSQL
 fails with 22003. `sqrt` of a negative number is NaN where PostgreSQL fails with
-2201F, and `round` rounds half away from zero. A float in an array is written
+2201F. `abs`, `ceil`, `ceiling`, `div`, `floor`, `gcd`, `lcm`, `mod`, `round`, `sign` and
+`trunc` run the rows of `pg_proc` that PostgreSQL picks for the types of their
+arguments, with its results, its types and its errors (22003, 22012). `round`
+of a float8 rounds half to even. An integer written in the statement is an
+int4, or an int8 when it does not fit, as in PostgreSQL; a call with such an
+argument has no registered result type, like the number itself. Still
+different from PostgreSQL: an argument whose type is a domain fails with 0A000. A float in an array is written
 as the engine writes a REAL (`{inf,0.0}`, and a float4 with the digits of a
 float8), because the text of an array does not use the output of the element
 type yet. For the same reason the DETAIL of a unique violation writes a float as
 the engine writes a REAL. A float cast to numeric keeps its value, where
 PostgreSQL keeps 6 digits of a float4 and 15 of a float8
 (`0.1::float4::numeric` is `0.10000000149011612`).
+
+The mathematical functions run as PostgreSQL's float.c and numeric.c run
+them, from the rows of `pg_proc`: `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`,
+`pow`, `power`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`,
+`acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, the
+variants in degrees (`sind` and the rest), `scale`, `min_scale`, `trim_scale`,
+`factorial` and `width_bucket` of numbers. A call gets the row that
+PostgreSQL's rules pick: `sqrt(4)` is a float8 and `sqrt(4.0)` is a numeric, a
+numeric next to a float8 is a float8, and `log(2.0::float8, 8.0::float8)` fails
+with 42883 because only `log(numeric, numeric)` takes two arguments. The
+functions of numeric compute in numeric precision with the digits and the scale
+of numeric.c (`sqrt(2::numeric)` is `1.414213562373095`), and every error has
+PostgreSQL's message and SQLSTATE (2201E, 2201F, 2201G, 22003, 22012). The float8
+functions call the math library of the machine, as PostgreSQL does, except
+`asinh`, `acosh` and `atanh`, which use the `libm` crate, so the last digit of
+their results can differ from a server built on another library.
+`width_bucket` of an array is not supported.
 
 A comparison, `AND`, `OR`, `NOT`, `IS` tests, `IN`, `BETWEEN`, `LIKE`, `EXISTS`,
 the regular expression operators, `= ANY(array)`, `@>`, `<@`, `&&` and the
@@ -421,7 +442,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | GUID/UUID data type | ✅ Supported | uuid is a registered type stored as 16 bytes. Text is read as `uuid_in` reads it (braces, no hyphens, a hyphen after every four digits, upper case; no surrounding space) in a literal, a cast, a column, a parameter and `auth.uid()`, and is written in the canonical form. Values sort by their bytes. `gen_random_uuid()` returns a uuid. A uuid computes as its 16 bytes, and is written as text only where it is shown. The embedded API returns the 16 bytes as a blob: cast the column to text to read the text. The wire protocol and `tursopg` write the text. Gaps: `uuid_column = text_column` is compared, because a uuid that a cast or most functions return is typed text |
 | date, timestamp and timestamptz data types | 🟡 Partial | Registered types. A date is stored as the days and a timestamp or timestamptz as the microseconds since 2000-01-01, as PostgreSQL stores them, so the stored numbers sort as the values do; `infinity` and `-infinity` are the largest and the smallest number. The OUTPUT writes the ISO style (`2024-01-05`, `2024-01-05 10:00:00.5`, `2024-01-05 10:00:00+00`, and ` BC` for the years before 1) in a result, `COPY`, an array, a cast to text, `||`, `concat`, `format` and JSON. Text is read as `date_in`, `timestamp_in` and `timestamptz_in` read it, in a literal, a cast, a column, a default and a parameter: the ISO, month-name, slash, compact (`20240105`, `240105`), day-of-year, Julian, `T` and AM/PM forms, BC, `epoch`, `infinity`, `now`, `today`, `tomorrow` and `yesterday`, an offset or an abbreviation of PostgreSQL's default set, and a POSIX zone such as `utc+3`. It was checked against PostgreSQL 18 on 8000 generated texts for each type. The session time zone is UTC, so a timestamptz is written in UTC. The comparisons have the rows of `pg_operator`, also between the three types, and a string literal is read as the type; `date + integer`, `integer + date`, `date - integer` and `date - date` run the functions of their rows; `date_trunc` and `timestamp ± interval literal` work on the stored number and fail with 22008 outside the range. A cast between the three types, and from and to text, follows `pg_cast`; any other cast fails with 42846. Gaps: a zone of the time zone database (`Europe/Helsinki`) and a POSIX zone with daylight saving rules fail with 0A000; `now` read as text is the clock when it is read, not the time the transaction started; the types have no arrays and no precision modifier; `to_char` of a date or timestamp fails with 0A000; `percentile_disc` of a timestamptz gives the stored number; the binary format is refused. |
 | inet and cidr data types | 🟡 Partial | Registered types stored as the bytes of PostgreSQL's `inet_struct` (the family, the number of mask bits and the address). They are written as `network_out` writes them: inet without `/32` or `/128`, cidr with its mask, and a cast to text and `||` write the mask as `network_show` does. Text is read as `network_in` reads it in a literal, a cast, a column, a default and a parameter: the same IPv4 and IPv6 forms, cidr takes the abbreviated and hexadecimal forms and refuses bits to the right of the mask, and a bad text fails with 22P02. The values sort as `network_cmp` does: by family, then the network bits, the mask length and the address, so ORDER BY, DISTINCT, GROUP BY, UNIQUE, an index, `min` and `max` follow it. The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` have the rows of `pg_operator` for inet, a cidr takes them through its implicit cast, and a string literal is read as an inet, also in `IN`; a comparison with another type fails with 42883. The operators `<<`, `>>`, `&&`, `~`, `&`, `\|`, `+` and `-`, and the functions `host`, `text`, `abbrev`, `masklen`, `family`, `broadcast`, `network`, `netmask`, `hostmask`, `set_masklen`, `cidr`, `inet_merge` and `inet_same_family` run the functions of `network.c` of PostgreSQL, and give its answers and errors. A parameter or a literal of unknown type next to an inet, or as the argument of one of these functions, is read as an inet. A column of inet or cidr that an older version wrote holds text, and is not converted. A function that PostgreSQL has for text, such as `lower` and `length`, fails with 42883 for an inet, as it does there, because an inet casts to text only by assignment. `pg_cast` has the cast of cidr to inet and of inet to cidr, which clears the bits to the right of the mask; a cast to or from text works and a cast to or from any other type fails with 42846, or with 42804 when a value is stored. Gaps: the operators `<<=` and `>>=` fail with 0A000, because the parser does not read them; the functions of inet fail with 42883 where a CHECK constraint, a generated column or an index expression calls them, because those expressions do not choose their functions; the functions that take any type (`concat`, `concat_ws`, `format`, `to_jsonb`, `array_to_string`) fail with 42883 for an inet, where PostgreSQL writes it with its output function, because the engine would write its stored bytes; a column of an array of inet or cidr is refused |
-| macaddr and macaddr8 data types | 🟡 Partial | Registered types stored as their 6 or 8 bytes, which sort as the values do, and written as `08:00:2b:01:02:03` by their OUTPUT, in a result, `COPY`, an array, a cast to text and `||`. Text is read as `macaddr_in` and `macaddr8_in` read it in a literal, a cast, a column, a default and a parameter: the same separators and groupings, a six-byte macaddr8 gets `ff:fe` after its third byte, and a bad text fails with 22P02 (22003 for a macaddr byte above 255). The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` have the rows of `pg_operator` and read a string literal as the type, also in `IN`; a comparison with another type fails with 42883, as in PostgreSQL. ORDER BY, DISTINCT, GROUP BY, UNIQUE and an index work. The types have no rows in `pg_cast`, so a cast to or from text works and a cast to or from any other type fails with 42846, or with 42804 when a value is stored. Gaps: the casts between macaddr and macaddr8 and the operators `~`, `&` and `\|` fail where PostgreSQL has them; `trunc(macaddr)` gives NULL; `macaddr = macaddr8` fails with 42883 where PostgreSQL gives 42725 |
+| macaddr and macaddr8 data types | 🟡 Partial | Registered types stored as their 6 or 8 bytes, which sort as the values do, and written as `08:00:2b:01:02:03` by their OUTPUT, in a result, `COPY`, an array, a cast to text and `||`. Text is read as `macaddr_in` and `macaddr8_in` read it in a literal, a cast, a column, a default and a parameter: the same separators and groupings, a six-byte macaddr8 gets `ff:fe` after its third byte, and a bad text fails with 22P02 (22003 for a macaddr byte above 255). The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` have the rows of `pg_operator` and read a string literal as the type, also in `IN`; a comparison with another type fails with 42883, as in PostgreSQL. ORDER BY, DISTINCT, GROUP BY, UNIQUE and an index work. The types have no rows in `pg_cast`, so a cast to or from text works and a cast to or from any other type fails with 42846, or with 42804 when a value is stored. Gaps: the casts between macaddr and macaddr8 and the operators `~`, `&` and `\|` fail where PostgreSQL has them; `macaddr = macaddr8` fails with 42883 where PostgreSQL gives 42725 |
 | Multiranges | ❌ Not supported | |
 | NULLs in Array | ✅ Supported | `ARRAY[1, NULL, 3]` round-trips |
 | Phrase search | ❌ Not supported | tsvector/tsquery degrade to TEXT; no full-text search |

@@ -1,0 +1,808 @@
+# sqrt, cbrt, exp, ln, log, log10, pow, power, degrees, radians and pi of float8. A result of the math library is cast to numeric, which keeps 15 digits.
+
+@database :memory:
+
+test sqrt {
+    SELECT sqrt('0'::float8);
+    SELECT sqrt('-0'::float8);
+    SELECT sqrt('1'::float8);
+    SELECT sqrt('0.5'::float8);
+    SELECT sqrt('2'::float8);
+    SELECT sqrt('100'::float8);
+    SELECT sqrt('1.7976931348623157e308'::float8);
+    SELECT sqrt('5e-324'::float8);
+    SELECT sqrt('NaN'::float8);
+    SELECT sqrt('Infinity'::float8);
+    SELECT sqrt('710'::float8);
+    SELECT sqrt('0.1'::float8);
+    SELECT sqrt('3.14159'::float8);
+    SELECT sqrt('0.9999999999999999'::float8);
+    SELECT sqrt('1.0000000000000002'::float8);
+    SELECT sqrt('709.78'::float8);
+    SELECT sqrt('1.6557601180671018'::float8);
+}
+expect {
+    0
+    -0
+    1
+    0.7071067811865476
+    1.4142135623730951
+    10
+    1.3407807929942596e+154
+    2.2227587494850775e-162
+    NaN
+    Infinity
+    26.645825188948457
+    0.31622776601683794
+    1.7724531023414978
+    0.9999999999999999
+    1
+    26.641696642668986
+    1.2867634273894724
+}
+
+test cbrt {
+    SELECT (cbrt('0'::float8))::numeric;
+    SELECT (cbrt('-0'::float8))::numeric;
+    SELECT (cbrt('1'::float8))::numeric;
+    SELECT (cbrt('-1'::float8))::numeric;
+    SELECT (cbrt('0.5'::float8))::numeric;
+    SELECT (cbrt('2'::float8))::numeric;
+    SELECT (cbrt('100'::float8))::numeric;
+    SELECT (cbrt('1.7976931348623157e308'::float8))::numeric;
+    SELECT (cbrt('5e-324'::float8))::numeric;
+    SELECT (cbrt('NaN'::float8))::numeric;
+    SELECT (cbrt('Infinity'::float8))::numeric;
+    SELECT (cbrt('-Infinity'::float8))::numeric;
+    SELECT (cbrt('710'::float8))::numeric;
+    SELECT (cbrt('-746'::float8))::numeric;
+    SELECT (cbrt('0.1'::float8))::numeric;
+    SELECT (cbrt('-30'::float8))::numeric;
+    SELECT (cbrt('3.14159'::float8))::numeric;
+    SELECT (cbrt('0.9999999999999999'::float8))::numeric;
+    SELECT (cbrt('1.0000000000000002'::float8))::numeric;
+    SELECT round((cbrt('709.78'::float8))::numeric, 10);
+    SELECT (cbrt('-0.03749565844198488'::float8))::numeric;
+    SELECT (cbrt('-344.11566114030484'::float8))::numeric;
+    SELECT (cbrt('-1.5096162171497198'::float8))::numeric;
+}
+expect {
+    0
+    0
+    1
+    -1
+    0.7937005259841
+    1.25992104989487
+    4.64158883361278
+    5643803094122360000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000170318393600326
+    NaN
+    Infinity
+    -Infinity
+    8.92112140445635
+    -9.06942198073606
+    0.464158883361278
+    -3.10723250595386
+    1.46459147519879
+    1
+    1
+    8.9201998789
+    -0.334703557289266
+    -7.0075813176913
+    -1.14715521613824
+}
+
+test exp {
+    SELECT (exp('0'::float8))::numeric;
+    SELECT (exp('-0'::float8))::numeric;
+    SELECT (exp('1'::float8))::numeric;
+    SELECT (exp('-1'::float8))::numeric;
+    SELECT (exp('0.5'::float8))::numeric;
+    SELECT (exp('2'::float8))::numeric;
+    SELECT (exp('100'::float8))::numeric;
+    SELECT (exp('5e-324'::float8))::numeric;
+    SELECT (exp('NaN'::float8))::numeric;
+    SELECT (exp('Infinity'::float8))::numeric;
+    SELECT (exp('-Infinity'::float8))::numeric;
+    SELECT (exp('0.1'::float8))::numeric;
+    SELECT (exp('-30'::float8))::numeric;
+    SELECT (exp('3.14159'::float8))::numeric;
+    SELECT (exp('0.9999999999999999'::float8))::numeric;
+    SELECT (exp('1.0000000000000002'::float8))::numeric;
+    SELECT (exp('709.78'::float8))::numeric;
+    SELECT (exp('-0.9474497007074875'::float8))::numeric;
+    SELECT (exp('1.659938089208147e-257'::float8))::numeric;
+    SELECT (exp('-82.65562027937585'::float8))::numeric;
+}
+expect {
+    1
+    1
+    2.71828182845905
+    0.367879441171442
+    1.64872127070013
+    7.38905609893065
+    26881171418161400000000000000000000000000000
+    1
+    NaN
+    Infinity
+    0
+    1.10517091807565
+    0.0000000000000935762296884017
+    23.140631226955
+    2.71828182845905
+    2.71828182845905
+    179282279439452000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    0.387728587569773
+    1
+    0.00000000000000000000000000000000000126800280531966
+}
+
+test ln {
+    SELECT (ln('1'::float8))::numeric;
+    SELECT (ln('0.5'::float8))::numeric;
+    SELECT (ln('2'::float8))::numeric;
+    SELECT (ln('100'::float8))::numeric;
+    SELECT (ln('1.7976931348623157e308'::float8))::numeric;
+    SELECT (ln('5e-324'::float8))::numeric;
+    SELECT (ln('NaN'::float8))::numeric;
+    SELECT (ln('Infinity'::float8))::numeric;
+    SELECT (ln('710'::float8))::numeric;
+    SELECT (ln('0.1'::float8))::numeric;
+    SELECT (ln('3.14159'::float8))::numeric;
+    SELECT (ln('0.9999999999999999'::float8))::numeric;
+    SELECT (ln('1.0000000000000002'::float8))::numeric;
+    SELECT (ln('709.78'::float8))::numeric;
+    SELECT (ln('56.730951717387484'::float8))::numeric;
+}
+expect {
+    0
+    -0.693147180559945
+    0.693147180559945
+    4.60517018598809
+    709.782712893384
+    -744.440071921381
+    NaN
+    Infinity
+    6.56526497003536
+    -2.30258509299405
+    1.14472904118518
+    -0.000000000000000111022302462516
+    0.000000000000000222044604925031
+    6.56495506286416
+    4.03831994746054
+}
+
+test log10 {
+    SELECT (log10('1'::float8))::numeric;
+    SELECT (log10('0.5'::float8))::numeric;
+    SELECT (log10('2'::float8))::numeric;
+    SELECT (log10('100'::float8))::numeric;
+    SELECT (log10('1.7976931348623157e308'::float8))::numeric;
+    SELECT (log10('5e-324'::float8))::numeric;
+    SELECT (log10('NaN'::float8))::numeric;
+    SELECT (log10('Infinity'::float8))::numeric;
+    SELECT (log10('710'::float8))::numeric;
+    SELECT (log10('0.1'::float8))::numeric;
+    SELECT (log10('3.14159'::float8))::numeric;
+    SELECT (log10('0.9999999999999999'::float8))::numeric;
+    SELECT (log10('1.0000000000000002'::float8))::numeric;
+    SELECT (log10('709.78'::float8))::numeric;
+    SELECT (log10('145.60215580896363'::float8))::numeric;
+    SELECT (log10('1.4240878282358445'::float8))::numeric;
+}
+expect {
+    0
+    -0.301029995663981
+    0.301029995663981
+    2
+    308.254715559917
+    -323.306215343116
+    NaN
+    Infinity
+    2.85125834871908
+    -1
+    0.497149505861123
+    -0.0000000000000000482163733276644
+    0.0000000000000000964327466553287
+    2.85112375774472
+    2.16316780525865
+    0.153536774512878
+}
+
+test log {
+    SELECT (log('1'::float8))::numeric;
+    SELECT (log('0.5'::float8))::numeric;
+    SELECT (log('2'::float8))::numeric;
+    SELECT (log('100'::float8))::numeric;
+    SELECT (log('1.7976931348623157e308'::float8))::numeric;
+    SELECT (log('5e-324'::float8))::numeric;
+    SELECT (log('NaN'::float8))::numeric;
+    SELECT (log('Infinity'::float8))::numeric;
+    SELECT (log('710'::float8))::numeric;
+    SELECT (log('0.1'::float8))::numeric;
+    SELECT (log('3.14159'::float8))::numeric;
+    SELECT (log('0.9999999999999999'::float8))::numeric;
+    SELECT (log('1.0000000000000002'::float8))::numeric;
+    SELECT (log('709.78'::float8))::numeric;
+    SELECT (log('1.287365862667734e-110'::float8))::numeric;
+    SELECT (log('25.376197264148573'::float8))::numeric;
+}
+expect {
+    0
+    -0.301029995663981
+    0.301029995663981
+    2
+    308.254715559917
+    -323.306215343116
+    NaN
+    Infinity
+    2.85125834871908
+    -1
+    0.497149505861123
+    -0.0000000000000000482163733276644
+    0.0000000000000000964327466553287
+    2.85112375774472
+    -109.890298011326
+    1.40442654167779
+}
+
+test degrees {
+    SELECT degrees('0'::float8);
+    SELECT degrees('-0'::float8);
+    SELECT degrees('1'::float8);
+    SELECT degrees('-1'::float8);
+    SELECT degrees('0.5'::float8);
+    SELECT degrees('2'::float8);
+    SELECT degrees('100'::float8);
+    SELECT degrees('5e-324'::float8);
+    SELECT degrees('NaN'::float8);
+    SELECT degrees('Infinity'::float8);
+    SELECT degrees('-Infinity'::float8);
+    SELECT degrees('710'::float8);
+    SELECT degrees('-746'::float8);
+    SELECT degrees('0.1'::float8);
+    SELECT degrees('-30'::float8);
+    SELECT degrees('3.14159'::float8);
+    SELECT degrees('0.9999999999999999'::float8);
+    SELECT degrees('1.0000000000000002'::float8);
+    SELECT degrees('709.78'::float8);
+    SELECT degrees('-201.25873211396055'::float8);
+    SELECT degrees('5.5965926116848745'::float8);
+    SELECT degrees('-3.995017629087494'::float8);
+}
+expect {
+    0
+    -0
+    57.29577951308232
+    -57.29577951308232
+    28.64788975654116
+    114.59155902616465
+    5729.5779513082325
+    2.8e-322
+    NaN
+    Infinity
+    -Infinity
+    40680.003454288446
+    -42742.65151675941
+    5.729577951308232
+    -1718.8733853924696
+    179.9998479605043
+    57.295779513082316
+    57.29577951308234
+    40667.39838279557
+    -11531.275940283984
+    320.66113630364214
+    -228.89764922707394
+}
+
+test radians {
+    SELECT radians('0'::float8);
+    SELECT radians('-0'::float8);
+    SELECT radians('1'::float8);
+    SELECT radians('-1'::float8);
+    SELECT radians('0.5'::float8);
+    SELECT radians('2'::float8);
+    SELECT radians('100'::float8);
+    SELECT radians('1.7976931348623157e308'::float8);
+    SELECT radians('NaN'::float8);
+    SELECT radians('Infinity'::float8);
+    SELECT radians('-Infinity'::float8);
+    SELECT radians('710'::float8);
+    SELECT radians('-746'::float8);
+    SELECT radians('0.1'::float8);
+    SELECT radians('-30'::float8);
+    SELECT radians('3.14159'::float8);
+    SELECT radians('0.9999999999999999'::float8);
+    SELECT radians('1.0000000000000002'::float8);
+    SELECT radians('709.78'::float8);
+    SELECT radians('-125.21944803330138'::float8);
+    SELECT radians('87.16721522912286'::float8);
+    SELECT radians('0.23865661295098306'::float8);
+}
+expect {
+    0
+    -0
+    0.017453292519943295
+    -0.017453292519943295
+    0.008726646259971648
+    0.03490658503988659
+    1.7453292519943295
+    3.1375664143845866e+306
+    NaN
+    Infinity
+    -Infinity
+    12.39183768915974
+    -13.020156219877698
+    0.0017453292519943296
+    -0.5235987755982988
+    0.05483108924772866
+    0.017453292519943292
+    0.0174532925199433
+    12.387997964805352
+    -2.185491655711047
+    1.5213549055427373
+    0.0041653436776523944
+}
+
+test power-1 {
+    SELECT (power('0'::float8, '0'::float8))::numeric;
+    SELECT (power('0'::float8, '0.5'::float8))::numeric;
+    SELECT (power('0'::float8, '3'::float8))::numeric;
+    SELECT (power('0'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('0'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('0'::float8, '1024'::float8))::numeric;
+    SELECT (power('-0'::float8, '0'::float8))::numeric;
+    SELECT (power('-0'::float8, '0.5'::float8))::numeric;
+    SELECT (power('-0'::float8, '3'::float8))::numeric;
+    SELECT (power('-0'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('-0'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('-0'::float8, '1024'::float8))::numeric;
+    SELECT (power('1'::float8, '0'::float8))::numeric;
+    SELECT (power('1'::float8, '-1'::float8))::numeric;
+    SELECT (power('1'::float8, '0.5'::float8))::numeric;
+    SELECT (power('1'::float8, '3'::float8))::numeric;
+    SELECT (power('1'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('1'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('1'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('1'::float8, '1024'::float8))::numeric;
+    SELECT (power('1'::float8, '-1100'::float8))::numeric;
+    SELECT (power('-1'::float8, '0'::float8))::numeric;
+    SELECT (power('-1'::float8, '-1'::float8))::numeric;
+    SELECT (power('-1'::float8, '3'::float8))::numeric;
+    SELECT (power('-1'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('-1'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('-1'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('-1'::float8, '1024'::float8))::numeric;
+    SELECT (power('-1'::float8, '-1100'::float8))::numeric;
+    SELECT (power('2'::float8, '0'::float8))::numeric;
+}
+expect {
+    1
+    0
+    0
+    NaN
+    0
+    0
+    1
+    0
+    0
+    NaN
+    0
+    0
+    1
+    1
+    1
+    1
+    1
+    1
+    1
+    1
+    1
+    1
+    -1
+    -1
+    NaN
+    1
+    1
+    1
+    1
+    1
+}
+
+test power-2 {
+    SELECT (power('2'::float8, '-1'::float8))::numeric;
+    SELECT (power('2'::float8, '0.5'::float8))::numeric;
+    SELECT (power('2'::float8, '3'::float8))::numeric;
+    SELECT (power('2'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('2'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('2'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('-8'::float8, '0'::float8))::numeric;
+    SELECT (power('-8'::float8, '-1'::float8))::numeric;
+    SELECT (power('-8'::float8, '3'::float8))::numeric;
+    SELECT (power('-8'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('-8'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('-8'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('0.5'::float8, '0'::float8))::numeric;
+    SELECT (power('0.5'::float8, '-1'::float8))::numeric;
+    SELECT (power('0.5'::float8, '0.5'::float8))::numeric;
+    SELECT (power('0.5'::float8, '3'::float8))::numeric;
+    SELECT (power('0.5'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('0.5'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('0.5'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('0.5'::float8, '1024'::float8))::numeric;
+    SELECT (power('NaN'::float8, '0'::float8))::numeric;
+    SELECT (power('NaN'::float8, '-1'::float8))::numeric;
+    SELECT (power('NaN'::float8, '0.5'::float8))::numeric;
+    SELECT (power('NaN'::float8, '3'::float8))::numeric;
+    SELECT (power('NaN'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('NaN'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('NaN'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('NaN'::float8, '1024'::float8))::numeric;
+    SELECT (power('NaN'::float8, '-1100'::float8))::numeric;
+    SELECT (power('Infinity'::float8, '0'::float8))::numeric;
+}
+expect {
+    0.5
+    1.4142135623731
+    8
+    NaN
+    Infinity
+    0
+    1
+    -0.125
+    -512
+    NaN
+    Infinity
+    0
+    1
+    2
+    0.707106781186548
+    0.125
+    NaN
+    0
+    Infinity
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005562684646268
+    1
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    1
+}
+
+test power-3 {
+    SELECT (power('Infinity'::float8, '-1'::float8))::numeric;
+    SELECT (power('Infinity'::float8, '0.5'::float8))::numeric;
+    SELECT (power('Infinity'::float8, '3'::float8))::numeric;
+    SELECT (power('Infinity'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('Infinity'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('Infinity'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('Infinity'::float8, '1024'::float8))::numeric;
+    SELECT (power('Infinity'::float8, '-1100'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, '0'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, '-1'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, '3'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, '-Infinity'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, '1024'::float8))::numeric;
+    SELECT (power('-Infinity'::float8, '-1100'::float8))::numeric;
+    SELECT (power('10'::float8, '0'::float8))::numeric;
+    SELECT (power('10'::float8, '-1'::float8))::numeric;
+    SELECT (power('10'::float8, '0.5'::float8))::numeric;
+    SELECT (power('10'::float8, '3'::float8))::numeric;
+    SELECT (power('10'::float8, 'NaN'::float8))::numeric;
+    SELECT (power('10'::float8, 'Infinity'::float8))::numeric;
+    SELECT (power('10'::float8, '-Infinity'::float8))::numeric;
+}
+expect {
+    0
+    Infinity
+    Infinity
+    NaN
+    Infinity
+    0
+    Infinity
+    0
+    1
+    0
+    -Infinity
+    NaN
+    Infinity
+    0
+    Infinity
+    0
+    1
+    0.1
+    3.16227766016838
+    1000
+    NaN
+    Infinity
+    0
+}
+
+test pow {
+    SELECT (pow('1.887397542100368e273'::float8, '-8.624741011862788e-225'::float8))::numeric;
+    SELECT (pow('0.6970420678269282'::float8, '4.623186692817809'::float8))::numeric;
+}
+expect {
+    1
+    0.188519832644918
+}
+
+test pi {
+    SELECT pi();
+    SELECT pi() * 2;
+}
+expect {
+    3.141592653589793
+    6.283185307179586
+}
+
+test sqrt-error-1 {
+    SELECT sqrt('-1'::float8);
+}
+@sqlstate 2201F
+expect error {
+    cannot take square root of a negative number
+}
+
+test sqrt-error-2 {
+    SELECT sqrt('-Infinity'::float8);
+}
+@sqlstate 2201F
+expect error {
+    cannot take square root of a negative number
+}
+
+test exp-error-1 {
+    SELECT (exp('1.7976931348623157e308'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test exp-error-2 {
+    SELECT (exp('710'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test exp-error-3 {
+    SELECT (exp('-746'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: underflow
+}
+
+test ln-error-1 {
+    SELECT (ln('0'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test ln-error-2 {
+    SELECT (ln('-0'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test ln-error-3 {
+    SELECT (ln('-1'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test ln-error-4 {
+    SELECT (ln('-Infinity'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log10-error-1 {
+    SELECT (log10('0'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log10-error-2 {
+    SELECT (log10('-0'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log10-error-3 {
+    SELECT (log10('-1'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log10-error-4 {
+    SELECT (log10('-Infinity'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log-error-1 {
+    SELECT (log('0'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log-error-2 {
+    SELECT (log('-0'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log-error-3 {
+    SELECT (log('-1'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log-error-4 {
+    SELECT (log('-Infinity'::float8))::numeric;
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test degrees-error-1 {
+    SELECT degrees('1.7976931348623157e308'::float8);
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test radians-error-1 {
+    SELECT radians('5e-324'::float8);
+}
+@sqlstate 22003
+expect error {
+    value out of range: underflow
+}
+
+test power-error-1 {
+    SELECT (power('0'::float8, '-1'::float8))::numeric;
+}
+@sqlstate 2201F
+expect error {
+    zero raised to a negative power is undefined
+}
+
+test power-error-2 {
+    SELECT (power('0'::float8, '-Infinity'::float8))::numeric;
+}
+@sqlstate 2201F
+expect error {
+    zero raised to a negative power is undefined
+}
+
+test power-error-3 {
+    SELECT (power('-1'::float8, '0.5'::float8))::numeric;
+}
+@sqlstate 2201F
+expect error {
+    a negative number raised to a non-integer power yields a complex result
+}
+
+test power-error-4 {
+    SELECT (power('2'::float8, '1024'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test power-error-5 {
+    SELECT (power('2'::float8, '-1100'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: underflow
+}
+
+test power-error-6 {
+    SELECT (power('-8'::float8, '0.5'::float8))::numeric;
+}
+@sqlstate 2201F
+expect error {
+    a negative number raised to a non-integer power yields a complex result
+}
+
+test power-error-7 {
+    SELECT (power('-8'::float8, '1024'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test power-error-8 {
+    SELECT (power('-8'::float8, '-1100'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: underflow
+}
+
+test pow-error-1 {
+    SELECT (pow('-3.158883876802843'::float8, '0.03920725704743766'::float8))::numeric;
+}
+@sqlstate 2201F
+expect error {
+    a negative number raised to a non-integer power yields a complex result
+}
+
+test pow-error-2 {
+    SELECT (pow('5.291417324256262e266'::float8, '6.367066847346351e28'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test pow-error-3 {
+    SELECT (pow('62.356984574174476'::float8, '-1.087184654981566e75'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: underflow
+}
+
+test pow-error-4 {
+    SELECT (pow('0.02256292805558857'::float8, '-265.56129687476437'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test pow-error-5 {
+    SELECT (pow('-8.820911613373791'::float8, '-7.413195559626315e-67'::float8))::numeric;
+}
+@sqlstate 2201F
+expect error {
+    a negative number raised to a non-integer power yields a complex result
+}
+
+test pow-error-6 {
+    SELECT (pow('333.45298094404916'::float8, '-266.9069740224636'::float8))::numeric;
+}
+@sqlstate 22003
+expect error {
+    value out of range: underflow
+}

@@ -1,0 +1,227 @@
+# scale, min_scale and trim_scale.
+
+@database :memory:
+
+test scale {
+    SELECT scale('0'::numeric);
+    SELECT scale('0.0'::numeric);
+    SELECT scale('1'::numeric);
+    SELECT scale('1.5'::numeric);
+    SELECT scale('1.50'::numeric);
+    SELECT scale('-2.500'::numeric);
+    SELECT scale('100'::numeric);
+    SELECT scale('100.00'::numeric);
+    SELECT scale('0.000001'::numeric);
+    SELECT scale('123456789.123456789'::numeric);
+    SELECT scale('NaN'::numeric);
+    SELECT scale('Infinity'::numeric);
+    SELECT scale('-Infinity'::numeric);
+    SELECT scale('100000000000000000000000000000000000000000000000000'::numeric);
+    SELECT scale('0.0000000000000000000000000000001'::numeric);
+    SELECT scale('1'::numeric);
+    SELECT scale('10000'::numeric);
+    SELECT scale('0.1000'::numeric);
+    SELECT scale('12345678.00'::numeric);
+}
+expect {
+    0
+    1
+    0
+    1
+    2
+    3
+    0
+    2
+    6
+    9
+    
+    
+    
+    0
+    31
+    0
+    0
+    4
+    2
+}
+
+test scale-of-an-integer {
+    SELECT scale(5);
+}
+expect {
+    0
+}
+
+test scale-of-a-numeric-literal {
+    SELECT scale(1.500);
+}
+expect {
+    3
+}
+
+test scale-of-null {
+    SELECT scale(NULL::numeric);
+    SELECT scale(NULL);
+}
+expect {
+    
+    
+}
+
+test min_scale {
+    SELECT min_scale('0'::numeric);
+    SELECT min_scale('0.0'::numeric);
+    SELECT min_scale('1'::numeric);
+    SELECT min_scale('1.5'::numeric);
+    SELECT min_scale('1.50'::numeric);
+    SELECT min_scale('-2.500'::numeric);
+    SELECT min_scale('100'::numeric);
+    SELECT min_scale('100.00'::numeric);
+    SELECT min_scale('0.000001'::numeric);
+    SELECT min_scale('123456789.123456789'::numeric);
+    SELECT min_scale('NaN'::numeric);
+    SELECT min_scale('Infinity'::numeric);
+    SELECT min_scale('-Infinity'::numeric);
+    SELECT min_scale('100000000000000000000000000000000000000000000000000'::numeric);
+    SELECT min_scale('0.0000000000000000000000000000001'::numeric);
+    SELECT min_scale('1'::numeric);
+    SELECT min_scale('10000'::numeric);
+    SELECT min_scale('0.1000'::numeric);
+    SELECT min_scale('12345678.00'::numeric);
+}
+expect {
+    0
+    0
+    0
+    1
+    1
+    1
+    0
+    0
+    6
+    9
+    
+    
+    
+    0
+    31
+    0
+    0
+    1
+    0
+}
+
+test min_scale-of-an-integer {
+    SELECT min_scale(5);
+}
+expect {
+    0
+}
+
+test min_scale-of-a-numeric-literal {
+    SELECT min_scale(1.500);
+}
+expect {
+    1
+}
+
+test min_scale-of-null {
+    SELECT min_scale(NULL::numeric);
+}
+expect {
+    
+}
+
+test trim_scale {
+    SELECT trim_scale('0'::numeric);
+    SELECT trim_scale('0.0'::numeric);
+    SELECT trim_scale('1'::numeric);
+    SELECT trim_scale('1.5'::numeric);
+    SELECT trim_scale('1.50'::numeric);
+    SELECT trim_scale('-2.500'::numeric);
+    SELECT trim_scale('100'::numeric);
+    SELECT trim_scale('100.00'::numeric);
+    SELECT trim_scale('0.000001'::numeric);
+    SELECT trim_scale('123456789.123456789'::numeric);
+    SELECT trim_scale('NaN'::numeric);
+    SELECT trim_scale('Infinity'::numeric);
+    SELECT trim_scale('-Infinity'::numeric);
+    SELECT trim_scale('100000000000000000000000000000000000000000000000000'::numeric);
+    SELECT trim_scale('0.0000000000000000000000000000001'::numeric);
+    SELECT trim_scale('1'::numeric);
+    SELECT trim_scale('10000'::numeric);
+    SELECT trim_scale('0.1000'::numeric);
+    SELECT trim_scale('12345678.00'::numeric);
+}
+expect {
+    0
+    0
+    1
+    1.5
+    1.5
+    -2.5
+    100
+    100
+    0.000001
+    123456789.123456789
+    NaN
+    Infinity
+    -Infinity
+    100000000000000000000000000000000000000000000000000
+    0.0000000000000000000000000000001
+    1
+    10000
+    0.1
+    12345678
+}
+
+test trim_scale-of-an-integer {
+    SELECT trim_scale(5);
+}
+expect {
+    5
+}
+
+test trim_scale-of-a-numeric-literal {
+    SELECT trim_scale(1.500);
+}
+expect {
+    1.5
+}
+
+test trim_scale-of-null {
+    SELECT trim_scale(NULL::numeric);
+}
+expect {
+    
+}
+
+test trim_scale-then-scale {
+    SELECT scale(trim_scale(2.500));
+}
+expect {
+    1
+}
+
+test scale-of-text {
+    SELECT scale('1.50');
+}
+expect {
+    2
+}
+
+test scale-of-float8-error-1 {
+    SELECT scale(5::float8);
+}
+@sqlstate 42883
+expect error {
+    function scale\(double precision\) does not exist
+}
+
+test scale-of-float8-error-2 {
+    SELECT scale(5::float4);
+}
+@sqlstate 42883
+expect error {
+    function scale\(real\) does not exist
+}

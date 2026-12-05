@@ -1,0 +1,205 @@
+# strpos, position, starts_with, replace, translate, repeat, reverse and split_part.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test strpos-counts-characters-from-one {
+    SELECT strpos('héllo', 'llo'), strpos('héllo', 'z'), strpos('abc', ''), strpos('', ''), strpos('', 'a'), strpos('abab', 'ab'), strpos('日本語', '語');
+}
+expect {
+    3|0|1|1|0|1|3
+}
+
+test position-is-strpos-with-the-arguments-swapped-in-the-syntax {
+    SELECT position('llo' in 'héllo'), position('z' in 'abc'), position('' in 'abc');
+}
+expect {
+    3|0|1
+}
+
+test position-of-bytea-counts-bytes {
+    SELECT position('\\x0203'::bytea in '\\x01020304'::bytea), position('\\x05'::bytea in '\\x0102'::bytea), position(''::bytea in '\\x0102'::bytea), position('\\x01'::bytea in ''::bytea);
+}
+expect {
+    2|0|1|0
+}
+
+test strpos-and-position-of-char-types {
+    SELECT strpos('ab  '::char(4), 'b'), position('b'::varchar in 'abc'::char(5));
+}
+expect {
+    2|2
+}
+
+test strpos-and-position-of-null-are-null {
+    SELECT (strpos(NULL, 'a')) IS NULL, (strpos('a', NULL)) IS NULL, (position(NULL in 'a')) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test strpos-of-bytea-does-not-exist {
+    SELECT strpos('a'::bytea, 'a'::bytea);
+}
+@sqlstate 42883
+expect error {
+    function strpos\\(bytea, bytea\\) does not exist
+}
+
+test starts-with-compares-a-prefix {
+    SELECT starts_with('héllo', 'hé'), starts_with('abc', 'abcd'), starts_with('abc', ''), starts_with('', ''), starts_with('', 'a'), starts_with('abc', 'b');
+}
+expect {
+    t|f|t|t|f|f
+}
+
+test starts-with-of-null-is-null {
+    SELECT starts_with(NULL, 'a') IS NULL, starts_with('a', NULL) IS NULL;
+}
+expect {
+    t|t
+}
+
+test starts-with-of-bytea-does-not-exist {
+    SELECT starts_with('a'::bytea, 'a'::bytea);
+}
+@sqlstate 42883
+expect error {
+    function starts_with\\(bytea, bytea\\) does not exist
+}
+
+@compat-gap "operator:text ^@ text"
+test starts-with-operator {
+    SELECT 'abc' ^@ 'ab', 'abc' ^@ 'b';
+}
+expect {
+    t|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    Unsupported operator: \\^@
+}
+
+test replace-replaces-each-match-from-left-to-right {
+    SELECT '<' || replace('abcabc', 'b', 'XX') || '>', '<' || replace('aaa', 'aa', 'b') || '>', '<' || replace('abc', '', 'x') || '>', '<' || replace('', 'a', 'x') || '>', '<' || replace('abc', 'abc', '') || '>', '<' || replace('héllo', 'é', 'e') || '>', '<' || replace('abc', 'd', 'x') || '>';
+}
+expect {
+    <aXXcaXXc>|<ba>|<abc>|<>|<>|<hello>|<abc>
+}
+
+test replace-of-null-is-null {
+    SELECT (replace(NULL, 'a', 'b')) IS NULL, (replace('a', NULL, 'b')) IS NULL, (replace('a', 'a', NULL)) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test replace-with-two-arguments-does-not-exist {
+    SELECT replace('a', 'b');
+}
+@sqlstate 42883
+expect error {
+    function replace\\(unknown, unknown\\) does not exist
+}
+
+test translate-maps-and-drops-characters {
+    SELECT '<' || translate('12345', '143', 'ax') || '>', '<' || translate('abc', 'abc', '') || '>', '<' || translate('aab', 'aa', 'xy') || '>', '<' || translate('héllo', 'é', 'e') || '>', '<' || translate('abc', '', 'xyz') || '>', '<' || translate('', 'a', 'b') || '>', '<' || translate('abc', 'a', 'xyz') || '>';
+}
+expect {
+    <a2x5>|<>|<xxb>|<hello>|<abc>|<>|<xbc>
+}
+
+test translate-of-null-is-null {
+    SELECT (translate(NULL, 'a', 'b')) IS NULL, (translate('a', NULL, 'b')) IS NULL, (translate('a', 'a', NULL)) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test repeat-writes-a-text-several-times {
+    SELECT '<' || repeat('ab', 3) || '>', '<' || repeat('ab', 0) || '>', '<' || repeat('ab', -4) || '>', '<' || repeat('', 5) || '>', '<' || repeat('é', 2) || '>';
+}
+expect {
+    <ababab>|<>|<>|<>|<éé>
+}
+
+test repeat-of-null-is-null {
+    SELECT (repeat(NULL, 1)) IS NULL, (repeat('a', NULL)) IS NULL;
+}
+expect {
+    t|t
+}
+
+test repeat-with-a-huge-result-fails {
+    SELECT repeat('ab', 2147483647);
+}
+@sqlstate 54000
+expect error {
+    requested length too large
+}
+
+test repeat-with-a-result-over-the-limit-fails {
+    SELECT repeat('abc', 357913942);
+}
+@sqlstate 54000
+expect error {
+    requested length too large
+}
+
+test repeat-of-a-bigint-count-does-not-exist {
+    SELECT repeat('a', 2::bigint);
+}
+@sqlstate 42883
+expect error {
+    function repeat\\(unknown, bigint\\) does not exist
+}
+
+test reverse-reverses-characters {
+    SELECT '<' || reverse('héllo') || '>', '<' || reverse('') || '>', '<' || reverse('日本語') || '>', '<' || reverse('ab  '::char(4)) || '>', '<' || reverse('abc'::varchar) || '>';
+}
+expect {
+    <olléh>|<>|<語本日>|<ba>|<cba>
+}
+
+test reverse-of-bytea-reverses-bytes {
+    SELECT reverse('\\x0102ff'::bytea), reverse(''::bytea);
+}
+expect {
+    \\xff0201|\\x
+}
+
+test reverse-of-null-is-null {
+    SELECT (reverse(NULL)) IS NULL, (reverse(NULL::bytea)) IS NULL;
+}
+expect {
+    t|t
+}
+
+test split-part-picks-a-field {
+    SELECT '<' || split_part('a,b,c', ',', 2) || '>', '<' || split_part('a,b,c', ',', 3) || '>', '<' || split_part('a,b,c', ',', 4) || '>', '<' || split_part('a,b,c', ',', -1) || '>', '<' || split_part('a,b,c', ',', -3) || '>', '<' || split_part('a,b,c', ',', -4) || '>', '<' || split_part('a,b,c', ',', -2147483648) || '>';
+}
+expect {
+    <b>|<c>|<>|<c>|<a>|<>|<>
+}
+
+test split-part-handles-empty-input-and-delimiters {
+    SELECT '<' || split_part('abc', ',', 1) || '>', '<' || split_part('abc', ',', -1) || '>', '<' || split_part('abc', ',', 2) || '>', '<' || split_part('abc', '', 1) || '>', '<' || split_part('abc', '', 2) || '>', '<' || split_part('', ',', 1) || '>', '<' || split_part('a,,c', ',', 2) || '>', '<' || split_part('axxbxxc', 'xx', 2) || '>', '<' || split_part('xxx', 'xx', 2) || '>', '<' || split_part('é,日', ',', 2) || '>';
+}
+expect {
+    <abc>|<abc>|<>|<abc>|<>|<>|<>|<b>|<x>|<日>
+}
+
+test split-part-with-field-zero-fails {
+    SELECT split_part('a', ',', 0);
+}
+@sqlstate 22023
+expect error {
+    field position must not be zero
+}
+
+test split-part-of-null-is-null {
+    SELECT (split_part(NULL, ',', 1)) IS NULL, (split_part('a', NULL, 1)) IS NULL, (split_part('a', ',', NULL)) IS NULL;
+}
+expect {
+    t|t|t
+}

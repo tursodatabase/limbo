@@ -1,0 +1,56 @@
+# left and right count characters.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test left-takes-characters-from-the-start {
+    SELECT '<' || left('héllo', 2) || '>', '<' || left('héllo', -2) || '>', '<' || left('héllo', -9) || '>', '<' || left('héllo', 9) || '>', '<' || left('abc', 0) || '>', '<' || left('abc', -2147483648) || '>', '<' || left('日本語', 1) || '>';
+}
+expect {
+    <hé>|<hél>|<>|<héllo>|<>|<>|<日>
+}
+
+test right-takes-characters-from-the-end {
+    SELECT '<' || right('héllo', 2) || '>', '<' || right('héllo', -2) || '>', '<' || right('héllo', -9) || '>', '<' || right('héllo', 9) || '>', '<' || right('abc', 0) || '>', '<' || right('日本語', 1) || '>';
+}
+expect {
+    <lo>|<llo>|<>|<héllo>|<>|<語>
+}
+
+test left-and-right-of-char-types {
+    SELECT '<' || left('abcd  '::char(6), 5) || '>', '<' || right('abcd'::varchar, 2) || '>', '<' || right('abcd  '::char(6), 2) || '>', '<' || left('abcd'::name, 2) || '>';
+}
+expect {
+    <abcd>|<cd>|<cd>|<ab>
+}
+
+test left-and-right-of-null-are-null {
+    SELECT (left(NULL, 1)) IS NULL, (left('a', NULL)) IS NULL, (right(NULL, 1)) IS NULL, (right('a', NULL)) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test left-of-a-bigint-count-does-not-exist {
+    SELECT left('abc', 1::bigint);
+}
+@sqlstate 42883
+expect error {
+    function left\\(unknown, bigint\\) does not exist
+}
+
+test right-of-bytea-does-not-exist {
+    SELECT right('abc'::bytea, 1);
+}
+@sqlstate 42883
+expect error {
+    function right\\(bytea, integer\\) does not exist
+}
+
+test left-with-one-argument-does-not-exist {
+    SELECT left('abc');
+}
+@sqlstate 42883
+expect error {
+    function left\\(unknown\\) does not exist
+}

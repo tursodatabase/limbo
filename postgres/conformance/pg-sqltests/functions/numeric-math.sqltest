@@ -1,0 +1,637 @@
+# sqrt, exp, ln, log and log10 of numeric.
+
+@database :memory:
+
+test sqrt {
+    SELECT sqrt('0'::numeric);
+    SELECT sqrt('1'::numeric);
+    SELECT sqrt('0.5'::numeric);
+    SELECT sqrt('2'::numeric);
+    SELECT sqrt('10'::numeric);
+    SELECT sqrt('100'::numeric);
+    SELECT sqrt('1.5'::numeric);
+    SELECT sqrt('0.000001'::numeric);
+    SELECT sqrt('NaN'::numeric);
+    SELECT sqrt('Infinity'::numeric);
+    SELECT sqrt('123456789.123456789'::numeric);
+    SELECT sqrt('99999999999999999999.99999'::numeric);
+    SELECT sqrt('100000000000000000000000000000000000000000000000000'::numeric);
+    SELECT sqrt('0.0000000000000000000000000000001'::numeric);
+    SELECT sqrt('3'::numeric);
+    SELECT sqrt('9'::numeric);
+    SELECT sqrt('0.25'::numeric);
+    SELECT sqrt('1.0000'::numeric);
+    SELECT sqrt('2.50'::numeric);
+    SELECT sqrt('0.9'::numeric);
+    SELECT sqrt('1.1'::numeric);
+    SELECT sqrt('0.00'::numeric);
+    SELECT sqrt('10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'::numeric);
+    SELECT sqrt('404.18'::numeric);
+    SELECT sqrt('158'::numeric);
+    SELECT sqrt('4070378921.9603082462819482199'::numeric);
+    SELECT sqrt('764623112.909'::numeric);
+}
+expect {
+    0.000000000000000
+    1.000000000000000
+    0.70710678118654752
+    1.414213562373095
+    3.162277660168379
+    10.000000000000000
+    1.224744871391589
+    0.0010000000000000000
+    NaN
+    Infinity
+    11111.11106611111
+    10000000000.0000000
+    10000000000000000000000000
+    0.0000000000000003162277660168379
+    1.732050807568877
+    3.000000000000000
+    0.50000000000000000
+    1.000000000000000
+    1.581138830084190
+    0.94868329805051380
+    1.048808848170152
+    0.000000000000000
+    100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    20.104228410958725
+    12.569805089976535
+    63799.5213301816884899653
+    27651.81934175399
+}
+
+test exp {
+    SELECT exp('0'::numeric);
+    SELECT exp('1'::numeric);
+    SELECT exp('-1'::numeric);
+    SELECT exp('0.5'::numeric);
+    SELECT exp('2'::numeric);
+    SELECT exp('10'::numeric);
+    SELECT exp('100'::numeric);
+    SELECT exp('1.5'::numeric);
+    SELECT exp('-2.5'::numeric);
+    SELECT exp('0.000001'::numeric);
+    SELECT exp('NaN'::numeric);
+    SELECT exp('Infinity'::numeric);
+    SELECT exp('-Infinity'::numeric);
+    SELECT exp('0.0000000000000000000000000000001'::numeric);
+    SELECT exp('3'::numeric);
+    SELECT exp('9'::numeric);
+    SELECT exp('0.25'::numeric);
+    SELECT exp('1.0000'::numeric);
+    SELECT exp('2.50'::numeric);
+    SELECT exp('0.9'::numeric);
+    SELECT exp('1.1'::numeric);
+    SELECT exp('0.00'::numeric);
+    SELECT exp('-459123743.79754323194'::numeric);
+    SELECT exp('15.62527601895559797'::numeric);
+    SELECT exp('7.9746507529'::numeric);
+    SELECT exp('4709.36671'::numeric);
+}
+expect {
+    1.0000000000000000
+    2.7182818284590452
+    0.3678794411714423
+    1.6487212707001281
+    7.3890560989306502
+    22026.465794806717
+    26881171418161354484126255515800135873611119
+    4.4816890703380648
+    0.08208499862389880
+    1.0000010000005000
+    NaN
+    Infinity
+    0
+    1.0000000000000000000000000000001
+    20.085536923187668
+    8103.0839275753840
+    1.2840254166877415
+    2.7182818284590452
+    12.182493960703473
+    2.4596031111569497
+    3.0041660239464331
+    1.0000000000000000
+    0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    6109014.46199756458958187
+    2906.3426630860513
+    178638643347388625676747484366693153570635881463381022170670953854672527228887271846536945936645068872955131199410741215612231517053161923628338340853728930778920706360001577230654823709556907210527711312347568858200542035488808515153163660601899185377493628296606514026176076202302250780096102277209732155427088563186305400420372623914156722718835926097819759791970592866122126772349225123168856836811215652753667183046409953503824193590829262525942991778176758260063260879129991335801903539479237766620883220235130419929205254045168886195380375742232750943088289486559723938278884545917941217272724890534094513864705758404161419267005141489715378201762159507262937336811800567970070912191267888572915604966087494883265145533765724640459305453662515565201136121690429470685136675280261530496238088643561786355985113805097743576328246405706815022659078547285324801604476797744023187502586645156841469802263971120468128126758631418752355853301970702486139754482936617646525720443342058221133415132420547685630016065541431744201239584727788355138808816652933510476986800096832866263383740334260353056693154659093266037873460286889664366407461441340273310578492370310835565384336501678335490707403323922794809602253595071848554884231112856906352833053559127504801562739028953932049113938642998835052783629262448836955332353982312155942329003870074331224835848464322909616770291145356737639412243412337052024348281222538366708036598635594626871675110917554139430650004341515276972709963449939324109056909515564565946678079883236930530314842035086985632872761266257181175836075794730053833058873136172230154143482353123787872774921726338002303069659406985461573943083700928283049015570400396488587753997779125508614476490264091819033544000996823759649074357977131550894695563713901475818790588523586993676423103265010985292601239721406763092908460765289941339615794775423618710289217645339015490836253789046777001392075594530068475794647864284570525637746247472238016673071711183364635231973877412384524032722019391377433957380929230902704127314355450.91903
+}
+
+test ln {
+    SELECT ln('1'::numeric);
+    SELECT ln('0.5'::numeric);
+    SELECT ln('2'::numeric);
+    SELECT ln('10'::numeric);
+    SELECT ln('100'::numeric);
+    SELECT ln('1.5'::numeric);
+    SELECT ln('0.000001'::numeric);
+    SELECT ln('NaN'::numeric);
+    SELECT ln('Infinity'::numeric);
+    SELECT ln('123456789.123456789'::numeric);
+    SELECT ln('99999999999999999999.99999'::numeric);
+    SELECT ln('100000000000000000000000000000000000000000000000000'::numeric);
+    SELECT ln('0.0000000000000000000000000000001'::numeric);
+    SELECT ln('3'::numeric);
+    SELECT ln('9'::numeric);
+    SELECT ln('0.25'::numeric);
+    SELECT ln('1.0000'::numeric);
+    SELECT ln('2.50'::numeric);
+    SELECT ln('0.9'::numeric);
+    SELECT ln('1.1'::numeric);
+    SELECT ln('10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'::numeric);
+    SELECT ln('2.23097e-21'::numeric);
+    SELECT ln('348'::numeric);
+    SELECT ln('5.36953e-19'::numeric);
+}
+expect {
+    0.0000000000000000
+    -0.6931471805599453
+    0.6931471805599453
+    2.3025850929940457
+    4.6051701859880914
+    0.4054651081081644
+    -13.815510557964274
+    NaN
+    Infinity
+    18.631401767168018
+    46.051701859880914
+    115.12925464970228
+    -71.3801378828154162045577350952153
+    1.0986122886681097
+    2.1972245773362194
+    -1.3862943611198906
+    0.0000000000000000
+    0.9162907318741551
+    -0.10536051565782630
+    0.09531017980432486
+    921.03403719761827
+    -47.55185048439977908964935507
+    5.8522024797744743
+    -42.068376385473947637897510
+}
+
+test log10 {
+    SELECT log10('1'::numeric);
+    SELECT log10('0.5'::numeric);
+    SELECT log10('2'::numeric);
+    SELECT log10('10'::numeric);
+    SELECT log10('100'::numeric);
+    SELECT log10('1.5'::numeric);
+    SELECT log10('0.000001'::numeric);
+    SELECT log10('NaN'::numeric);
+    SELECT log10('Infinity'::numeric);
+    SELECT log10('123456789.123456789'::numeric);
+    SELECT log10('99999999999999999999.99999'::numeric);
+    SELECT log10('100000000000000000000000000000000000000000000000000'::numeric);
+    SELECT log10('0.0000000000000000000000000000001'::numeric);
+    SELECT log10('3'::numeric);
+    SELECT log10('9'::numeric);
+    SELECT log10('0.25'::numeric);
+    SELECT log10('1.0000'::numeric);
+    SELECT log10('2.50'::numeric);
+    SELECT log10('0.9'::numeric);
+    SELECT log10('1.1'::numeric);
+    SELECT log10('10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'::numeric);
+    SELECT log10('1737064.6031372159010928'::numeric);
+    SELECT log10('1.9216e9'::numeric);
+    SELECT log10('7.19470e9'::numeric);
+}
+expect {
+    0.0000000000000000
+    -0.3010299956639812
+    0.3010299956639812
+    1.0000000000000000
+    2.0000000000000000
+    0.1760912590556812
+    -6.000000000000000
+    NaN
+    Infinity
+    8.091514977603565
+    20.000000000000000
+    50.00000000000000
+    -31.0000000000000000000000000000000
+    0.4771212547196624
+    0.9542425094393249
+    -0.6020599913279624
+    0.0000000000000000
+    0.3979400086720376
+    -0.04575749056067513
+    0.04139268515822504
+    400.00000000000000
+    6.2398159705854235
+    9.283662990058831
+    9.857012689716561
+}
+
+test log {
+    SELECT log('1'::numeric);
+    SELECT log('0.5'::numeric);
+    SELECT log('2'::numeric);
+    SELECT log('10'::numeric);
+    SELECT log('100'::numeric);
+    SELECT log('1.5'::numeric);
+    SELECT log('0.000001'::numeric);
+    SELECT log('NaN'::numeric);
+    SELECT log('Infinity'::numeric);
+    SELECT log('123456789.123456789'::numeric);
+    SELECT log('99999999999999999999.99999'::numeric);
+    SELECT log('100000000000000000000000000000000000000000000000000'::numeric);
+    SELECT log('0.0000000000000000000000000000001'::numeric);
+    SELECT log('3'::numeric);
+    SELECT log('9'::numeric);
+    SELECT log('0.25'::numeric);
+    SELECT log('1.0000'::numeric);
+    SELECT log('2.50'::numeric);
+    SELECT log('0.9'::numeric);
+    SELECT log('1.1'::numeric);
+    SELECT log('10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'::numeric);
+    SELECT log('112'::numeric);
+    SELECT log('9.39071e18'::numeric);
+    SELECT log('2.91251e25'::numeric);
+    SELECT log('6.21894e3'::numeric);
+}
+expect {
+    0.0000000000000000
+    -0.3010299956639812
+    0.3010299956639812
+    1.0000000000000000
+    2.0000000000000000
+    0.1760912590556812
+    -6.000000000000000
+    NaN
+    Infinity
+    8.091514977603565
+    20.000000000000000
+    50.00000000000000
+    -31.0000000000000000000000000000000
+    0.4771212547196624
+    0.9542425094393249
+    -0.6020599913279624
+    0.0000000000000000
+    0.3979400086720376
+    -0.04575749056067513
+    0.04139268515822504
+    400.00000000000000
+    2.0492180226701816
+    18.972698429052611
+    25.464267425171368
+    3.7937163667838376
+}
+
+test log2-1 {
+    SELECT log('2'::numeric, '2'::numeric);
+    SELECT log('2'::numeric, '10'::numeric);
+    SELECT log('2'::numeric, '0.5'::numeric);
+    SELECT log('2'::numeric, '1000'::numeric);
+    SELECT log('2'::numeric, '1.5'::numeric);
+    SELECT log('2'::numeric, 'NaN'::numeric);
+    SELECT log('2'::numeric, 'Infinity'::numeric);
+    SELECT log('2'::numeric, '1'::numeric);
+    SELECT log('2'::numeric, '7.3'::numeric);
+    SELECT log('10'::numeric, '2'::numeric);
+    SELECT log('10'::numeric, '10'::numeric);
+    SELECT log('10'::numeric, '0.5'::numeric);
+    SELECT log('10'::numeric, '1000'::numeric);
+    SELECT log('10'::numeric, '1.5'::numeric);
+    SELECT log('10'::numeric, 'NaN'::numeric);
+    SELECT log('10'::numeric, 'Infinity'::numeric);
+    SELECT log('10'::numeric, '1'::numeric);
+    SELECT log('10'::numeric, '7.3'::numeric);
+    SELECT log('0.5'::numeric, '2'::numeric);
+    SELECT log('0.5'::numeric, '10'::numeric);
+    SELECT log('0.5'::numeric, '0.5'::numeric);
+    SELECT log('0.5'::numeric, '1000'::numeric);
+    SELECT log('0.5'::numeric, '1.5'::numeric);
+    SELECT log('0.5'::numeric, 'NaN'::numeric);
+    SELECT log('0.5'::numeric, 'Infinity'::numeric);
+    SELECT log('0.5'::numeric, '1'::numeric);
+    SELECT log('0.5'::numeric, '7.3'::numeric);
+    SELECT log('100'::numeric, '2'::numeric);
+    SELECT log('100'::numeric, '10'::numeric);
+    SELECT log('100'::numeric, '0.5'::numeric);
+}
+expect {
+    1.0000000000000000
+    3.3219280948873623
+    -1.0000000000000000
+    9.9657842846620870
+    0.5849625007211562
+    NaN
+    Infinity
+    0.0000000000000000
+    2.8678964639926549
+    0.3010299956639812
+    1.0000000000000000
+    -0.3010299956639812
+    3.0000000000000000
+    0.1760912590556812
+    NaN
+    Infinity
+    0.0000000000000000
+    0.8633228601204559
+    -1.0000000000000000
+    -3.3219280948873623
+    1.0000000000000000
+    -9.9657842846620870
+    -0.5849625007211562
+    NaN
+    Infinity
+    0.0000000000000000
+    -2.8678964639926549
+    0.1505149978319906
+    0.5000000000000000
+    -0.1505149978319906
+}
+
+test log2-2 {
+    SELECT log('100'::numeric, '1000'::numeric);
+    SELECT log('100'::numeric, '1.5'::numeric);
+    SELECT log('100'::numeric, 'NaN'::numeric);
+    SELECT log('100'::numeric, 'Infinity'::numeric);
+    SELECT log('100'::numeric, '1'::numeric);
+    SELECT log('100'::numeric, '7.3'::numeric);
+    SELECT log('1.5'::numeric, '2'::numeric);
+    SELECT log('1.5'::numeric, '10'::numeric);
+    SELECT log('1.5'::numeric, '0.5'::numeric);
+    SELECT log('1.5'::numeric, '1000'::numeric);
+    SELECT log('1.5'::numeric, '1.5'::numeric);
+    SELECT log('1.5'::numeric, 'NaN'::numeric);
+    SELECT log('1.5'::numeric, 'Infinity'::numeric);
+    SELECT log('1.5'::numeric, '1'::numeric);
+    SELECT log('1.5'::numeric, '7.3'::numeric);
+    SELECT log('NaN'::numeric, '2'::numeric);
+    SELECT log('NaN'::numeric, '10'::numeric);
+    SELECT log('NaN'::numeric, '0.5'::numeric);
+    SELECT log('NaN'::numeric, '1000'::numeric);
+    SELECT log('NaN'::numeric, '1.5'::numeric);
+    SELECT log('NaN'::numeric, 'NaN'::numeric);
+    SELECT log('NaN'::numeric, 'Infinity'::numeric);
+    SELECT log('NaN'::numeric, '0'::numeric);
+    SELECT log('NaN'::numeric, '1'::numeric);
+    SELECT log('NaN'::numeric, '-2'::numeric);
+    SELECT log('NaN'::numeric, '7.3'::numeric);
+    SELECT log('NaN'::numeric, '-Infinity'::numeric);
+    SELECT log('Infinity'::numeric, '2'::numeric);
+    SELECT log('Infinity'::numeric, '10'::numeric);
+    SELECT log('Infinity'::numeric, '0.5'::numeric);
+}
+expect {
+    1.5000000000000000
+    0.0880456295278406
+    NaN
+    Infinity
+    0.0000000000000000
+    0.4316614300602280
+    1.7095112913514548
+    5.6788735872675728
+    -1.7095112913514548
+    17.0366207618027184
+    1.0000000000000000
+    NaN
+    Infinity
+    0.0000000000000000
+    4.9027013876223544
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    0
+    0
+    0
+}
+
+test log2-3 {
+    SELECT log('Infinity'::numeric, '1000'::numeric);
+    SELECT log('Infinity'::numeric, '1.5'::numeric);
+    SELECT log('Infinity'::numeric, 'NaN'::numeric);
+    SELECT log('Infinity'::numeric, 'Infinity'::numeric);
+    SELECT log('Infinity'::numeric, '1'::numeric);
+    SELECT log('Infinity'::numeric, '7.3'::numeric);
+    SELECT log('0'::numeric, 'NaN'::numeric);
+    SELECT log('1'::numeric, 'NaN'::numeric);
+    SELECT log('1'::numeric, 'Infinity'::numeric);
+    SELECT log('-2'::numeric, 'NaN'::numeric);
+    SELECT log('7.3'::numeric, '2'::numeric);
+    SELECT log('7.3'::numeric, '10'::numeric);
+    SELECT log('7.3'::numeric, '0.5'::numeric);
+    SELECT log('7.3'::numeric, '1000'::numeric);
+    SELECT log('7.3'::numeric, '1.5'::numeric);
+    SELECT log('7.3'::numeric, 'NaN'::numeric);
+    SELECT log('7.3'::numeric, 'Infinity'::numeric);
+    SELECT log('7.3'::numeric, '1'::numeric);
+    SELECT log('7.3'::numeric, '7.3'::numeric);
+    SELECT log('1'::numeric, 'NaN'::numeric);
+    SELECT log('1'::numeric, 'Infinity'::numeric);
+    SELECT log(2, 8);
+    SELECT log(2.5, 3);
+}
+expect {
+    0
+    0
+    NaN
+    NaN
+    0
+    0
+    NaN
+    NaN
+    Infinity
+    NaN
+    0.3486876226374681
+    1.1583152099788880
+    -0.3486876226374681
+    3.4749456299366639
+    0.2039691837085282
+    NaN
+    Infinity
+    0.0000000000000000
+    1.0000000000000000
+    NaN
+    Infinity
+    3.0000000000000000
+    1.1989778467157900
+}
+
+test sqrt-error-1 {
+    SELECT sqrt('-1'::numeric);
+}
+@sqlstate 2201F
+expect error {
+    cannot take square root of a negative number
+}
+
+test sqrt-error-2 {
+    SELECT sqrt('-2.5'::numeric);
+}
+@sqlstate 2201F
+expect error {
+    cannot take square root of a negative number
+}
+
+test exp-error-1 {
+    SELECT exp('123456789.123456789'::numeric);
+}
+@sqlstate 22003
+expect error {
+    value overflows numeric format
+}
+
+test exp-error-2 {
+    SELECT exp('99999999999999999999.99999'::numeric);
+}
+@sqlstate 22003
+expect error {
+    value overflows numeric format
+}
+
+test ln-error-1 {
+    SELECT ln('0'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test ln-error-2 {
+    SELECT ln('-1'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test ln-error-3 {
+    SELECT ln('-2.5'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test ln-error-4 {
+    SELECT ln('0.00'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log10-error-1 {
+    SELECT log10('0'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log10-error-2 {
+    SELECT log10('-1'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log10-error-3 {
+    SELECT log10('-2.5'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log10-error-4 {
+    SELECT log10('0.00'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log-error-1 {
+    SELECT log('0'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log-error-2 {
+    SELECT log('-1'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log-error-3 {
+    SELECT log('-2.5'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log-error-4 {
+    SELECT log('0.00'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log2-error-1 {
+    SELECT log('2'::numeric, '0'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log2-error-2 {
+    SELECT log('2'::numeric, '-2'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log2-error-3 {
+    SELECT log('2'::numeric, '-Infinity'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of a negative number
+}
+
+test log2-error-4 {
+    SELECT log('10'::numeric, '0'::numeric);
+}
+@sqlstate 2201E
+expect error {
+    cannot take logarithm of zero
+}
+
+test log2-error-5 {
+    SELECT log('1'::numeric, '2'::numeric);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test log2-error-6 {
+    SELECT log('1'::numeric, '10'::numeric);
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}

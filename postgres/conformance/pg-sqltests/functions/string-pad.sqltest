@@ -1,0 +1,108 @@
+# lpad and rpad count characters and fail when the result is larger than PostgreSQL allocates.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test lpad-pads-on-the-left-with-the-fill-in-turn {
+    SELECT '<' || lpad('hi', 5, 'xy') || '>', '<' || lpad('hi', 5) || '>', '<' || lpad('', 3, 'ab') || '>', '<' || lpad('é', 3, 'ñ') || '>', '<' || lpad('日本', 4, '語') || '>';
+}
+expect {
+    <xyxhi>|<   hi>|<aba>|<ññé>|<語語日本>
+}
+
+test rpad-pads-on-the-right-with-the-fill-in-turn {
+    SELECT '<' || rpad('hi', 5, 'xy') || '>', '<' || rpad('hi', 5) || '>', '<' || rpad('', 3, 'ab') || '>', '<' || rpad('é', 3, 'ñ') || '>', '<' || rpad('日本', 4, '語') || '>';
+}
+expect {
+    <hixyx>|<hi   >|<aba>|<éññ>|<日本語語>
+}
+
+test pad-cuts-the-text-to-the-length {
+    SELECT '<' || lpad('hello', 2, 'x') || '>', '<' || rpad('hello', 2, 'x') || '>', '<' || lpad('hello', 0, 'x') || '>', '<' || rpad('héllo', 3) || '>', '<' || lpad('hello', 5, 'x') || '>';
+}
+expect {
+    <he>|<he>|<>|<hél>|<hello>
+}
+
+test pad-with-an-empty-fill-does-not-pad {
+    SELECT '<' || lpad('hi', 5, '') || '>', '<' || rpad('hi', 5, '') || '>', '<' || lpad('hello', 2, '') || '>', '<' || rpad('', 3, '') || '>';
+}
+expect {
+    <hi>|<hi>|<he>|<>
+}
+
+test pad-with-a-negative-length-gives-an-empty-text {
+    SELECT '<' || lpad('hi', -3, 'x') || '>', '<' || rpad('hi', -1) || '>', '<' || lpad('hi', -2147483648, 'x') || '>';
+}
+expect {
+    <>|<>|<>
+}
+
+test pad-of-char-types {
+    SELECT '<' || lpad('ab  '::char(4), 6, '*') || '>', '<' || rpad('ab'::varchar, 4, '-') || '>', '<' || lpad('ab'::name, 3) || '>', '<' || lpad('ab', 4, '*'::char(3)) || '>';
+}
+expect {
+    <****ab>|<ab-->|< ab>|<**ab>
+}
+
+test pad-of-null-is-null {
+    SELECT (lpad(NULL, 3, 'x')) IS NULL, (rpad('a', NULL, 'x')) IS NULL, (lpad('a', 3, NULL)) IS NULL, (rpad('a', 3, NULL::text)) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test lpad-with-a-huge-length-fails {
+    SELECT lpad('a', 268435455, 'x');
+}
+@sqlstate 54000
+expect error {
+    requested length too large
+}
+
+test rpad-with-a-huge-length-fails {
+    SELECT rpad('a', 2147483647, 'x');
+}
+@sqlstate 54000
+expect error {
+    requested length too large
+}
+
+test pad-with-a-huge-length-and-an-empty-fill-does-not-fail {
+    SELECT length(lpad('abc', 2147483647, '')), length(rpad('abc', 268435455, ''));
+}
+expect {
+    3|3
+}
+
+test lpad-of-a-bigint-length-does-not-exist {
+    SELECT lpad('a', 3::bigint, 'x');
+}
+@sqlstate 42883
+expect error {
+    function lpad\\(unknown, bigint, unknown\\) does not exist
+}
+
+test lpad-of-a-float-length-does-not-exist {
+    SELECT lpad('a', 3.5, 'x');
+}
+@sqlstate 42883
+expect error {
+    function lpad\\(unknown, numeric, unknown\\) does not exist
+}
+
+test lpad-of-bytea-does-not-exist {
+    SELECT lpad('a'::bytea, 3);
+}
+@sqlstate 42883
+expect error {
+    function lpad\\(bytea, integer\\) does not exist
+}
+
+test rpad-with-one-argument-does-not-exist {
+    SELECT rpad('a');
+}
+@sqlstate 42883
+expect error {
+    function rpad\\(unknown\\) does not exist
+}

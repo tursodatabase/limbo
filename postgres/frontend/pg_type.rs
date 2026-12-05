@@ -3,23 +3,28 @@
 //! built in, which are the custom types of a schema and the row types of its
 //! relations.
 
+mod arithmetic_functions;
 mod boolean;
 mod bpchar;
 mod bytea;
 mod bytea_functions;
 mod datetime;
 mod float;
+mod float_math;
 mod float_operators;
 mod integer;
 mod integer_operators;
 mod json;
 mod length;
 mod macaddr;
+mod math_functions;
 mod name;
 mod network;
 mod network_functions;
 mod numeric;
+mod numeric_math;
 mod numeric_operators;
+mod numeric_var;
 mod oid;
 mod oid_alias;
 mod operator_function;
@@ -30,15 +35,18 @@ mod uuid;
 mod varchar;
 mod vector;
 
+pub(crate) use arithmetic_functions::{
+    choose_arithmetic_function, is_arithmetic_function_name, register_arithmetic_functions,
+};
 pub use bpchar::BpChar;
-pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
+pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions, Bytea};
 pub(crate) use datetime::{
     date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
     timestamp_from_unix, timestamp_json_text, timestamp_out_of_range, timestamp_plus_interval,
     timestamp_text, timestamp_to_date, timestamptz_json_text, timestamptz_text, truncate_timestamp,
     DateOperator,
 };
-pub(crate) use float::convert_float;
+pub(crate) use float::{convert_float, float8_from_text};
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
@@ -46,15 +54,13 @@ pub(crate) use length::{
     bpchar_length_coercion, length_coercion_function, varchar_length_coercion,
 };
 pub(crate) use macaddr::mac_address_text;
+pub(crate) use math_functions::{choose_math_function, is_math_function, register_math_functions};
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
 pub(crate) use numeric::numeric_modifier_coercion;
 pub use numeric::NumericType;
-pub(crate) use numeric_operators::{
-    numeric_function_name, numeric_function_takes, register_numeric_operator_functions,
-    NUMERIC_AVG, NUMERIC_SUM,
-};
+pub(crate) use numeric_operators::{register_numeric_operator_functions, NUMERIC_AVG, NUMERIC_SUM};
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};

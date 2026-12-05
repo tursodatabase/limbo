@@ -1916,6 +1916,9 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
 /// neither an aggregate nor a window function. The lookup order is core's:
 /// the dialect's functions, then the registered ones.
 fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
+    if crate::pg_type::is_math_function(name) {
+        return true;
+    }
     match PostgresDialect.resolve_function(name, 0) {
         Ok(Some(Func::Agg(_) | Func::Window(_))) => false,
         Ok(Some(_)) => true,

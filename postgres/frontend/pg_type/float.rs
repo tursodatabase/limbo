@@ -359,6 +359,11 @@ fn parse_hex_float(text: &str, precision: Precision) -> std::result::Result<f64,
     })
 }
 
+/// The float8 that `text` reads as, with the INPUT of float8.
+pub(crate) fn float8_from_text(text: &str) -> Result<f64> {
+    parse_float_text(text, Precision::Double)
+}
+
 /// Converts a number to the target float width before representing it as
 /// f64. Going through f64 first would round some integers twice for float4.
 pub(crate) fn convert_float(number: Numeric, single: bool) -> Result<f64> {

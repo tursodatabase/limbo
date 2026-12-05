@@ -1,0 +1,86 @@
+# quote_literal and quote_nullable.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test quote-literal-quotes-text {
+    SELECT '<' || quote_literal('abc') || '>', '<' || quote_literal('a''b') || '>', '<' || quote_literal('') || '>', '<' || quote_literal('a\\b') || '>', '<' || quote_literal(E'a\\\\b''c') || '>', '<' || quote_literal('é') || '>';
+}
+expect {
+    <'abc'>|<'a''b'>|<''>|<E'a\\\\b'>|<E'a\\\\b''c'>|<'é'>
+}
+
+test quote-literal-of-char-types {
+    SELECT '<' || quote_literal('a  '::char(5)) || '>', '<' || quote_literal('a  '::varchar) || '>', '<' || quote_literal('a'::name) || '>';
+}
+expect {
+    <'a'>|<'a  '>|<'a'>
+}
+
+test quote-literal-writes-other-types-as-text {
+    SELECT '<' || quote_literal(42) || '>', '<' || quote_literal(1.5) || '>', '<' || quote_literal(true) || '>', '<' || quote_literal(false) || '>', '<' || quote_literal('2020-01-02'::date) || '>', '<' || quote_literal('\\x61'::bytea) || '>', '<' || quote_literal(1.5::float8) || '>', '<' || quote_literal(7::bigint) || '>';
+}
+expect {
+    <'42'>|<'1.5'>|<'true'>|<'false'>|<'2020-01-02'>|<E'\\\\x61'>|<'1.5'>|<'7'>
+}
+
+test quote-literal-of-null-is-null {
+    SELECT (quote_literal(NULL)) IS NULL, (quote_literal(NULL::int)) IS NULL, (quote_literal(NULL::text)) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test quote-nullable-quotes-text-and-writes-null {
+    SELECT '<' || quote_nullable('abc') || '>', '<' || quote_nullable('a''b') || '>', '<' || quote_nullable(NULL) || '>', '<' || quote_nullable(NULL::text) || '>', '<' || quote_nullable(NULL::int) || '>', '<' || quote_nullable('') || '>', '<' || quote_nullable('a\\b') || '>';
+}
+expect {
+    <'abc'>|<'a''b'>|<NULL>|<NULL>|<NULL>|<''>|<E'a\\\\b'>
+}
+
+test quote-nullable-writes-other-types-as-text {
+    SELECT '<' || quote_nullable(42) || '>', '<' || quote_nullable(true) || '>', '<' || quote_nullable(1.5) || '>', '<' || quote_nullable('a  '::char(4)) || '>';
+}
+expect {
+    <'42'>|<'true'>|<'1.5'>|<'a'>
+}
+
+@compat-gap "function:quote_literal"
+test quote-literal-of-an-array {
+    SELECT quote_literal(ARRAY[1,2]);
+}
+expect {
+    '\{1,2\}'
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function quote_literal\\(integer\\[\\]\\) is not supported
+}
+
+@compat-gap "function:quote_nullable"
+test quote-nullable-of-an-array {
+    SELECT quote_nullable(ARRAY['a b','c']);
+}
+expect {
+    '\{"a b",c\}'
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function quote_nullable\\(text\\[\\]\\) is not supported
+}
+
+test quote-literal-with-two-arguments-does-not-exist {
+    SELECT quote_literal('a', 'b');
+}
+@sqlstate 42883
+expect error {
+    function quote_literal\\(unknown, unknown\\) does not exist
+}
+
+test quote-nullable-with-no-argument-does-not-exist {
+    SELECT quote_nullable();
+}
+@sqlstate 42883
+expect error {
+    function quote_nullable\\(\\) does not exist
+}

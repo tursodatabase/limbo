@@ -797,15 +797,11 @@ expect {
 }
 
 # B-94: lower/upper non-ASCII
-@compat-gap "function:upper"
 test lower-upper-non-ascii {
     SELECT upper('äb'), lower('ÄB');
 }
 expect {
     ÄB|äb
-}
-expect @tursopg {
-    äB|Äb
 }
 
 # B-95: string comparison order
@@ -1088,7 +1084,6 @@ expect @tursopg raw {
  12
 }
 
-@compat-gap "function:to_char"
 test to-char-jsonb-column {
     CREATE TABLE to_char_documents (doc jsonb);
     INSERT INTO to_char_documents VALUES ('12');
@@ -1097,9 +1092,6 @@ test to-char-jsonb-column {
 @sqlstate 42883
 expect error {
     function to_char\(jsonb, unknown\) does not exist
-}
-expect @tursopg raw {
- 12
 }
 
 # to_timestamp(double precision)

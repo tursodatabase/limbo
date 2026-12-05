@@ -1,0 +1,261 @@
+# length, char_length, character_length, octet_length and bit_length count characters, bytes and bits.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test length-counts-characters {
+    SELECT length('abc'), length('héllo'), length('日本語'), length('😀x'), length('');
+}
+expect {
+    3|5|3|2|0
+}
+
+test length-of-a-char-ignores-the-spaces-at-the-end {
+    SELECT length('ab'::char(5)), length('  '::char(4)), length(' a'::char(3)), length('é'::char(3));
+}
+expect {
+    2|0|2|1
+}
+
+test length-of-varchar-and-name-counts-characters {
+    SELECT length('ab  '::varchar), length('ab  '::varchar(6)), length('héllo'::name);
+}
+expect {
+    4|4|5
+}
+
+test length-of-null-is-null {
+    SELECT length(NULL) IS NULL, length(NULL::text) IS NULL, length(NULL::char(3)) IS NULL, length(NULL::bytea) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test length-of-bytea {
+    SELECT length('\\x00ff'::bytea), length(''::bytea);
+}
+expect {
+    2|0
+}
+
+test length-of-an-integer-does-not-exist {
+    SELECT length(1);
+}
+@sqlstate 42883
+expect error {
+    function length\\(integer\\) does not exist
+}
+
+test length-of-a-date-does-not-exist {
+    SELECT length('2020-01-01'::date);
+}
+@sqlstate 42883
+expect error {
+    function length\\(date\\) does not exist
+}
+
+test char_length-counts-characters {
+    SELECT char_length('abc'), char_length('héllo'), char_length('日本語'), char_length('😀x'), char_length('');
+}
+expect {
+    3|5|3|2|0
+}
+
+test char_length-of-a-char-ignores-the-spaces-at-the-end {
+    SELECT char_length('ab'::char(5)), char_length('  '::char(4)), char_length(' a'::char(3)), char_length('é'::char(3));
+}
+expect {
+    2|0|2|1
+}
+
+test char_length-of-varchar-and-name-counts-characters {
+    SELECT char_length('ab  '::varchar), char_length('ab  '::varchar(6)), char_length('héllo'::name);
+}
+expect {
+    4|4|5
+}
+
+test char_length-of-null-is-null {
+    SELECT char_length(NULL) IS NULL, char_length(NULL::text) IS NULL, char_length(NULL::char(3)) IS NULL, char_length(NULL::bytea) IS NULL;
+}
+@sqlstate 42883
+expect error {
+    function char_length\\(bytea\\) does not exist
+}
+
+test char_length-of-bytea {
+    SELECT char_length('\\x00ff'::bytea), char_length(''::bytea);
+}
+@sqlstate 42883
+expect error {
+    function char_length\\(bytea\\) does not exist
+}
+
+test char_length-of-an-integer-does-not-exist {
+    SELECT char_length(1);
+}
+@sqlstate 42883
+expect error {
+    function char_length\\(integer\\) does not exist
+}
+
+test char_length-of-a-date-does-not-exist {
+    SELECT char_length('2020-01-01'::date);
+}
+@sqlstate 42883
+expect error {
+    function char_length\\(date\\) does not exist
+}
+
+test char_length-with-two-arguments-does-not-exist {
+    SELECT char_length('a', 'b');
+}
+@sqlstate 42883
+expect error {
+    function char_length\\(unknown, unknown\\) does not exist
+}
+
+test character_length-counts-characters {
+    SELECT character_length('abc'), character_length('héllo'), character_length('日本語'), character_length('😀x'), character_length('');
+}
+expect {
+    3|5|3|2|0
+}
+
+test character_length-of-a-char-ignores-the-spaces-at-the-end {
+    SELECT character_length('ab'::char(5)), character_length('  '::char(4)), character_length(' a'::char(3)), character_length('é'::char(3));
+}
+expect {
+    2|0|2|1
+}
+
+test character_length-of-varchar-and-name-counts-characters {
+    SELECT character_length('ab  '::varchar), character_length('ab  '::varchar(6)), character_length('héllo'::name);
+}
+expect {
+    4|4|5
+}
+
+test character_length-of-null-is-null {
+    SELECT character_length(NULL) IS NULL, character_length(NULL::text) IS NULL, character_length(NULL::char(3)) IS NULL, character_length(NULL::bytea) IS NULL;
+}
+@sqlstate 42883
+expect error {
+    function character_length\\(bytea\\) does not exist
+}
+
+test character_length-of-bytea {
+    SELECT character_length('\\x00ff'::bytea), character_length(''::bytea);
+}
+@sqlstate 42883
+expect error {
+    function character_length\\(bytea\\) does not exist
+}
+
+test character_length-of-an-integer-does-not-exist {
+    SELECT character_length(1);
+}
+@sqlstate 42883
+expect error {
+    function character_length\\(integer\\) does not exist
+}
+
+test character_length-of-a-date-does-not-exist {
+    SELECT character_length('2020-01-01'::date);
+}
+@sqlstate 42883
+expect error {
+    function character_length\\(date\\) does not exist
+}
+
+test character_length-with-two-arguments-does-not-exist {
+    SELECT character_length('a', 'b');
+}
+@sqlstate 42883
+expect error {
+    function character_length\\(unknown, unknown\\) does not exist
+}
+
+@compat-gap "function:length"
+test length-of-bytea-with-an-encoding {
+    SELECT length('abc'::bytea, 'UTF8');
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function length\\(bytea, unknown\\) is not supported
+}
+
+test octet-length-counts-bytes {
+    SELECT octet_length('abc'), octet_length('héllo'), octet_length('日本語'), octet_length('😀'), octet_length('');
+}
+expect {
+    3|6|9|4|0
+}
+
+test octet-length-of-char-counts-the-spaces {
+    SELECT octet_length('ab'::char(5)), octet_length('é'::char(3));
+}
+expect {
+    5|4
+}
+
+test octet-length-of-bytea-counts-bytes {
+    SELECT octet_length('\\x00ff00'::bytea), octet_length(''::bytea);
+}
+expect {
+    3|0
+}
+
+test octet-length-of-null-is-null {
+    SELECT octet_length(NULL) IS NULL, octet_length(NULL::bytea) IS NULL;
+}
+expect {
+    t|t
+}
+
+test octet-length-of-a-float-does-not-exist {
+    SELECT octet_length(1.5::float8);
+}
+@sqlstate 42883
+expect error {
+    function octet_length\\(double precision\\) does not exist
+}
+
+test bit-length-counts-bits {
+    SELECT bit_length('abc'), bit_length('é'), bit_length(''), bit_length('\\x00ff'::bytea), bit_length(''::bytea);
+}
+expect {
+    24|16|0|16|0
+}
+
+test bit-length-of-char-counts-the-spaces {
+    SELECT bit_length('ab'::char(4));
+}
+expect {
+    16
+}
+
+test bit-length-of-null-is-null {
+    SELECT bit_length(NULL) IS NULL;
+}
+expect {
+    t
+}
+
+test bit-length-of-an-integer-does-not-exist {
+    SELECT bit_length(5);
+}
+@sqlstate 42883
+expect error {
+    function bit_length\\(integer\\) does not exist
+}
+
+test lengths-of-function-results {
+    SELECT length('ab' || 'cd'), octet_length('ab'::bytea || 'c'::bytea), length(length('abcde')::text);
+}
+expect {
+    4|3|1
+}

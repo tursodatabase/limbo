@@ -1,0 +1,181 @@
+# ascii, chr and unistr.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test ascii-is-the-code-point-of-the-first-character {
+    SELECT ascii('A'), ascii('é'), ascii('😀x'), ascii(''), ascii('abc'), ascii('日');
+}
+expect {
+    65|233|128512|0|97|26085
+}
+
+test ascii-of-null-is-null {
+    SELECT ascii(NULL) IS NULL;
+}
+expect {
+    t
+}
+
+test chr-builds-a-character-from-a-code-point {
+    SELECT '<' || chr(65) || '>', '<' || chr(233) || '>', '<' || chr(8364) || '>', '<' || chr(128512) || '>', '<' || chr(1114111) = U&'\\+10FFFF' || '>', '<' || chr(127) || '>';
+}
+expect {
+    <A>|<é>|<€>|<😀>|f|<>
+}
+
+test chr-of-null-is-null {
+    SELECT (chr(NULL)) IS NULL;
+}
+expect {
+    t
+}
+
+test chr-of-a-negative-number-fails {
+    SELECT chr(-1);
+}
+@sqlstate 22023
+expect error {
+    character number must be positive
+}
+
+test chr-of-zero-fails {
+    SELECT chr(0);
+}
+@sqlstate 54000
+expect error {
+    null character not permitted
+}
+
+test chr-of-a-large-number-fails {
+    SELECT chr(1114112);
+}
+@sqlstate 54000
+expect error {
+    requested character too large for encoding: 1114112
+}
+
+test chr-of-a-surrogate-fails {
+    SELECT chr(55296);
+}
+@sqlstate 54000
+expect error {
+    requested character not valid for encoding: 55296
+}
+
+test chr-of-the-last-surrogate-fails {
+    SELECT chr(57343);
+}
+@sqlstate 54000
+expect error {
+    requested character not valid for encoding: 57343
+}
+
+test chr-of-a-bigint-does-not-exist {
+    SELECT chr(65::bigint);
+}
+@sqlstate 42883
+expect error {
+    function chr\\(bigint\\) does not exist
+}
+
+test ascii-of-bytea-does-not-exist {
+    SELECT ascii('a'::bytea);
+}
+@sqlstate 42883
+expect error {
+    function ascii\\(bytea\\) does not exist
+}
+
+test unistr-reads-the-four-escape-forms {
+    SELECT '<' || unistr('a\\0041b') || '>', '<' || unistr('\\u00e9') || '>', '<' || unistr('\\+0000E9') || '>', '<' || unistr('\\U000000e9') || '>', '<' || unistr('\\\\') || '>', '<' || unistr('plain é') || '>', '<' || unistr('') || '>';
+}
+expect {
+    <aAb>|<é>|<é>|<é>|<\\>|<plain é>|<>
+}
+
+test unistr-joins-surrogate-pairs {
+    SELECT '<' || unistr('\\D83D\\DE00') || '>', '<' || unistr('\\uD83D\\uDE00x') || '>', '<' || unistr('\\+01F600') || '>';
+}
+expect {
+    <😀>|<😀x>|<😀>
+}
+
+test unistr-of-null-is-null {
+    SELECT (unistr(NULL)) IS NULL;
+}
+expect {
+    t
+}
+
+test unistr-of-a-lone-backslash-fails {
+    SELECT unistr('\\');
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode escape
+}
+
+test unistr-of-a-short-escape-fails {
+    SELECT unistr('\\00');
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode escape
+}
+
+test unistr-of-an-unknown-escape-fails {
+    SELECT unistr('\\x0041');
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode escape
+}
+
+test unistr-of-code-point-zero-fails {
+    SELECT unistr('\\0000');
+}
+@sqlstate 22023
+expect error {
+    invalid Unicode code point: 0000
+}
+
+test unistr-of-a-code-point-over-the-limit-fails {
+    SELECT unistr('\\+110000');
+}
+@sqlstate 22023
+expect error {
+    invalid Unicode code point: 110000
+}
+
+test unistr-of-a-high-surrogate-alone-fails {
+    SELECT unistr('\\D83D');
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode surrogate pair
+}
+
+test unistr-of-a-high-surrogate-and-a-character-fails {
+    SELECT unistr('\\D83Dx');
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode surrogate pair
+}
+
+test unistr-of-a-low-surrogate-alone-fails {
+    SELECT unistr('\\DE00');
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode surrogate pair
+}
+
+test unistr-of-a-high-surrogate-and-another-escape-fails {
+    SELECT unistr('\\D83D\\0041');
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode surrogate pair
+}

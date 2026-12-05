@@ -1,0 +1,610 @@
+# The trigonometric functions of float8 in degrees, which give exact values at the special angles.
+
+@database :memory:
+
+test sind-1 {
+    SELECT sind('0'::float8);
+    SELECT sind('-0'::float8);
+    SELECT sind('30'::float8);
+    SELECT sind('45'::float8);
+    SELECT sind('60'::float8);
+    SELECT sind('90'::float8);
+    SELECT sind('120'::float8);
+    SELECT sind('135'::float8);
+    SELECT sind('150'::float8);
+    SELECT sind('180'::float8);
+    SELECT sind('210'::float8);
+    SELECT sind('225'::float8);
+    SELECT sind('240'::float8);
+    SELECT sind('270'::float8);
+    SELECT sind('300'::float8);
+    SELECT sind('315'::float8);
+    SELECT sind('330'::float8);
+    SELECT sind('360'::float8);
+    SELECT sind('-30'::float8);
+    SELECT sind('-45'::float8);
+    SELECT sind('-90'::float8);
+    SELECT sind('-180'::float8);
+    SELECT sind('-270'::float8);
+    SELECT sind('-360'::float8);
+    SELECT sind('720'::float8);
+    SELECT sind('450'::float8);
+    SELECT (sind('1e10'::float8))::numeric;
+    SELECT (sind('1e300'::float8))::numeric;
+    SELECT sind('NaN'::float8);
+    SELECT (sind('0.5'::float8))::numeric;
+}
+expect {
+    0
+    -0
+    0.5
+    0.7071067811865475
+    0.8660254037844387
+    1
+    0.8660254037844387
+    0.7071067811865475
+    0.5
+    0
+    -0.5
+    -0.7071067811865475
+    -0.8660254037844387
+    -1
+    -0.8660254037844387
+    -0.7071067811865475
+    -0.5
+    0
+    -0.5
+    -0.7071067811865475
+    -1
+    -0
+    1
+    -0
+    0
+    1
+    -0.984807753012208
+    0
+    NaN
+    0.00872653549837394
+}
+
+test sind-2 {
+    SELECT (sind('89.99999999999999'::float8))::numeric;
+    SELECT (sind('1e-10'::float8))::numeric;
+    SELECT (sind('0.1'::float8))::numeric;
+    SELECT (sind('36000.5'::float8))::numeric;
+    SELECT (sind('-279.32066086039845'::float8))::numeric;
+    SELECT (sind('-8.551274266649145e228'::float8))::numeric;
+    SELECT (sind('1.6557601180671018'::float8))::numeric;
+}
+expect {
+    1
+    0.00000000000174532925199433
+    0.00174532836589831
+    0.00872653549837394
+    0.986797377902074
+    -0.898794046299167
+    0.0288944435639701
+}
+
+test cosd-1 {
+    SELECT cosd('0'::float8);
+    SELECT cosd('-0'::float8);
+    SELECT cosd('30'::float8);
+    SELECT cosd('45'::float8);
+    SELECT cosd('60'::float8);
+    SELECT cosd('90'::float8);
+    SELECT cosd('120'::float8);
+    SELECT cosd('135'::float8);
+    SELECT cosd('150'::float8);
+    SELECT cosd('180'::float8);
+    SELECT cosd('210'::float8);
+    SELECT cosd('225'::float8);
+    SELECT cosd('240'::float8);
+    SELECT cosd('270'::float8);
+    SELECT cosd('300'::float8);
+    SELECT cosd('315'::float8);
+    SELECT cosd('330'::float8);
+    SELECT cosd('360'::float8);
+    SELECT cosd('-30'::float8);
+    SELECT cosd('-45'::float8);
+    SELECT cosd('-90'::float8);
+    SELECT cosd('-180'::float8);
+    SELECT cosd('-270'::float8);
+    SELECT cosd('-360'::float8);
+    SELECT cosd('720'::float8);
+    SELECT cosd('450'::float8);
+    SELECT (cosd('1e10'::float8))::numeric;
+    SELECT (cosd('1e300'::float8))::numeric;
+    SELECT cosd('NaN'::float8);
+    SELECT (cosd('0.5'::float8))::numeric;
+}
+expect {
+    1
+    1
+    0.8660254037844387
+    0.7071067811865475
+    0.5
+    0
+    -0.5
+    -0.7071067811865475
+    -0.8660254037844387
+    -1
+    -0.8660254037844387
+    -0.7071067811865475
+    -0.5
+    0
+    0.5
+    0.7071067811865475
+    0.8660254037844387
+    1
+    0.8660254037844387
+    0.7071067811865475
+    0
+    -1
+    0
+    1
+    1
+    0
+    0.17364817766693
+    1
+    NaN
+    0.999961923064171
+}
+
+test cosd-2 {
+    SELECT (cosd('89.99999999999999'::float8))::numeric;
+    SELECT (cosd('1e-10'::float8))::numeric;
+    SELECT (cosd('0.1'::float8))::numeric;
+    SELECT (cosd('36000.5'::float8))::numeric;
+    SELECT (cosd('-0.03749565844198488'::float8))::numeric;
+    SELECT (cosd('-344.11566114030484'::float8))::numeric;
+    SELECT (cosd('-1.5096162171497198'::float8))::numeric;
+}
+expect {
+    0.000000000000000248026204302836
+    1
+    0.999998476913288
+    0.999961923064171
+    0.999999785865476
+    0.961816157212294
+    0.99965291749719
+}
+
+test tand-1 {
+    SELECT tand('0'::float8);
+    SELECT tand('-0'::float8);
+    SELECT tand('30'::float8);
+    SELECT tand('45'::float8);
+    SELECT tand('60'::float8);
+    SELECT tand('90'::float8);
+    SELECT tand('120'::float8);
+    SELECT tand('135'::float8);
+    SELECT tand('150'::float8);
+    SELECT tand('180'::float8);
+    SELECT tand('210'::float8);
+    SELECT tand('225'::float8);
+    SELECT tand('240'::float8);
+    SELECT tand('270'::float8);
+    SELECT tand('300'::float8);
+    SELECT tand('315'::float8);
+    SELECT tand('330'::float8);
+    SELECT tand('360'::float8);
+    SELECT tand('-30'::float8);
+    SELECT tand('-45'::float8);
+    SELECT tand('-90'::float8);
+    SELECT tand('-180'::float8);
+    SELECT tand('-270'::float8);
+    SELECT tand('-360'::float8);
+    SELECT tand('720'::float8);
+    SELECT tand('450'::float8);
+    SELECT (tand('1e10'::float8))::numeric;
+    SELECT (tand('1e300'::float8))::numeric;
+    SELECT tand('NaN'::float8);
+    SELECT (tand('0.5'::float8))::numeric;
+}
+expect {
+    0
+    0
+    0.5773502691896257
+    1
+    1.7320508075688774
+    Infinity
+    -1.7320508075688774
+    -1
+    -0.5773502691896257
+    0
+    0.5773502691896257
+    1
+    1.7320508075688774
+    -Infinity
+    -1.7320508075688774
+    -1
+    -0.5773502691896257
+    0
+    -0.5773502691896257
+    -1
+    -Infinity
+    0
+    Infinity
+    0
+    0
+    Infinity
+    -5.67128181961771
+    0
+    NaN
+    0.00872686779075879
+}
+
+test tand-2 {
+    SELECT (tand('89.99999999999999'::float8))::numeric;
+    SELECT (tand('1e-10'::float8))::numeric;
+    SELECT (tand('0.1'::float8))::numeric;
+    SELECT (tand('36000.5'::float8))::numeric;
+    SELECT (tand('-0.9474497007074875'::float8))::numeric;
+    SELECT (tand('1.659938089208147e-257'::float8))::numeric;
+    SELECT (tand('-82.65562027937585'::float8))::numeric;
+}
+expect {
+    4031832051015930
+    0.00000000000174532925199433
+    0.0017453310241888
+    0.00872686779075879
+    -0.0165376241685859
+    0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000289713850359455
+    -7.7585347841133
+}
+
+test cotd-1 {
+    SELECT cotd('0'::float8);
+    SELECT cotd('-0'::float8);
+    SELECT cotd('30'::float8);
+    SELECT cotd('45'::float8);
+    SELECT cotd('60'::float8);
+    SELECT cotd('90'::float8);
+    SELECT cotd('120'::float8);
+    SELECT cotd('135'::float8);
+    SELECT cotd('150'::float8);
+    SELECT cotd('180'::float8);
+    SELECT cotd('210'::float8);
+    SELECT cotd('225'::float8);
+    SELECT cotd('240'::float8);
+    SELECT cotd('270'::float8);
+    SELECT cotd('300'::float8);
+    SELECT cotd('315'::float8);
+    SELECT cotd('330'::float8);
+    SELECT cotd('360'::float8);
+    SELECT cotd('-30'::float8);
+    SELECT cotd('-45'::float8);
+    SELECT cotd('-90'::float8);
+    SELECT cotd('-180'::float8);
+    SELECT cotd('-270'::float8);
+    SELECT cotd('-360'::float8);
+    SELECT cotd('720'::float8);
+    SELECT cotd('450'::float8);
+    SELECT (cotd('1e10'::float8))::numeric;
+    SELECT (cotd('1e300'::float8))::numeric;
+    SELECT cotd('NaN'::float8);
+    SELECT (cotd('0.5'::float8))::numeric;
+}
+expect {
+    Infinity
+    -Infinity
+    1.7320508075688774
+    1
+    0.5773502691896257
+    0
+    -0.5773502691896257
+    -1
+    -1.7320508075688774
+    -Infinity
+    1.7320508075688774
+    1
+    0.5773502691896257
+    0
+    -0.5773502691896257
+    -1
+    -1.7320508075688774
+    Infinity
+    -1.7320508075688774
+    -1
+    0
+    Infinity
+    0
+    -Infinity
+    Infinity
+    0
+    -0.176326980708465
+    Infinity
+    NaN
+    114.58865012931
+}
+
+test cotd-2 {
+    SELECT (cotd('89.99999999999999'::float8))::numeric;
+    SELECT (cotd('1e-10'::float8))::numeric;
+    SELECT (cotd('0.1'::float8))::numeric;
+    SELECT (cotd('36000.5'::float8))::numeric;
+    SELECT (cotd('-0.5566648979370926'::float8))::numeric;
+    SELECT (cotd('-1.6172191285706958'::float8))::numeric;
+    SELECT (cotd('56.730951717387484'::float8))::numeric;
+}
+expect {
+    0.000000000000000248026204302836
+    572957795130.823
+    572.957213354288
+    114.58865012931
+    -102.923638493611
+    -35.4191722852022
+    0.656104193564857
+}
+
+test asind {
+    SELECT asind('0'::float8);
+    SELECT asind('-0'::float8);
+    SELECT asind('0.5'::float8);
+    SELECT asind('-0.5'::float8);
+    SELECT asind('1'::float8);
+    SELECT asind('-1'::float8);
+    SELECT (asind('0.25'::float8))::numeric;
+    SELECT (asind('0.75'::float8))::numeric;
+    SELECT asind('NaN'::float8);
+    SELECT (asind('1e-10'::float8))::numeric;
+    SELECT (asind('0.3'::float8))::numeric;
+}
+expect {
+    0
+    -0
+    30
+    -30
+    90
+    -90
+    14.4775121859299
+    48.5903778907291
+    NaN
+    0.00000000572957795130823
+    17.4576031237221
+}
+
+test acosd {
+    SELECT acosd('0'::float8);
+    SELECT acosd('-0'::float8);
+    SELECT acosd('0.5'::float8);
+    SELECT acosd('-0.5'::float8);
+    SELECT acosd('1'::float8);
+    SELECT acosd('-1'::float8);
+    SELECT (acosd('0.25'::float8))::numeric;
+    SELECT (acosd('0.75'::float8))::numeric;
+    SELECT acosd('NaN'::float8);
+    SELECT (acosd('1e-10'::float8))::numeric;
+    SELECT (acosd('0.3'::float8))::numeric;
+}
+expect {
+    90
+    90
+    60
+    120
+    0
+    180
+    75.5224878140701
+    41.4096221092709
+    NaN
+    89.9999999942704
+    72.5423968762779
+}
+
+test atand {
+    SELECT atand('0'::float8);
+    SELECT atand('-0'::float8);
+    SELECT (atand('0.5'::float8))::numeric;
+    SELECT (atand('-0.5'::float8))::numeric;
+    SELECT atand('1'::float8);
+    SELECT atand('-1'::float8);
+    SELECT (atand('0.25'::float8))::numeric;
+    SELECT (atand('0.75'::float8))::numeric;
+    SELECT atand('NaN'::float8);
+    SELECT atand('Infinity'::float8);
+    SELECT (atand('2'::float8))::numeric;
+    SELECT (atand('-1.0000000000000002'::float8))::numeric;
+    SELECT (atand('1e-10'::float8))::numeric;
+    SELECT (atand('0.3'::float8))::numeric;
+    SELECT (atand('10'::float8))::numeric;
+    SELECT atand('-Infinity'::float8);
+    SELECT (atand('1e300'::float8))::numeric;
+}
+expect {
+    0
+    -0
+    26.565051177078
+    -26.565051177078
+    45
+    -45
+    14.0362434679265
+    36.869897645844
+    NaN
+    90
+    63.434948822922
+    -45
+    0.00000000572957795130823
+    16.6992442339936
+    84.2894068625004
+    -90
+    90
+}
+
+test atan2d-1 {
+    SELECT (atan2d('0'::float8, '0'::float8))::numeric;
+    SELECT (atan2d('0'::float8, '-1'::float8))::numeric;
+    SELECT (atan2d('0'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2d('0'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2d('0'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2d('0'::float8, '-0'::float8))::numeric;
+    SELECT (atan2d('1'::float8, '0'::float8))::numeric;
+    SELECT (atan2d('1'::float8, '-1'::float8))::numeric;
+    SELECT (atan2d('1'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2d('1'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2d('1'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2d('1'::float8, '-0'::float8))::numeric;
+    SELECT (atan2d('-1'::float8, '0'::float8))::numeric;
+    SELECT (atan2d('-1'::float8, '-1'::float8))::numeric;
+    SELECT (atan2d('-1'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2d('-1'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2d('-1'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2d('-1'::float8, '-0'::float8))::numeric;
+    SELECT (atan2d('Infinity'::float8, '0'::float8))::numeric;
+    SELECT (atan2d('Infinity'::float8, '-1'::float8))::numeric;
+    SELECT (atan2d('Infinity'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2d('Infinity'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2d('Infinity'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2d('Infinity'::float8, '-0'::float8))::numeric;
+    SELECT (atan2d('NaN'::float8, '0'::float8))::numeric;
+    SELECT (atan2d('NaN'::float8, '-1'::float8))::numeric;
+    SELECT (atan2d('NaN'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2d('NaN'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2d('NaN'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2d('NaN'::float8, '-0'::float8))::numeric;
+}
+expect {
+    0
+    180
+    0
+    180
+    NaN
+    180
+    90
+    135
+    0
+    180
+    NaN
+    90
+    -90
+    -135
+    0
+    -180
+    NaN
+    -90
+    90
+    90
+    45
+    135
+    NaN
+    90
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+    NaN
+}
+
+test atan2d-2 {
+    SELECT (atan2d('-0'::float8, '0'::float8))::numeric;
+    SELECT (atan2d('-0'::float8, '-1'::float8))::numeric;
+    SELECT (atan2d('-0'::float8, 'Infinity'::float8))::numeric;
+    SELECT (atan2d('-0'::float8, '-Infinity'::float8))::numeric;
+    SELECT (atan2d('-0'::float8, 'NaN'::float8))::numeric;
+    SELECT (atan2d('-0'::float8, '-0'::float8))::numeric;
+}
+expect {
+    0
+    -180
+    0
+    -180
+    NaN
+    -180
+}
+
+test sind-error-1 {
+    SELECT sind('Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test sind-error-2 {
+    SELECT sind('-Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cosd-error-1 {
+    SELECT cosd('Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cosd-error-2 {
+    SELECT cosd('-Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test tand-error-1 {
+    SELECT tand('Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test tand-error-2 {
+    SELECT tand('-Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cotd-error-1 {
+    SELECT cotd('Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test cotd-error-2 {
+    SELECT cotd('-Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test asind-error-1 {
+    SELECT asind('Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test asind-error-2 {
+    SELECT asind('2'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acosd-error-1 {
+    SELECT acosd('Infinity'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}
+
+test acosd-error-2 {
+    SELECT acosd('2'::float8);
+}
+@sqlstate 22003
+expect error {
+    input is out of range
+}

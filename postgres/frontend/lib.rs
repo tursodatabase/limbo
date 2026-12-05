@@ -29,6 +29,8 @@ mod schema_state;
 mod session;
 mod settings;
 mod statement;
+mod string_choice;
+mod string_functions;
 mod text;
 mod text_functions;
 mod typing;

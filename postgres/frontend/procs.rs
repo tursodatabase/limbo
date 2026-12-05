@@ -1,4 +1,7 @@
-//! The functions of PostgreSQL's `pg_proc` that the frontend has.
+//! The rows of `pg_proc` for the functions that tursopg executes.
+
+use std::sync::LazyLock;
+use turso_pg_catalog::PG_PROC;
 
 /// A row of `pg_proc`. A type is the `oid` of its `pg_type` row.
 pub(crate) struct Proc {
@@ -13,186 +16,278 @@ pub(crate) struct Proc {
     pub cost: f64,
     pub rows: f64,
     pub variadic_type: i64,
-    pub arg_types: &'static [i64],
+    pub arg_types: Vec<i64>,
     pub result: i64,
     pub source: &'static str,
 }
 
-macro_rules! procs {
-    ($((
-        $oid:literal, $name:literal, $kind:literal, $leakproof:literal, $strict:literal,
-        $returns_set:literal, $volatility:literal, $parallel:literal, $cost:literal,
-        $rows:literal, $variadic_type:literal, $arg_types:expr, $result:literal,
-        $source:literal
-    ),)*) => {
-        &[$(Proc {
-            oid: $oid,
-            name: $name,
-            kind: $kind,
-            leakproof: $leakproof,
-            strict: $strict,
-            returns_set: $returns_set,
-            volatility: $volatility,
-            parallel: $parallel,
-            cost: $cost,
-            rows: $rows,
-            variadic_type: $variadic_type,
-            arg_types: $arg_types,
-            result: $result,
-            source: $source,
-        }),*]
-    };
+/// The `oid` of each row of PostgreSQL's `pg_proc` that tursopg executes. A
+/// function has a row here when the frontend implements it, and not when
+/// it only runs through the engine.
+const NATIVE: &[u32] = &[
+    320,  // width_bucket
+    384,  // array_to_string
+    395,  // array_to_string
+    598,  // abbrev
+    599,  // abbrev
+    605,  // set_masklen
+    635,  // set_masklen
+    668,  // bpchar
+    669,  // varchar
+    683,  // network
+    696,  // netmask
+    697,  // masklen
+    698,  // broadcast
+    699,  // host
+    711,  // family
+    720,  // octet_length
+    721,  // get_byte
+    722,  // set_byte
+    723,  // get_bit
+    724,  // set_bit
+    730,  // text
+    749,  // overlay
+    752,  // overlay
+    753,  // trunc
+    849,  // position
+    868,  // strpos
+    870,  // lower
+    871,  // upper
+    872,  // initcap
+    873,  // lpad
+    874,  // rpad
+    875,  // ltrim
+    876,  // rtrim
+    877,  // substr
+    878,  // translate
+    879,  // lpad
+    880,  // rpad
+    881,  // ltrim
+    882,  // rtrim
+    883,  // substr
+    884,  // btrim
+    885,  // btrim
+    927,  // network_sub
+    928,  // network_subeq
+    929,  // network_sup
+    930,  // network_supeq
+    936,  // substring
+    937,  // substring
+    940,  // mod
+    941,  // mod
+    947,  // mod
+    1081, // format_type
+    1194, // log10
+    1282, // quote_ident
+    1283, // quote_literal
+    1285, // quote_literal
+    1289, // quote_nullable
+    1290, // quote_nullable
+    1299, // now
+    1317, // length
+    1318, // length
+    1340, // log
+    1341, // ln
+    1342, // round
+    1343, // trunc
+    1344, // sqrt
+    1345, // cbrt
+    1346, // pow
+    1347, // exp
+    1362, // hostmask
+    1367, // character_length
+    1368, // power
+    1369, // character_length
+    1372, // char_length
+    1374, // octet_length
+    1375, // octet_length
+    1376, // factorial
+    1381, // char_length
+    1387, // pg_get_constraintdef
+    1394, // abs
+    1395, // abs
+    1396, // abs
+    1397, // abs
+    1398, // abs
+    1404, // overlay
+    1405, // overlay
+    1481, // log10
+    1598, // random
+    1600, // asin
+    1601, // acos
+    1602, // atan
+    1603, // atan2
+    1604, // sin
+    1605, // cos
+    1606, // tan
+    1607, // cot
+    1608, // degrees
+    1609, // radians
+    1610, // pi
+    1620, // ascii
+    1621, // chr
+    1622, // repeat
+    1703, // numeric
+    1705, // abs
+    1706, // sign
+    1707, // round
+    1708, // round
+    1709, // trunc
+    1710, // trunc
+    1711, // ceil
+    1712, // floor
+    1715, // cidr
+    1728, // mod
+    1730, // sqrt
+    1732, // exp
+    1734, // ln
+    1736, // log
+    1738, // pow
+    1741, // log
+    1810, // bit_length
+    1811, // bit_length
+    1946, // encode
+    1947, // decode
+    1973, // div
+    2005, // bytealike
+    2006, // byteanlike
+    2010, // length
+    2011, // byteacat
+    2012, // substring
+    2013, // substring
+    2014, // position
+    2015, // btrim
+    2085, // substr
+    2086, // substr
+    2087, // replace
+    2088, // split_part
+    2167, // ceiling
+    2169, // power
+    2170, // width_bucket
+    2308, // ceil
+    2309, // floor
+    2310, // sign
+    2311, // md5
+    2320, // ceiling
+    2321, // md5
+    2462, // sinh
+    2463, // cosh
+    2464, // tanh
+    2465, // asinh
+    2466, // acosh
+    2467, // atanh
+    2508, // pg_get_constraintdef
+    2627, // inetnot
+    2628, // inetand
+    2629, // inetor
+    2630, // inetpl
+    2632, // inetmi_int8
+    2633, // inetmi
+    2731, // asind
+    2732, // acosd
+    2733, // atand
+    2734, // atan2d
+    2735, // sind
+    2736, // cosd
+    2737, // tand
+    2738, // cotd
+    3058, // concat
+    3059, // concat_ws
+    3060, // left
+    3061, // right
+    3062, // reverse
+    3281, // scale
+    3539, // format
+    3540, // format
+    3551, // network_overlap
+    3696, // starts_with
+    3810, // pg_is_in_recovery
+    4063, // inet_merge
+    4071, // inet_same_family
+    4112, // trunc
+    5042, // min_scale
+    5043, // trim_scale
+    5044, // gcd
+    5045, // gcd
+    5046, // lcm
+    5047, // lcm
+    5048, // gcd
+    5049, // lcm
+    6195, // ltrim
+    6196, // rtrim
+    6198, // unistr
+    6367, // bytea
+    6368, // bytea
+    6369, // bytea
+    6370, // int2
+    6371, // int4
+    6372, // int8
+    6382, // reverse
+];
+
+/// The rows of the functions in [NATIVE], as PostgreSQL 18 has them.
+pub(crate) static PROCS: LazyLock<Vec<Proc>> = LazyLock::new(|| {
+    NATIVE
+        .iter()
+        .map(|oid| {
+            let row = PG_PROC
+                .binary_search_by_key(oid, |row| row.oid)
+                .map(|position| &PG_PROC[position])
+                .unwrap_or_else(|_| panic!("pg_proc has no row with oid {oid}"));
+            Proc {
+                oid: i64::from(row.oid),
+                name: row.proname,
+                kind: kind_text(row.prokind),
+                leakproof: row.proleakproof,
+                strict: row.proisstrict,
+                returns_set: row.proretset,
+                volatility: volatility_text(row.provolatile),
+                parallel: parallel_text(row.proparallel),
+                cost: f64::from(row.procost),
+                rows: f64::from(row.prorows),
+                variadic_type: i64::from(row.provariadic),
+                arg_types: row.proargtypes.iter().map(|oid| i64::from(*oid)).collect(),
+                result: i64::from(row.prorettype),
+                source: row.prosrc,
+            }
+        })
+        .collect()
+});
+
+fn kind_text(kind: char) -> &'static str {
+    match kind {
+        'f' => "f",
+        'a' => "a",
+        'w' => "w",
+        'p' => "p",
+        other => unreachable!("prokind {other}"),
+    }
 }
 
-/// The rows as PostgreSQL 18 has them: oid, proname, prokind, proleakproof,
-/// proisstrict, proretset, provolatile, proparallel, procost, prorows,
-/// provariadic, proargtypes and prorettype.
-#[rustfmt::skip]
-pub(crate) const PROCS: &[Proc] = procs![
-    (384, "array_to_string", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[2277, 25, 25], 25, "array_to_text_null"),
-    (395, "array_to_string", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[2277, 25], 25, "array_to_text"),
-    (598, "abbrev", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "inet_abbrev"),
-    (599, "abbrev", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[650], 25, "cidr_abbrev"),
-    (605, "set_masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 23], 869, "inet_set_masklen"),
-    (635, "set_masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[650, 23], 650, "cidr_set_masklen"),
-    (683, "network", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "network_network"),
-    (696, "netmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_netmask"),
-    (668, "bpchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042, 23, 16], 1042, "bpchar"),
-    (669, "varchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1043, 23, 16], 1043, "varchar"),
-    (697, "masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 23, "network_masklen"),
-    (698, "broadcast", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_broadcast"),
-    (699, "host", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_host"),
-    (711, "family", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 23, "network_family"),
-    (730, "text", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_show"),
-    (870, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "lower"),
-    (871, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "upper"),
-    (877, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 23, 23], 25, "text_substr"),
-    (883, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 23], 25, "text_substr_no_len"),
-    (927, "network_sub", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sub"),
-    (928, "network_subeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_subeq"),
-    (929, "network_sup", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sup"),
-    (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
-    (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
-    (1282, "quote_ident", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "quote_ident"),
-    (1299, "now", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[], 1184, "now"),
-    (1317, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 23, "textlen"),
-    (1318, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042], 23, "bpcharlen"),
-    (1362, "hostmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_hostmask"),
-    (1387, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26], 25, "pg_get_constraintdef"),
-    (1394, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "float4abs"),
-    (1395, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "float8abs"),
-    (1396, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "int8abs"),
-    (1397, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23], 23, "int4abs"),
-    (1398, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[21], 21, "int2abs"),
-    (1530, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[601], 701, "lseg_length"),
-    (1531, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[602], 701, "path_length"),
-    (1598, "random", "f", false, true, false, "v", "r", 1.0, 0.0, 0, &[], 701, "drandom"),
-    (1681, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1560], 23, "bitlength"),
-    (1703, "numeric", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700, 23], 1700, "numeric"),
-    (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
-    (1713, "length", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[17, 19], 23, "length_in_encoding"),
-    (1715, "cidr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "inet_to_cidr"),
-    (2005, "bytealike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "bytealike"),
-    (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
-    (2010, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "byteaoctetlen"),
-    (2011, "byteacat", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17, "byteacat"),
-    (2085, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23, 23], 17, "bytea_substr"),
-    (2086, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23], 17, "bytea_substr_no_len"),
-    (2100, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
-    (2101, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 1700, "aggregate_dummy"),
-    (2102, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 1700, "aggregate_dummy"),
-    (2103, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
-    (2104, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 701, "aggregate_dummy"),
-    (2105, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
-    (2107, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
-    (2108, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 20, "aggregate_dummy"),
-    (2109, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 20, "aggregate_dummy"),
-    (2110, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
-    (2111, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
-    (2114, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
-    (2115, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "aggregate_dummy"),
-    (2116, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 23, "aggregate_dummy"),
-    (2117, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 21, "aggregate_dummy"),
-    (2118, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[26], 26, "aggregate_dummy"),
-    (2119, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
-    (2120, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
-    (2122, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082, "aggregate_dummy"),
-    (2126, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114, "aggregate_dummy"),
-    (2127, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184, "aggregate_dummy"),
-    (2129, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "aggregate_dummy"),
-    (2130, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
-    (2131, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "aggregate_dummy"),
-    (2132, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 23, "aggregate_dummy"),
-    (2133, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 21, "aggregate_dummy"),
-    (2134, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[26], 26, "aggregate_dummy"),
-    (2135, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
-    (2136, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
-    (2138, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082, "aggregate_dummy"),
-    (2142, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114, "aggregate_dummy"),
-    (2143, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184, "aggregate_dummy"),
-    (2145, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "aggregate_dummy"),
-    (2146, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
-    (2147, "count", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[2276], 20, "aggregate_dummy"),
-    (2154, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
-    (2155, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 1700, "aggregate_dummy"),
-    (2156, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 1700, "aggregate_dummy"),
-    (2157, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 701, "aggregate_dummy"),
-    (2158, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
-    (2159, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
-    (2508, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 16], 25, "pg_get_constraintdef_ext"),
-    (2627, "inetnot", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "inetnot"),
-    (2628, "inetand", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 869, "inetand"),
-    (2629, "inetor", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 869, "inetor"),
-    (2630, "inetpl", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 20], 869, "inetpl"),
-    (2631, "int8pl_inet", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20, 869], 869, ""),
-    (2632, "inetmi_int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 20], 869, "inetmi_int8"),
-    (2633, "inetmi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 20, "inetmi"),
-    (2803, "count", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[], 20, "aggregate_dummy"),
-    (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
-    (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
-    (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
-    (3538, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25, 25], 25, "aggregate_dummy"),
-    (3539, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_format"),
-    (3540, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[25], 25, "text_format_nv"),
-    (3545, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17, "aggregate_dummy"),
-    (3551, "network_overlap", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_overlap"),
-    (3711, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3614], 23, "tsvector_length"),
-    (3810, "pg_is_in_recovery", "f", false, true, false, "v", "s", 1.0, 0.0, 0, &[], 16, "pg_is_in_recovery"),
-    (3848, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_lower"),
-    (3849, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_upper"),
-    (4063, "inet_merge", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 650, "inet_merge"),
-    (4071, "inet_same_family", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "inet_same_family"),
-    (4235, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[4537], 2283, "multirange_lower"),
-    (4236, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[4537], 2283, "multirange_upper"),
-    (6367, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[21], 17, "int2_bytea"),
-    (6368, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[23], 17, "int4_bytea"),
-    (6369, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[20], 17, "int8_bytea"),
-    (6370, "int2", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 21, "bytea_int2"),
-    (6371, "int4", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "bytea_int4"),
-    (6372, "int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 20, "bytea_int8"),
-    (6395, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
-    (6396, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
-];
+fn volatility_text(volatility: char) -> &'static str {
+    match volatility {
+        'i' => "i",
+        's' => "s",
+        'v' => "v",
+        other => unreachable!("provolatile {other}"),
+    }
+}
 
-/// The `prosrc` of the functions that the frontend implements itself, where
-/// the SQLite function of the same name differs from PostgreSQL's. The
-/// others run the SQLite functions of core.
-const NATIVE_SOURCES: &[&str] = &[
-    "drandom",
-    "text_concat",
-    "text_concat_ws",
-    "text_format",
-    "text_format_nv",
-    "array_to_text",
-    "array_to_text_null",
-];
+fn parallel_text(parallel: char) -> &'static str {
+    match parallel {
+        's' => "s",
+        'r' => "r",
+        'u' => "u",
+        other => unreachable!("proparallel {other}"),
+    }
+}
 
-/// Whether the function `name` has a row in `PROCS` whose implementation is a
-/// native function of the frontend.
+/// Whether the function `name` has a row in `PROCS`. The engine does not run
+/// a function of the SQLite functions of that name.
 pub(crate) fn is_native(name: &str) -> bool {
     PROCS
         .iter()
-        .any(|proc| proc.name.eq_ignore_ascii_case(name) && NATIVE_SOURCES.contains(&proc.source))
+        .any(|proc| proc.name.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -200,24 +295,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_native_source_is_the_source_of_a_row() {
-        for source in NATIVE_SOURCES {
-            assert!(
-                PROCS.iter().any(|proc| proc.source == *source),
-                "no row has the source {source}"
-            );
+    fn every_native_oid_is_a_function_row() {
+        for proc in PROCS.iter() {
+            assert_eq!(proc.kind, "f", "{} is not a function", proc.name);
         }
     }
 
     #[test]
-    fn the_rows_of_a_name_are_all_native_or_none_is() {
-        for proc in PROCS {
-            assert_eq!(
-                is_native(proc.name),
-                NATIVE_SOURCES.contains(&proc.source),
-                "{} has rows that differ",
-                proc.name
-            );
-        }
+    fn the_oids_are_unique_and_sorted() {
+        assert!(NATIVE.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

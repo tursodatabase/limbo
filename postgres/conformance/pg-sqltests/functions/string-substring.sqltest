@@ -1,0 +1,120 @@
+# substr and substring of text and of bytea.
+# The answers are those of PostgreSQL 18 with a UTF8 database.
+
+@database :memory:
+
+test substr-follows-the-sql-rules-for-the-start-and-the-length {
+    SELECT '<' || substr('hello', 2, 3) || '>', '<' || substr('hello', 0, 3) || '>', '<' || substr('hello', -1, 3) || '>', '<' || substr('hello', -2, 3) || '>', '<' || substr('hello', 1, 0) || '>', '<' || substr('hello', 6, 2) || '>', '<' || substr('hello', 5, 10) || '>', '<' || substr('hello', 3) || '>', '<' || substr('hello', -5) || '>';
+}
+expect {
+    <ell>|<he>|<h>|<>|<>|<>|<o>|<llo>|<hello>
+}
+
+test substring-follows-the-sql-rules-for-the-start-and-the-length {
+    SELECT '<' || substring('hello', 2, 3) || '>', '<' || substring('hello', 0, 3) || '>', '<' || substring('hello', -1, 3) || '>', '<' || substring('hello', 3) || '>', '<' || substring('hello' from 2 for 3) || '>', '<' || substring('hello' from 2) || '>', '<' || substring('hello' for 2) || '>';
+}
+expect {
+    <ell>|<he>|<h>|<llo>|<ell>|<ello>|<he>
+}
+
+test substr-counts-characters {
+    SELECT '<' || substr('héé😀', 2, 2) || '>', '<' || substr('日本語', 2) || '>', '<' || substr('😀x', 1, 1) || '>';
+}
+expect {
+    <éé>|<本語>|<😀>
+}
+
+test substr-with-the-largest-integers {
+    SELECT '<' || substr('hello', 2, 2147483647) || '>', '<' || substr('hello', -2147483648, 2147483647) || '>', '<' || substr('hello', 2147483647) || '>', '<' || substr('hello', -2147483648) || '>', '<' || substr('hello', 2147483647, 2147483647) || '>';
+}
+expect {
+    <ello>|<>|<>|<hello>|<>
+}
+
+test substr-of-char-types {
+    SELECT '<' || substr('abcd  '::char(6), 3) || '>', '<' || substr('abcd'::varchar, 2, 2) || '>', '<' || substr('abcd'::name, 2, 1) || '>';
+}
+expect {
+    <cd>|<bc>|<b>
+}
+
+test substr-of-null-is-null {
+    SELECT (substr(NULL, 1)) IS NULL, (substr('a', NULL)) IS NULL, (substr('abc', 1, NULL)) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test substr-with-a-negative-length-fails {
+    SELECT substr('hello', 1, -1);
+}
+@sqlstate 22011
+expect error {
+    negative substring length not allowed
+}
+
+test substring-with-a-negative-length-fails {
+    SELECT substring('hello' from 1 for -2);
+}
+@sqlstate 22011
+expect error {
+    negative substring length not allowed
+}
+
+test substr-of-bytea-counts-bytes {
+    SELECT substr('\\x00010203'::bytea, 2, 2), substr('\\x00010203'::bytea, 0, 2), substr('\\x00010203'::bytea, -1, 2), substr('\\x00010203'::bytea, 3), substr('\\x00010203'::bytea, 9), substring('\\x00010203'::bytea from 2 for 1), substring('\\x00010203'::bytea, 2147483647);
+}
+expect {
+    \\x0102|\\x00|\\x|\\x0203|\\x|\\x01|\\x
+}
+
+test substr-of-bytea-with-a-negative-length-fails {
+    SELECT substr('\\x0102'::bytea, 1, -1);
+}
+@sqlstate 22011
+expect error {
+    negative substring length not allowed
+}
+
+test substr-reads-a-string-literal-start-as-an-integer {
+    SELECT '<' || substr('hello', '2', '3') || '>';
+}
+expect {
+    <ell>
+}
+
+test substr-of-a-bigint-start-does-not-exist {
+    SELECT substr('hello', 2::bigint);
+}
+@sqlstate 42883
+expect error {
+    function substr\\(unknown, bigint\\) does not exist
+}
+
+test substr-of-an-integer-does-not-exist {
+    SELECT substr(12345, 2);
+}
+@sqlstate 42883
+expect error {
+    function substr\\(integer, integer\\) does not exist
+}
+
+test substr-with-one-argument-does-not-exist {
+    SELECT substr('abc');
+}
+@sqlstate 42883
+expect error {
+    function substr\\(unknown\\) does not exist
+}
+
+@compat-gap "function:substring"
+test substring-with-a-regular-expression {
+    SELECT substring('abc' from 'b.');
+}
+expect {
+    bc
+}
+@sqlstate 0A000
+expect @tursopg error {
+    substring\\(\\) with a regular expression or SIMILAR pattern is not supported
+}

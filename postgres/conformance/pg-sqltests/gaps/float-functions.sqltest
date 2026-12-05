@@ -4,19 +4,6 @@
 
 @database :memory:
 
-# Core's round rounds half away from zero. PostgreSQL rounds a float to the
-# nearest even number.
-@compat-gap "function:round"
-test round-of-a-float-rounds-half-to-even {
-    SELECT round(2.5::float8), round(3.5::float8), round(2.5::float4);
-}
-expect {
-    2|4|2
-}
-expect @tursopg {
-    3|4|3
-}
-
 # The result of abs has no registered type, so it is written as a plain REAL.
 test abs-of-an-infinity-is-written-as-postgres-writes-it {
     SELECT abs('-Infinity'::float8);
@@ -45,26 +32,17 @@ expect {
     Infinity
 }
 
-# Core returns NULL for these log domain errors; PostgreSQL fails.
-@compat-gap "function:ln"
 test ln-of-zero-fails {
     SELECT ln(0::float8);
 }
 @sqlstate 2201E
 expect error {}
-expect @tursopg {
 
-}
-
-@compat-gap "function:ln"
 test ln-of-a-negative-number-fails {
     SELECT ln(-1::float8);
 }
 @sqlstate 2201E
 expect error {}
-expect @tursopg {
-
-}
 
 # The engine writes an element of an array by its engine kind, not with the
 # output of its type.
@@ -77,16 +55,11 @@ expect {
     {NaN,Infinity,-Infinity,-0,1.5}|{0.1,1e+06}
 }
 
-# Core returns NaN for the square root of a negative number; PostgreSQL fails.
-@compat-gap "function:sqrt"
 test sqrt-of-a-negative-number-fails {
     SELECT sqrt(-1::float8);
 }
 @sqlstate 2201F
 expect error {}
-expect @tursopg {
-    NaN
-}
 
 # PostgreSQL gives the columns of a UNION their common type, which is a float8
 # for a float4 and a float8.

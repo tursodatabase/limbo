@@ -1951,10 +1951,12 @@ fn emit_notnulls(
                         resolver,
                     )?;
                 } else {
+                    let default_expr =
+                        crate::translate::expr::choose_in_default(default_expr, resolver)?;
                     translate_expr_no_constant_opt(
                         program,
                         None,
-                        default_expr,
+                        &default_expr,
                         column_mapping.register,
                         resolver,
                         NoConstantOptReason::RegisterReuse,
@@ -2288,7 +2290,11 @@ fn bind_insert(
                         Box::new(ast::Expr::Literal(ast::Literal::Null))
                     })
                 })
-                .collect();
+                .map(|default| {
+                    crate::translate::expr::choose_in_default(&default, resolver)
+                        .map(|chosen| Box::new(chosen.into_owned()))
+                })
+                .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
             // Resolve Expr::Default in all VALUES rows before any compilation.
@@ -3079,6 +3085,8 @@ fn translate_column_default(
         return Ok(());
     };
     // FIXME(registered-types): A DEFAULT is translated without the binding pass, so a string literal next to a bytea in it is not read as bytea. The dialect refuses a bare string literal compared with such a value (`check_string_literal_comparison`). A typed expression tree that every context analyzes once replaces this.
+    let default_expr = crate::translate::expr::choose_in_default(default_expr, resolver)?;
+    let default_expr = default_expr.as_ref();
     let has_custom_encode = resolved.as_ref().is_some_and(|r| r.has_encode_or_coerce());
     if has_custom_encode {
         translate_expr_no_constant_opt(

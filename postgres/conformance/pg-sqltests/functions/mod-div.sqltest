@@ -1,0 +1,546 @@
+# mod and div: the answers of PostgreSQL 18 for boundary and random arguments.
+
+@database :memory:
+
+test mod-div-values-1 {
+    SELECT mod('-32768'::int2, '-32768'::int2) , mod('-32767'::int2, '1'::int2) , mod('-256'::int2, '32766'::int2) , mod('-1'::int2, '-2'::int2) , mod('0'::int2, '7'::int2) , mod('2'::int2, '-32767'::int2);
+}
+expect {
+    0|0|-256|-1|0|2
+}
+
+test mod-div-values-2 {
+    SELECT mod('3'::int2, '2'::int2) , mod('7'::int2, '32767'::int2) , mod('32766'::int2, '-1'::int2) , mod('32767'::int2, '100'::int2) , mod('-2147483648'::int4, '18'::int4) , mod('-2147483647'::int4, '3'::int4);
+}
+expect {
+    1|7|0|67|-2|-1
+}
+
+test mod-div-values-3 {
+    SELECT mod('-65536'::int4, '-2'::int4) , mod('-100'::int4, '-65536'::int4) , mod('-100'::int4, '2147483646'::int4) , mod('-7'::int4, '100'::int4) , mod('-3'::int4, '5'::int4) , mod('-2'::int4, '-1'::int4);
+}
+expect {
+    0|-100|-100|-7|-3|0
+}
+
+test mod-div-values-4 {
+    SELECT mod('-1'::int4, '-100'::int4) , mod('-1'::int4, '2147483647'::int4) , mod('0'::int4, '46341'::int4) , mod('1'::int4, '7'::int4) , mod('2'::int4, '1'::int4) , mod('3'::int4, '-7'::int4);
+}
+expect {
+    -1|-1|0|1|0|3
+}
+
+test mod-div-values-5 {
+    SELECT mod('5'::int4, '-2147483648'::int4) , mod('5'::int4, '65535'::int4) , mod('7'::int4, '12'::int4) , mod('12'::int4, '2'::int4) , mod('18'::int4, '-3'::int4) , mod('100'::int4, '-2147483647'::int4);
+}
+expect {
+    5|5|7|0|0|100
+}
+
+test mod-div-values-6 {
+    SELECT mod('100'::int4, '65536'::int4) , mod('46341'::int4, '18'::int4) , mod('65535'::int4, '3'::int4) , mod('65536'::int4, '-2'::int4) , mod('2147483646'::int4, '-65536'::int4) , mod('2147483646'::int4, '2147483646'::int4);
+}
+expect {
+    100|9|0|0|65534|0
+}
+
+test mod-div-values-7 {
+    SELECT mod('2147483647'::int4, '100'::int4) , mod('-9223372036854775808'::int8, '2147483648'::int8) , mod('-9223372036854775807'::int8, '9223372036854775806'::int8) , mod('-2147483649'::int8, '-9223372036854775808'::int8) , mod('-2147483648'::int8, '-4294967296'::int8) , mod('-1'::int8, '-2147483648'::int8);
+}
+expect {
+    47|0|-1|-2147483649|-2147483648|-1
+}
+
+test mod-div-values-8 {
+    SELECT mod('0'::int8, '1'::int8) , mod('1'::int8, '3'::int8) , mod('2'::int8, '4294967296'::int8) , mod('3'::int8, '3037000500'::int8) , mod('6'::int8, '9223372036854775807'::int8) , mod('2147483648'::int8, '-9223372036854775807'::int8);
+}
+expect {
+    0|1|2|3|6|2147483648
+}
+
+test mod-div-values-9 {
+    SELECT mod('3037000500'::int8, '-2147483649'::int8) , mod('9223372036854775806'::int8, '-1'::int8) , mod('9223372036854775807'::int8, '2'::int8) , mod('0'::numeric, '99999999999999999999.999999'::numeric) , mod('-0'::numeric, '0.5'::numeric) , mod('-0'::numeric, '4.5'::numeric);
+}
+expect {
+    889516851|0|1|0.000000|0.0|0.0
+}
+
+test mod-div-values-10 {
+    SELECT mod('0.5'::numeric, '-12345.6789'::numeric) , mod('0.5'::numeric, '-7.9'::numeric) , mod('-0.5'::numeric, '123456789012345678901234567890.123456789012345678901234567890'::numeric) , mod('1.5'::numeric, '12345.6789'::numeric) , mod('1.5'::numeric, '7.9'::numeric) , mod('2.5'::numeric, '1000000000000000000000000000'::numeric);
+}
+expect {
+    0.5000|0.5|-0.500000000000000000000000000000|1.5000|1.5|2.5
+}
+
+test mod-div-values-11 {
+    SELECT mod('-2.5'::numeric, '-1.50'::numeric) , mod('-2.5'::numeric, '10000'::numeric) , mod('0.00'::numeric, '-Infinity'::numeric) , mod('1.50'::numeric, '1.50'::numeric) , mod('1.50'::numeric, '-9999.9999'::numeric) , mod('-1.50'::numeric, 'Infinity'::numeric);
+}
+expect {
+    -1.00|-2.5|0.00|0.00|1.5000|-1.50
+}
+
+test mod-div-values-12 {
+    SELECT mod('12345.6789'::numeric, '-2.5'::numeric) , mod('12345.6789'::numeric, '9999.9999'::numeric) , mod('-12345.6789'::numeric, 'NaN'::numeric) , mod('99999999999999999999.999999'::numeric, '2.5'::numeric) , mod('99999999999999999999.999999'::numeric, '0.0000000000000000000000000001'::numeric) , mod('0.000001'::numeric, '1e-10'::numeric);
+}
+expect {
+    0.6789|2345.6790|NaN|2.499999|0.0000000000000000000000000000|0.0000000000
+}
+
+test mod-div-values-13 {
+    SELECT mod('1e-10'::numeric, '1.5'::numeric) , mod('1e-10'::numeric, '18.0'::numeric) , mod('NaN'::numeric, '12345.6789'::numeric) , mod('NaN'::numeric, '7.9'::numeric) , mod('Infinity'::numeric, '1000000000000000000000000000'::numeric) , mod('-Infinity'::numeric, '-1.50'::numeric);
+}
+expect {
+    0.0000000001|0.0000000001|NaN|NaN|NaN|NaN
+}
+
+test mod-div-values-14 {
+    SELECT mod('-Infinity'::numeric, '10000'::numeric) , mod('1000000000000000000000000000'::numeric, '-Infinity'::numeric) , mod('123456789012345678901234567890.123456789012345678901234567890'::numeric, '1.50'::numeric) , mod('123456789012345678901234567890.123456789012345678901234567890'::numeric, '-9999.9999'::numeric) , mod('4.5'::numeric, 'Infinity'::numeric) , mod('6'::numeric, '-2.5'::numeric);
+}
+expect {
+    NaN|1000000000000000000000000000|0.123456789012345678901234567890|1593.827256789012345678901234567890|4.5|1.0
+}
+
+test mod-div-values-15 {
+    SELECT mod('6'::numeric, '9999.9999'::numeric) , mod('18.0'::numeric, 'NaN'::numeric) , mod('0.0000000000000000000000000001'::numeric, '2.5'::numeric) , mod('0.0000000000000000000000000001'::numeric, '0.0000000000000000000000000001'::numeric) , mod('9999.9999'::numeric, '1e-10'::numeric) , mod('-9999.9999'::numeric, '1.5'::numeric);
+}
+expect {
+    6.0000|NaN|0.0000000000000000000000000001|0.0000000000000000000000000000|0.0000000000|-0.9999
+}
+
+test mod-div-values-16 {
+    SELECT mod('-9999.9999'::numeric, '18.0'::numeric) , mod('10000'::numeric, '0.000001'::numeric) , mod('7.9'::numeric, '-0.5'::numeric) , mod('7.9'::numeric, '6'::numeric) , mod('-7.9'::numeric, '99999999999999999999.999999'::numeric) , mod('3'::int2, '-100'::int4);
+}
+expect {
+    -9.9999|0.000000|0.4|1.9|-7.900000|3
+}
+
+test mod-div-values-17 {
+    SELECT mod('7'::int4, '-32768'::int2) , mod('9223372036854775807'::int8, '2'::int2) , mod('32766'::int2, '-1.50'::numeric) , mod('1e-10'::numeric, '2147483646'::int4) , mod(-2147483648, -1) , div('0'::numeric, '-12345.6789'::numeric);
+}
+expect {
+    7|1|0.00|0.0000000001|0|0
+}
+
+test mod-div-values-18 {
+    SELECT div('0'::numeric, '-7.9'::numeric) , div('-0'::numeric, '123456789012345678901234567890.123456789012345678901234567890'::numeric) , div('0.5'::numeric, '12345.6789'::numeric) , div('0.5'::numeric, '7.9'::numeric) , div('-0.5'::numeric, '1000000000000000000000000000'::numeric) , div('1.5'::numeric, '-1.50'::numeric);
+}
+expect {
+    0|0|0|0|0|-1
+}
+
+test mod-div-values-19 {
+    SELECT div('1.5'::numeric, '10000'::numeric) , div('2.5'::numeric, '-Infinity'::numeric) , div('-2.5'::numeric, '1.50'::numeric) , div('-2.5'::numeric, '-9999.9999'::numeric) , div('0.00'::numeric, 'Infinity'::numeric) , div('1.50'::numeric, '-2.5'::numeric);
+}
+expect {
+    0|0|-1|0|0|0
+}
+
+test mod-div-values-20 {
+    SELECT div('1.50'::numeric, '9999.9999'::numeric) , div('-1.50'::numeric, 'NaN'::numeric) , div('12345.6789'::numeric, '2.5'::numeric) , div('12345.6789'::numeric, '0.0000000000000000000000000001'::numeric) , div('-12345.6789'::numeric, '1e-10'::numeric) , div('99999999999999999999.999999'::numeric, '1.5'::numeric);
+}
+expect {
+    0|NaN|4938|123456789000000000000000000000000|-123456789000000|66666666666666666666
+}
+
+test mod-div-values-21 {
+    SELECT div('99999999999999999999.999999'::numeric, '18.0'::numeric) , div('0.000001'::numeric, '0.000001'::numeric) , div('1e-10'::numeric, '-0.5'::numeric) , div('1e-10'::numeric, '6'::numeric) , div('NaN'::numeric, '-1.50'::numeric) , div('NaN'::numeric, '10000'::numeric);
+}
+expect {
+    5555555555555555555|1|0|0|NaN|NaN
+}
+
+test mod-div-values-22 {
+    SELECT div('Infinity'::numeric, '-Infinity'::numeric) , div('-Infinity'::numeric, '1.50'::numeric) , div('-Infinity'::numeric, '-9999.9999'::numeric) , div('1000000000000000000000000000'::numeric, 'Infinity'::numeric) , div('123456789012345678901234567890.123456789012345678901234567890'::numeric, '-2.5'::numeric) , div('123456789012345678901234567890.123456789012345678901234567890'::numeric, '9999.9999'::numeric);
+}
+expect {
+    NaN|-Infinity|Infinity|0|-49382715604938271560493827156|12345679024691358137037038
+}
+
+test mod-div-values-23 {
+    SELECT div('4.5'::numeric, 'NaN'::numeric) , div('6'::numeric, '2.5'::numeric) , div('6'::numeric, '0.0000000000000000000000000001'::numeric) , div('18.0'::numeric, '1e-10'::numeric) , div('0.0000000000000000000000000001'::numeric, '1.5'::numeric) , div('0.0000000000000000000000000001'::numeric, '18.0'::numeric);
+}
+expect {
+    NaN|2|60000000000000000000000000000|180000000000|0|0
+}
+
+test mod-div-values-24 {
+    SELECT div('9999.9999'::numeric, '0.000001'::numeric) , div('-9999.9999'::numeric, '-0.5'::numeric) , div('-9999.9999'::numeric, '6'::numeric) , div('10000'::numeric, '99999999999999999999.999999'::numeric) , div('7.9'::numeric, '0.5'::numeric) , div('7.9'::numeric, '4.5'::numeric);
+}
+expect {
+    9999999900|19999|-1666|0|15|1
+}
+
+test mod-div-values-25 {
+    SELECT div('-7.9'::numeric, '-12345.6789'::numeric) , div('-7.9'::numeric, '-7.9'::numeric) , div('2147483646'::int4, '-2'::int2) , div('-2'::int4, '2'::int8) , div('-2'::int2, '6'::numeric) , div('-7.9'::numeric, '5'::int4);
+}
+expect {
+    0|1|-1073741823|-1|0|-1
+}
+
+test mod-div-error-1 {
+    SELECT mod('-32768'::int2, '0'::int2);
+}
+@sqlstate 22012
+expect error {
+    ^division\ by\ zero$
+}
+
+test mod-div-error-2 {
+    SELECT mod('-32767'::int2, '0'::int2);
+}
+@sqlstate 22012
+expect error {
+    ^division\ by\ zero$
+}
+
+test mod-div-error-3 {
+    SELECT mod('-256'::int2, '0'::int2);
+}
+@sqlstate 22012
+expect error {
+    ^division\ by\ zero$
+}
+
+test mod-div-error-4 {
+    SELECT mod('3.5'::float8, '-1'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-5 {
+    SELECT mod('0.5'::float8, '-3'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-6 {
+    SELECT mod('1.5'::float8, '0'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-7 {
+    SELECT mod('-2147483647'::int4, '-1.7976931348623157e308'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-8 {
+    SELECT mod('65536'::int4, '-123.456'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-9 {
+    SELECT mod('7'::int4, '4503599627370497.5'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-10 {
+    SELECT mod('-3.4028235e38'::float4, '-3.4028235e38'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(real,\ real\)\ does\ not\ exist$
+}
+
+test mod-div-error-11 {
+    SELECT mod('Infinity'::float4, '0.1'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(real,\ real\)\ does\ not\ exist$
+}
+
+test mod-div-error-12 {
+    SELECT mod('3.5'::float4, '-0.5'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(real,\ real\)\ does\ not\ exist$
+}
+
+test mod-div-error-13 {
+    SELECT mod('0.49999999999999994'::float8, '18.0'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test mod-div-error-14 {
+    SELECT mod('-1.5'::float8, '-0.5'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test mod-div-error-15 {
+    SELECT mod('0.1'::float8, '0.000001'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test mod-div-error-16 {
+    SELECT mod('4.5'::numeric, '1e16'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-17 {
+    SELECT mod('1.50'::numeric, '-2.5'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-18 {
+    SELECT mod('-Infinity'::numeric, '1e15'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-19 {
+    SELECT mod(NULL, NULL);
+}
+@sqlstate 42725
+expect error {
+    ^function\ mod\(unknown,\ unknown\)\ is\ not\ unique$
+}
+
+test mod-div-error-20 {
+    SELECT mod('4', '6');
+}
+@sqlstate 42725
+expect error {
+    ^function\ mod\(unknown,\ unknown\)\ is\ not\ unique$
+}
+
+test mod-div-error-21 {
+    SELECT mod(4, 6, 8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(integer,\ integer,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-22 {
+    SELECT mod(4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-23 {
+    SELECT mod('a'::text, 1);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(text,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-24 {
+    SELECT mod(1::int2, 2::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ mod\(smallint,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-25 {
+    SELECT div('0'::numeric, '0'::numeric);
+}
+@sqlstate 22012
+expect error {
+    ^division\ by\ zero$
+}
+
+test mod-div-error-26 {
+    SELECT div('0'::numeric, '-0'::numeric);
+}
+@sqlstate 22012
+expect error {
+    ^division\ by\ zero$
+}
+
+test mod-div-error-27 {
+    SELECT div('0'::numeric, '0.00'::numeric);
+}
+@sqlstate 22012
+expect error {
+    ^division\ by\ zero$
+}
+
+test mod-div-error-28 {
+    SELECT div('0.5'::float8, '-2147483647'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-29 {
+    SELECT div('123.456'::float8, '12'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-30 {
+    SELECT div('4503599627370497.5'::float8, '-2'::int4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(double\ precision,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-31 {
+    SELECT div('-3'::int4, '5e-324'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-32 {
+    SELECT div('-65536'::int4, '-0.5'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-33 {
+    SELECT div('-100'::int4, 'Infinity'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(integer,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-34 {
+    SELECT div('1e-45'::float4, '-0'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(real,\ real\)\ does\ not\ exist$
+}
+
+test mod-div-error-35 {
+    SELECT div('1.5'::float4, '-Infinity'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(real,\ real\)\ does\ not\ exist$
+}
+
+test mod-div-error-36 {
+    SELECT div('0'::float4, '1.5'::float4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(real,\ real\)\ does\ not\ exist$
+}
+
+test mod-div-error-37 {
+    SELECT div('Infinity'::float8, '-1.50'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test mod-div-error-38 {
+    SELECT div('0.5'::float8, 'NaN'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test mod-div-error-39 {
+    SELECT div('1.5'::float8, '9999.9999'::numeric);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(double\ precision,\ numeric\)\ does\ not\ exist$
+}
+
+test mod-div-error-40 {
+    SELECT div('1.50'::numeric, '123.456'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-41 {
+    SELECT div('1e-10'::numeric, '1.7976931348623157e308'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-42 {
+    SELECT div('-2.5'::numeric, '1e16'::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(numeric,\ double\ precision\)\ does\ not\ exist$
+}
+
+test mod-div-error-43 {
+    SELECT div(4, 6, 8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(integer,\ integer,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-44 {
+    SELECT div(4);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-45 {
+    SELECT div('a'::text, 1);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(text,\ integer\)\ does\ not\ exist$
+}
+
+test mod-div-error-46 {
+    SELECT div(1::int2, 2::float8);
+}
+@sqlstate 42883
+expect error {
+    ^function\ div\(smallint,\ double\ precision\)\ does\ not\ exist$
+}

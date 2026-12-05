@@ -367,15 +367,11 @@ expect @tursopg error {
     operator does not exist: macaddr = macaddr8
 }
 
-@compat-gap "function:trunc"
 test macaddr-trunc {
     SELECT coalesce(trunc('08:00:2b:01:02:03'::macaddr)::text, 'NULL');
 }
 expect {
     08:00:2b:00:00:00
-}
-expect @tursopg {
-    NULL
 }
 
 test macaddr-min-is-not-defined {

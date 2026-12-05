@@ -1,0 +1,99 @@
+# abs, round, mod and the other arithmetic functions run the row that PostgreSQL picks wherever a function call is written.
+
+@database :memory:
+
+test arithmetic-functions-in-checks {
+    CREATE TABLE t (a int4 CHECK (abs(a) < 100), b int8 CHECK (gcd(b, 12) >= 1));
+    INSERT INTO t VALUES (-5, 18);
+    SELECT a, b FROM t;
+}
+expect {
+    -5|18
+}
+
+test a-check-with-an-arithmetic-function-rejects-rows {
+    CREATE TABLE t (a int4 CHECK (abs(a) < 100));
+    INSERT INTO t VALUES (-500);
+}
+@sqlstate 23514
+expect error {}
+
+test arithmetic-functions-in-generated-columns {
+    CREATE TABLE t (a int4, b int4 GENERATED ALWAYS AS (abs(a)) STORED, c numeric GENERATED ALWAYS AS (round(a / 3.0, 2)) STORED);
+    INSERT INTO t (a) VALUES (-7);
+    SELECT a, b, c FROM t;
+}
+expect {
+    -7|7|-2.33
+}
+
+test arithmetic-functions-in-indexes-and-queries {
+    CREATE TABLE t (a int4);
+    INSERT INTO t VALUES (-3), (2), (-1), (5);
+    CREATE INDEX t_abs ON t (abs(a));
+    SELECT a FROM t WHERE abs(a) > 1 ORDER BY abs(a), a;
+}
+expect {
+    2
+    -3
+    5
+}
+
+test arithmetic-functions-in-update-and-views {
+    CREATE TABLE t (a int4, b int8);
+    INSERT INTO t VALUES (-3, 10), (4, 7);
+    UPDATE t SET b = mod(b, 4) + abs(a);
+    CREATE VIEW v AS SELECT lcm(abs(a), 6) AS l, ceil(a / 2.0) AS c FROM t;
+    SELECT a, b, (SELECT max(l) FROM v) FROM t ORDER BY a;
+}
+expect {
+    -3|5|12
+    4|7|12
+}
+
+test arithmetic-functions-take-a-column-of-any-integer-type {
+    CREATE TABLE t (a int2, b int4, c int8);
+    INSERT INTO t VALUES (-2, -3, -4);
+    SELECT abs(a) + abs(b) + abs(c), mod(a, b), gcd(b, c), lcm(b, c), floor(a), sign(c) FROM t;
+}
+expect {
+    9|-2|1|12|-2|-1
+}
+
+test arithmetic-functions-in-a-default-of-an-omitted-column {
+    CREATE TABLE t (x int4, a int4 DEFAULT abs(-1), b numeric DEFAULT round(2.567, 1));
+    INSERT INTO t (x) VALUES (7);
+    SELECT x, a, b FROM t;
+}
+expect {
+    7|1|2.6
+}
+
+test arithmetic-functions-in-a-default-of-default-values {
+    CREATE TABLE t (a int4 DEFAULT abs(-1), b numeric DEFAULT round(2.567, 1));
+    INSERT INTO t DEFAULT VALUES;
+    SELECT a, b FROM t;
+}
+expect {
+    1|2.6
+}
+
+test arithmetic-functions-in-a-default-written-by-update {
+    CREATE TABLE t (x int4, a int4 DEFAULT abs(-3));
+    INSERT INTO t VALUES (1, 9);
+    UPDATE t SET a = DEFAULT;
+    SELECT x, a FROM t;
+}
+expect {
+    1|3
+}
+
+test arithmetic-functions-in-a-default-written-by-upsert {
+    CREATE TABLE t (x int4 PRIMARY KEY, a int4 DEFAULT abs(-3));
+    INSERT INTO t VALUES (1, 9);
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (x) DO UPDATE SET a = DEFAULT;
+    SELECT x, a FROM t;
+}
+expect {
+    1|3
+}

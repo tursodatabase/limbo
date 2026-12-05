@@ -47,6 +47,9 @@ pub enum NumericOperator {
     Multiply,
     Divide,
     Remainder,
+    DivideTruncated,
+    GreatestCommonDivisor,
+    LeastCommonMultiple,
     Negate,
 }
 
@@ -78,6 +81,9 @@ pub fn numeric_arithmetic(
                 NumericOperator::Multiply => left.mul(&right)?,
                 NumericOperator::Divide => left.div(&right)?,
                 NumericOperator::Remainder => left.rem(&right)?,
+                NumericOperator::DivideTruncated => left.div_trunc(&right)?,
+                NumericOperator::GreatestCommonDivisor => left.gcd(&right)?,
+                NumericOperator::LeastCommonMultiple => left.lcm(&right)?,
                 NumericOperator::Negate => unreachable!("negation has one operand"),
             }
         }

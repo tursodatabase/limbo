@@ -7,11 +7,11 @@ use crate::catalog::{pg_type_category, pg_type_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
-use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
-use crate::procs::PROCS;
+use crate::pg_type::{NUMERIC_AVG, NUMERIC_SUM};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
+use turso_pg_catalog::PG_PROC;
 use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION};
 
 /// What a call of a function does when an argument is a numeric.
@@ -24,14 +24,12 @@ enum NumericRow {
     CastToText,
     /// The function of the engine runs on a float8, and the numeric is cast to it.
     CastToFloat8,
-    /// A function of the frontend runs on the digits of the numeric.
-    OnDigits,
     /// `sum` and `avg` run as aggregates of the frontend, but not as window functions.
     Aggregate,
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 29] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -57,32 +55,8 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("concat", NumericRow::CastToText),
     ("concat_ws", NumericRow::CastToText),
     ("format", NumericRow::CastToText),
-    ("quote_literal", NumericRow::CastToText),
-    ("abs", NumericRow::OnDigits),
-    ("sign", NumericRow::OnDigits),
-    ("ceil", NumericRow::OnDigits),
-    ("ceiling", NumericRow::OnDigits),
-    ("floor", NumericRow::OnDigits),
-    ("trunc", NumericRow::OnDigits),
-    ("round", NumericRow::OnDigits),
-    ("mod", NumericRow::OnDigits),
     ("sum", NumericRow::Aggregate),
     ("avg", NumericRow::Aggregate),
-    ("sqrt", NumericRow::CastToFloat8),
-    ("cbrt", NumericRow::CastToFloat8),
-    ("power", NumericRow::CastToFloat8),
-    ("pow", NumericRow::CastToFloat8),
-    ("exp", NumericRow::CastToFloat8),
-    ("ln", NumericRow::CastToFloat8),
-    ("log", NumericRow::CastToFloat8),
-    ("log10", NumericRow::CastToFloat8),
-    ("div", NumericRow::CastToFloat8),
-    ("sin", NumericRow::CastToFloat8),
-    ("cos", NumericRow::CastToFloat8),
-    ("tan", NumericRow::CastToFloat8),
-    ("asin", NumericRow::CastToFloat8),
-    ("acos", NumericRow::CastToFloat8),
-    ("atan", NumericRow::CastToFloat8),
     ("to_char", NumericRow::CastToFloat8),
     ("pg_timestamp_plus_interval", NumericRow::CastToFloat8),
 ];
@@ -132,15 +106,22 @@ pub(crate) fn choose_function(
         return Ok(cast_result("numeric"));
     }
     let args = args();
+    if let Some(choice) = crate::pg_type::choose_math_function(&name, &args)? {
+        return Ok(choice);
+    }
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
     }
-    if PROCS.iter().any(|row| row.name == name) {
-        check_arguments_that_never_cast(&name, &args)?;
+    if crate::pg_type::is_arithmetic_function_name(&name) {
+        return crate::pg_type::choose_arithmetic_function(&name, &args);
     }
+    check_arguments_that_never_cast(&name, &args)?;
     // `numeric(numeric, int4)` gives a numeric.
     if name == "numeric" && args.len() == 2 {
         return Ok(cast_result("numeric"));
+    }
+    if let Some(choice) = crate::string_choice::choose_string_function(&name, &args) {
+        return choice;
     }
     if args.iter().any(is_bpchar) {
         if let Some(choice) = cast_bpchar_to_text(&name, &args) {
@@ -173,9 +154,7 @@ pub(crate) fn choose_function(
                 cast_result: None,
             })
         }
-        "sum" | "avg" | "abs" | "length"
-            if args.first().and_then(registered_time_type).is_some() =>
-        {
+        "sum" | "avg" | "abs" if args.first().and_then(registered_time_type).is_some() => {
             refuse_time_types(&name, &args)?;
             FunctionChoice::LeftToTheEngine
         }
@@ -237,17 +216,11 @@ fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoic
     }))
 }
 
-/// FIXME(pg-catalog): `length`, `char_length` and `character_length` of a bpchar are `bpcharlen`, which counts the characters without the spaces at the end. This takes it for the length of the text that the cast gives, because the functions of pg_proc are not run under their oids yet. The function of the row replaces the exception.
 /// Whether PostgreSQL has a function `name` of `arg_count` arguments that
-/// takes text at `index` and no bpchar there. `length`, `char_length` and
-/// `character_length` have a row for bpchar, but it counts the characters
-/// without the spaces at the end, as the length of the text does.
+/// takes text at `index` and no bpchar there.
 fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
     const TEXT: turso_pg_catalog::Oid = 25;
     const BPCHAR: turso_pg_catalog::Oid = 1042;
-    if matches!(name, "length" | "char_length" | "character_length") {
-        return true;
-    }
     let takes = |ty: turso_pg_catalog::Oid| {
         turso_pg_catalog::PG_PROC.iter().any(|row| {
             row.proname == name
@@ -294,10 +267,6 @@ fn choose_numeric_call(
         },
         NumericRow::CastToText => cast_numbers_to_text(args, name),
         NumericRow::CastToFloat8 => cast_numeric_to_float8(args),
-        NumericRow::OnDigits => match choose_numeric_function(name, &args) {
-            FunctionChoice::LeftToTheEngine => return Err(refused_numeric(name)),
-            chosen => chosen,
-        },
         NumericRow::Aggregate => match choose_numeric_aggregate(name, &args) {
             FunctionChoice::LeftToTheEngine => return Err(refused_numeric(name)),
             _ if windowed => return Err(refused_numeric(name)),
@@ -309,30 +278,38 @@ fn choose_numeric_call(
 const ANY: i64 = 2276;
 const ANYELEMENT: i64 = 2283;
 const ANYNONARRAY: i64 = 2776;
+const ANYCOMPATIBLE: i64 = 5077;
+const ANYCOMPATIBLENONARRAY: i64 = 5079;
 
-/// FIXME(pg-catalog): `PROCS` has the rows of some functions only, so a call of another function is left to the engine, and a call of one of these is checked here for the arguments whose type has no implicit cast. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this.
-/// Fails with 42883 when a function that `PROCS` has takes no argument of the
-/// registered type that an operand has. A type of category U, such as uuid,
-/// has no implicit cast to another type, so only a row of its own type, or of
-/// a polymorphic type, takes it.
+/// FIXME(pg-catalog): A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this check for the arguments whose type has no implicit cast.
+/// Fails with 42883 when a function of PostgreSQL's `pg_proc` takes no argument
+/// of the registered type that an operand has. A type of category U, such as
+/// uuid, has no implicit cast to another type, so only a row of its own type,
+/// or of a polymorphic type, takes it.
 fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<()> {
     let oids: Vec<Option<i64>> = args.iter().map(oid_without_casts).collect();
     if oids.iter().all(Option::is_none) {
         return Ok(());
     }
-    let mut same_arity = PROCS
+    let mut same_arity = PG_PROC
         .iter()
-        .filter(|row| row.name == name && row.arg_types.len() == args.len())
+        .filter(|row| row.proname == name && row.proargtypes.len() == args.len())
         .peekable();
     if same_arity.peek().is_none() {
         return Ok(());
     }
-    let takes_arguments = |row: &crate::procs::Proc| {
-        row.arg_types
+    let takes_arguments = |row: &turso_pg_catalog::PgProc| {
+        row.proargtypes
             .iter()
             .zip(&oids)
             .all(|(&expected, oid)| match oid {
-                Some(oid) => expected == *oid || matches!(expected, ANY | ANYELEMENT | ANYNONARRAY),
+                Some(oid) => {
+                    i64::from(expected) == *oid
+                        || matches!(
+                            i64::from(expected),
+                            ANY | ANYELEMENT | ANYNONARRAY | ANYCOMPATIBLE | ANYCOMPATIBLENONARRAY
+                        )
+                }
                 None => true,
             })
     };
@@ -412,22 +389,6 @@ fn cast_numeric_to_float8(args: Vec<OperandType>) -> FunctionChoice {
     })
 }
 
-/// `abs`, `sign`, `ceil`, `floor`, `trunc`, `round` and `mod` of a numeric
-/// give a numeric, computed on its digits.
-fn choose_numeric_function(name: &str, args: &[OperandType]) -> FunctionChoice {
-    if !args.first().is_some_and(is_numeric) {
-        return FunctionChoice::LeftToTheEngine;
-    }
-    let Some(function) = numeric_function_name(name) else {
-        return FunctionChoice::LeftToTheEngine;
-    };
-    FunctionChoice::Chosen(ChosenFunction {
-        function: Some(function),
-        cast_args: vec![],
-        cast_result: Some(type_named("numeric")),
-    })
-}
-
 /// `sum` of a numeric and `avg` of a numeric or an integer give a numeric.
 fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice {
     let [arg] = args else {
@@ -484,7 +445,7 @@ fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
 /// Fails with 42883 for the function `name` of a date, timestamp or
 /// timestamptz, which PostgreSQL has no such function for.
 ///
-/// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg`, `abs` and `length` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
+/// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg` and `abs` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
 fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
     let Some(time_type) = args.first().and_then(registered_time_type) else {
         return Ok(());

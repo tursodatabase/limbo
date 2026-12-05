@@ -686,10 +686,12 @@ fn emit_notnull_constraint_check(
                     reg: target_reg,
                     target_pc: continue_label,
                 });
+                let default_expr =
+                    crate::translate::expr::choose_in_default(default_expr, resolver)?;
                 translate_expr_no_constant_opt(
                     program,
                     Some(table_references),
-                    default_expr,
+                    &default_expr,
                     target_reg,
                     resolver,
                     NoConstantOptReason::RegisterReuse,
