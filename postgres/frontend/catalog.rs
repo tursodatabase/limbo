@@ -1,7 +1,7 @@
 use crate::functions::validate_pg_input;
 use crate::pg_type::{
     built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
-    InformationSchemaFacts, BUILT_IN_TYPES,
+    InformationSchemaFacts, Support, BUILT_IN_TYPES,
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -885,48 +885,36 @@ fn sqlite_type_to_pg_oid(ty_str: &str) -> i64 {
     pg_type_oid(ty_str).unwrap_or(25) // default to text
 }
 
-/// FIXME(pg-catalog): This maps type names to pg_type oids by hand, and a type it does not list reads as text elsewhere. A lookup in a pg_type table replaces this.
 /// The oid of the PostgreSQL type of a column declared as `ty_str`, or None
-/// for a type name tursopg does not know.
+/// for a type name tursopg does not know. A registered type is found by its
+/// name, its aliases and its name in pg_type.
 pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
     let base = match ty_str.find('(') {
         Some(pos) => &ty_str[..pos],
         None => ty_str,
     };
-    let oid = match base.to_uppercase().as_str() {
-        "INTEGER" | "INT" | "INT4" => 23,
-        "SMALLINT" | "INT2" => 21,
-        "BIGINT" | "INT8" => 20,
-        "TINYINT" | "MEDIUMINT" => 23,
-        "TEXT" => 25,
-        "VARCHAR" | "CLOB" | "NVARCHAR" | "CHARACTER VARYING" => 1043,
-        "BPCHAR" | "NCHAR" => 1042,
-        "CHAR" => 18,
-        "REAL" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT" | "FLOAT8" => 701,
-        "FLOAT4" => 700,
-        "BLOB" | "BYTEA" => 17,
-        "NUMERIC" | "DECIMAL" => 1700,
-        "BOOLEAN" | "BOOL" => 16,
-        "UUID" => 2950,
-        "JSON" => 114,
-        "JSONB" => 3802,
-        "DATE" => 1082,
-        "TIME" => 1083,
-        "TIMESTAMP" => 1114,
-        "TIMESTAMPTZ" => 1184,
-        "INET" => 869,
-        "CIDR" => 650,
-        "MACADDR" => 829,
-        "MACADDR8" => 774,
-        "NAME" => 19,
-        "OID" => 26,
-        "REGCLASS" => 2205,
-        "REGTYPE" => 2206,
-        "INT2VECTOR" => 22,
-        "OIDVECTOR" => 30,
-        _ => return None,
+    let name = base.to_lowercase();
+    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, money as REAL, bytea as BLOB, and time. A column keeps the PostgreSQL type when the translator stops lowering.
+    let lowered = match name.as_str() {
+        "integer" => Some(23),
+        "real" => Some(701),
+        "blob" => Some(17),
+        "time" => Some(1083),
+        _ => None,
     };
-    Some(oid)
+    lowered.or_else(|| {
+        BUILT_IN_TYPES
+            .iter()
+            .find(|ty| match ty.support {
+                Support::Registered(registered) => {
+                    ty.name == name
+                        || registered.name() == name
+                        || registered.aliases().contains(&name.as_str())
+                }
+                Support::Pseudo(_) => false,
+            })
+            .map(|ty| ty.oid)
+    })
 }
 
 /// The oid of relation `name` of `namespace`, from its stored class row.
