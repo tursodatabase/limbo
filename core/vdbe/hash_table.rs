@@ -6659,4 +6659,522 @@ mod hashtests {
         }
         unmatched
     }
+
+    #[test]
+    fn test_key_record_comparators_match_reference_oracle_all_pairs() {
+        // Given an adversarial corpus of SQLite values across all types, varint boundaries, collations, and NULLs
+        let corpus = [
+            Value::Null,
+            Value::from_i64(0),
+            Value::from_f64(0.0),
+            Value::from_f64(-0.0),
+            Value::from_i64(1),
+            Value::from_f64(1.0),
+            Value::from_i64(-1),
+            Value::from_f64(-1.0),
+            Value::from_i64(1i64 << 53),
+            Value::from_f64((1i64 << 53) as f64),
+            Value::from_i64((1i64 << 53) + 1),
+            Value::from_i64(i64::MIN),
+            Value::from_f64(i64::MIN as f64),
+            Value::from_i64(i64::MAX),
+            Value::from_f64(i64::MAX as f64),
+            Value::from_f64(f64::INFINITY),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_f64(f64::from_bits(0x7ff8_0000_0000_0000)),
+            Value::Text("".into()),
+            Value::Text("   ".into()),
+            Value::Text("abc".into()),
+            Value::Text("ABC".into()),
+            Value::Text("abc  ".into()),
+            Value::Text("aB\0xyz".into()),
+            Value::Text("Ab\0QQQ".into()),
+            Value::Text("aB\0xyzz".into()),
+            Value::Text("Ä".into()),
+            Value::Text("ä".into()),
+            Value::Text("a".repeat(57).into()),
+            Value::Text("A".repeat(57).into()),
+            Value::Text("a".repeat(58).into()),
+            Value::Text("A".repeat(58).into()),
+            Value::Text("z".repeat(8186).into()),
+            Value::from_slice(&[]).unwrap(),
+            Value::from_slice(b"abc").unwrap(),
+            Value::from_slice(&[0x5Au8; 57]).unwrap(),
+            Value::from_slice(&[0x5Au8; 58]).unwrap(),
+        ];
+        let mut encoded: std::vec::Vec<Vec<u8>> = std::vec::Vec::with_capacity(corpus.len());
+        for value in &corpus {
+            let mut rec = vec![];
+            build_record(&mut rec, std::slice::from_ref(value)).unwrap();
+            encoded.push(rec);
+        }
+
+        // When comparing every (stored, probe) pair across BINARY, NOCASE, RTRIM, and both NullKeys modes
+        for collation in [
+            CollationSeq::BINARY,
+            CollationSeq::NOCASE,
+            CollationSeq::RTRIM,
+        ] {
+            let cols = [collation.clone()];
+            for (i, stored_val) in corpus.iter().enumerate() {
+                for (j, probe_val) in corpus.iter().enumerate() {
+                    let cmp_eq = collation
+                        .compare(stored_val.as_ref(), probe_val.as_ref())
+                        .is_eq();
+                    let non_null_pair =
+                        !matches!(stored_val, Value::Null) && !matches!(probe_val, Value::Null);
+
+                    // Then key_record_equals_values matches the reference oracle for both NullKeys modes
+                    let expected_never = non_null_pair && cmp_eq;
+                    let actual_never = key_record_equals_values(
+                        &encoded[i],
+                        std::slice::from_ref(probe_val),
+                        &cols,
+                        NullKeys::NeverEqual,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual_never, expected_never,
+                        "NeverEqual mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                    );
+
+                    let actual_equal = key_record_equals_values(
+                        &encoded[i],
+                        std::slice::from_ref(probe_val),
+                        &cols,
+                        NullKeys::EqualEachOther,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual_equal, cmp_eq,
+                        "EqualEachOther mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                    );
+
+                    // Then key_records_equal matches the reference oracle on every valid caller precondition
+                    let rec_equal = key_records_equal(
+                        &encoded[i],
+                        &encoded[j],
+                        &cols,
+                        NullKeys::EqualEachOther,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        rec_equal, cmp_eq,
+                        "key_records_equal EqualEachOther mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                    );
+                    if !matches!(probe_val, Value::Null) {
+                        let rec_never = key_records_equal(
+                            &encoded[i],
+                            &encoded[j],
+                            &cols,
+                            NullKeys::NeverEqual,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            rec_never, expected_never,
+                            "key_records_equal NeverEqual mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_memory_yield_io_async_spilled_join_grace_and_distinct() {
+        // Given a yield-forcing MemoryYieldIO backend and a tight 1 KiB budget so every spill/load suspends on I/O
+        use crate::io::{MemoryYieldIO, IO};
+        fn step_until_done<T>(
+            io: &Arc<MemoryYieldIO>,
+            yields: &mut usize,
+            mut f: impl FnMut() -> IOResultOr<T>,
+        ) -> T {
+            loop {
+                match f().unwrap() {
+                    IOResult::Done(v) => return v,
+                    IOResult::IO(_) => {
+                        *yields += 1;
+                        io.step().unwrap();
+                    }
+                }
+            }
+        }
+        let io = Arc::new(MemoryYieldIO::new());
+
+        // When running a full spilled Grace outer join (with duplicate keys, NULLs, payloads, two probe passes, and clear)
+        let config = HashTableConfig {
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::NOCASE],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io.clone()).unwrap();
+        let mut build_rows: std::vec::Vec<(Value, i64, String)> = std::vec::Vec::new();
+        let mut yields = 0usize;
+        for rowid in 0..160i64 {
+            let key = if rowid % 17 == 0 {
+                Value::Null
+            } else {
+                let k = rowid % 50;
+                if rowid % 2 == 0 {
+                    Value::Text(format!("Key_{k:03}").into())
+                } else {
+                    Value::Text(format!("KEY_{k:03}").into())
+                }
+            };
+            let payload = format!(
+                "payload_{rowid:04}_{}",
+                "x".repeat((rowid as usize % 70) + 20)
+            );
+            build_rows.push((key.try_clone().unwrap(), rowid, payload.clone()));
+            let payload_val = Value::Text(payload.into());
+            step_until_done(&io, &mut yields, || {
+                ht.insert(
+                    std::slice::from_ref(&key),
+                    rowid,
+                    std::slice::from_ref(&payload_val),
+                    None,
+                )
+                .map(|r| match r {
+                    IOResult::Done(()) => IOResult::Done(true),
+                    IOResult::IO(c) => IOResult::IO(c),
+                })
+            });
+        }
+        step_until_done(&io, &mut yields, || {
+            ht.finalize_build(None).map(|r| match r {
+                IOResult::Done(()) => IOResult::Done(true),
+                IOResult::IO(c) => IOResult::IO(c),
+            })
+        });
+        assert!(ht.has_spilled());
+        assert!(yields > 0, "spilled build must yield on MemoryYieldIO");
+
+        let probe_keys: std::vec::Vec<Value> = (0..70)
+            .map(|i| {
+                if i % 15 == 0 {
+                    Value::Null
+                } else {
+                    Value::Text(format!("key_{:03}", i % 60).into())
+                }
+            })
+            .collect();
+
+        for pass in 0..2 {
+            if pass > 0 {
+                ht.begin_probe_pass();
+            }
+            let mut matched_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
+            let mut matched_build: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
+                if matches!(pkey, Value::Null) {
+                    continue;
+                }
+                let hash = ht.hash_keys(std::slice::from_ref(pkey));
+                let pidx = ht.partition_index(hash);
+                if ht.is_partition_loaded(pidx) {
+                    if let Some(row) = ht
+                        .probe_partition_with_hash(pidx, hash, std::slice::from_ref(pkey), None)
+                        .unwrap()
+                    {
+                        assert_eq!(
+                            row.payload_values()[0],
+                            Value::Text(build_rows[row.rowid() as usize].2.clone().into())
+                        );
+                        matched_pairs.push((row.rowid(), probe_idx));
+                        matched_build.insert(row.rowid());
+                        ht.mark_current_matched();
+                        while let Some(next) = ht.next_match().unwrap() {
+                            matched_pairs.push((next.rowid(), probe_idx));
+                            matched_build.insert(next.rowid());
+                            ht.mark_current_matched();
+                        }
+                    }
+                } else {
+                    // Mirror op_hash_probe: buffer_probe_row pushes the row before returning
+                    // a spill write completion, so await I/O without re-inserting the row.
+                    if let IOResult::IO(_) = ht
+                        .buffer_probe_row_with_hash(
+                            hash,
+                            std::slice::from_ref(pkey),
+                            probe_idx as i64,
+                            None,
+                        )
+                        .unwrap()
+                    {
+                        yields += 1;
+                        io.step().unwrap();
+                    }
+                }
+            }
+            step_until_done(&io, &mut yields, || {
+                ht.finalize_probe_spill(None).map(|r| match r {
+                    IOResult::Done(()) => IOResult::Done(true),
+                    IOResult::IO(c) => IOResult::IO(c),
+                })
+            });
+
+            // Collect unmatched from in-memory partitions before grace starts
+            ht.begin_unmatched_scan();
+            let mut unmatched: std::vec::Vec<i64> = std::vec::Vec::new();
+            while let Some(row) = ht.next_unmatched() {
+                unmatched.push(row.rowid());
+            }
+
+            if ht.grace_begin().unwrap() {
+                loop {
+                    let has_part =
+                        step_until_done(&io, &mut yields, || ht.grace_load_current_partition(None));
+                    if !has_part {
+                        break;
+                    }
+                    loop {
+                        let maybe_probe: Option<(Vec<Value>, i64)> = loop {
+                            match ht.grace_next_probe_entry().unwrap() {
+                                IOResult::Done(opt) => {
+                                    break opt.map(|r| (r.key_values(), r.rowid()))
+                                }
+                                IOResult::IO(_) => {
+                                    yields += 1;
+                                    io.step().unwrap();
+                                }
+                            }
+                        };
+                        let Some((keys, probe_rowid)) = maybe_probe else {
+                            break;
+                        };
+                        let pidx = ht.partition_for_keys(&keys).unwrap();
+                        if let Some(row) = ht.probe_partition(pidx, &keys, None).unwrap() {
+                            assert_eq!(
+                                row.payload_values()[0],
+                                Value::Text(build_rows[row.rowid() as usize].2.clone().into())
+                            );
+                            matched_pairs.push((row.rowid(), probe_rowid as usize));
+                            matched_build.insert(row.rowid());
+                            ht.mark_current_matched();
+                            while let Some(next) = ht.next_match().unwrap() {
+                                matched_pairs.push((next.rowid(), probe_rowid as usize));
+                                matched_build.insert(next.rowid());
+                                ht.mark_current_matched();
+                            }
+                        }
+                    }
+                    ht.begin_unmatched_scan();
+                    while let Some(row) = ht.next_unmatched() {
+                        unmatched.push(row.rowid());
+                    }
+                    if !ht.grace_advance_partition() {
+                        break;
+                    }
+                }
+            }
+
+            // Then matched pairs and unmatched outer-join build rows match the SQL oracle on both passes
+            let mut expected_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
+            let mut expected_matched: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
+                if matches!(pkey, Value::Null) {
+                    continue;
+                }
+                for (bkey, rowid, _) in &build_rows {
+                    if !matches!(bkey, Value::Null)
+                        && CollationSeq::NOCASE.eq(bkey.as_ref(), pkey.as_ref())
+                    {
+                        expected_pairs.push((*rowid, probe_idx));
+                        expected_matched.insert(*rowid);
+                    }
+                }
+            }
+            matched_pairs.sort_unstable();
+            expected_pairs.sort_unstable();
+            assert_eq!(matched_pairs, expected_pairs, "pass={pass}");
+            assert_eq!(matched_build, expected_matched, "pass={pass}");
+
+            let mut expected_unmatched: std::vec::Vec<i64> = build_rows
+                .iter()
+                .filter(|(_, rowid, _)| !expected_matched.contains(rowid))
+                .map(|(_, rowid, _)| *rowid)
+                .collect();
+            unmatched.sort_unstable();
+            expected_unmatched.sort_unstable();
+            assert_eq!(unmatched, expected_unmatched, "pass={pass}");
+        }
+
+        // When clearing and running a spilled NOCASE DISTINCT workload on the same MemoryYieldIO
+        ht.clear().unwrap();
+        let mut distinct_yields = 0usize;
+        let mut oracle: std::collections::HashSet<Option<String>> =
+            std::collections::HashSet::new();
+        for i in 0..320usize {
+            let key = if i % 23 == 0 {
+                Value::Null
+            } else {
+                let id = i % 95;
+                if i % 2 == 0 {
+                    Value::Text(format!("Item_{id:03}_padding_to_spill").into())
+                } else {
+                    Value::Text(format!("ITEM_{id:03}_PADDING_TO_SPILL").into())
+                }
+            };
+            let inserted = step_until_done(&io, &mut distinct_yields, || {
+                ht.insert_distinct(std::slice::from_ref(&key), None)
+            });
+            let canonical = match &key {
+                Value::Null => None,
+                Value::Text(t) => Some(t.as_str().to_ascii_lowercase()),
+                _ => unreachable!(),
+            };
+            let expected = oracle.insert(canonical);
+
+            // Then every spilled DISTINCT decision matches the reference set across async yields
+            assert_eq!(inserted, expected, "i={i} key={key:?}");
+        }
+        assert!(ht.has_spilled());
+        assert!(
+            distinct_yields > 0,
+            "spilled DISTINCT must yield on MemoryYieldIO"
+        );
+    }
+
+    #[test]
+    fn test_spilled_distinct_forced_hash_collisions_across_inbuffer_and_ondisk() {
+        // Given a spilled DISTINCT table where distinct keys are forced onto the exact same 64-bit hash
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let mut metrics = HashJoinMetrics::default();
+
+        // Force spill first so subsequent keys enter spilled partition buffers with InBufferAt(idx)
+        for i in 0..200 {
+            assert!(insert_distinct_text(
+                &mut ht,
+                &format!("seed_{i:04}"),
+                &mut metrics
+            ));
+        }
+        assert!(ht.has_spilled());
+
+        // Insert key_a into a spilled partition buffer and find a distinct key_b in the same partition
+        let key_a = "collide_alpha_value";
+        assert!(insert_distinct_text(&mut ht, key_a, &mut metrics));
+        let hash_a = hash_join_key(&[Value::Text(key_a.into())], &[CollationSeq::BINARY]);
+        let pidx = ht.partition_index(hash_a);
+        let (key_b, hash_b) = (0..1000)
+            .map(|n| {
+                let s = format!("collide_beta_{n}");
+                let h = hash_join_key(&[Value::Text(s.clone().into())], &[CollationSeq::BINARY]);
+                (s, h)
+            })
+            .find(|(_, h)| ht.partition_index(*h) == pidx && *h != hash_a)
+            .expect("must find another key in the same partition");
+
+        // When aliasing key_a's buffer entry to hash_b (InBufferAt(idx)) and inserting key_b
+        let spill_state = ht.spill_state.as_mut().unwrap();
+        let DistinctKeyPlace::InBufferAt(idx_a) = spill_state.distinct_key_places[pidx]
+            .get(&hash_a)
+            .unwrap()
+            .get()
+        else {
+            panic!("key_a should be tracked as InBufferAt");
+        };
+        spill_state.partition_buffers[pidx].set_hash(idx_a as usize, hash_b);
+        spill_state.distinct_key_places[pidx]
+            .try_insert(
+                hash_b,
+                PackedDistinctKeyPlace::new(DistinctKeyPlace::in_buffer_at(idx_a as usize)),
+            )
+            .unwrap();
+
+        // Then key_b is recognized as distinct (not a false duplicate), transitions to SharedByDifferentKeys, and dedups both before and after spilling to disk
+        assert!(insert_distinct_text(&mut ht, &key_b, &mut metrics));
+        assert_eq!(
+            ht.spill_state.as_ref().unwrap().distinct_key_places[pidx]
+                .get(&hash_b)
+                .unwrap()
+                .get(),
+            DistinctKeyPlace::SharedByDifferentKeys
+        );
+        assert!(!insert_distinct_text(&mut ht, &key_b, &mut metrics));
+
+        for i in 200..600 {
+            assert!(insert_distinct_text(
+                &mut ht,
+                &format!("flush_{i:04}_padding"),
+                &mut metrics
+            ));
+        }
+        assert!(!insert_distinct_text(&mut ht, &key_b, &mut metrics));
+    }
+
+    #[test]
+    fn test_build_cached_hashes_matches_uncached_at_boundaries() {
+        // Given wide-payload RowArenas (>32 KiB) at row counts 1023, 1024, and 1025 with forced 32-bit hash_tag collisions
+        let wide_payload = Value::Text("p".repeat(100).into());
+        for count in [1023usize, 1024, 1025] {
+            let mut arena = RowArena::default();
+            for i in 0..count {
+                // Force identical upper 32-bit hash_tags across pairs and frequent same-bucket collisions
+                let tag = ((i / 3) as u64) << 32;
+                let lower = ((i % 17) as u64) | (((i / 17) as u64) << 10);
+                let hash = tag | (lower & 0xffff_ffff);
+                let key = ValueRef::from_i64(i as i64);
+                let klen = scalar_record_len(key).unwrap();
+                let plen = single_value_record_len(wide_payload.as_ref()).unwrap();
+                arena
+                    .push_scalar_key_and_single_payload(
+                        hash,
+                        i as i64,
+                        key,
+                        klen,
+                        wide_payload.as_ref(),
+                        plen,
+                    )
+                    .unwrap();
+            }
+            assert!(arena.mem_used() > 32 * 1024);
+
+            // When building BucketIndex via BucketIndex::build (cached for <= 1024) and via an independent reference 2-pass build
+            let built = BucketIndex::build(&arena).unwrap();
+            let num_buckets = count.next_power_of_two();
+            let mask = num_buckets - 1;
+            let mut ref_starts: std::vec::Vec<u32> = std::vec![0; num_buckets + 1];
+            for pos in 0..count {
+                ref_starts[arena.hash(pos) as usize & mask] += 1;
+            }
+            let mut end = 0u32;
+            for s in &mut ref_starts[..num_buckets] {
+                end += *s;
+                *s = end;
+            }
+            ref_starts[num_buckets] = count as u32;
+            let mut ref_slots: std::vec::Vec<(u32, u32)> = std::vec![(0, 0); count];
+            for pos in (0..count as u32).rev() {
+                let h = arena.hash(pos as usize);
+                let s = &mut ref_starts[h as usize & mask];
+                *s -= 1;
+                ref_slots[*s as usize] = (BucketSlot::tag(h), pos);
+            }
+
+            // Then starts and every (hash_tag, entry) slot match bit-for-bit across the 1023/1024/1025 boundary
+            assert_eq!(
+                built.starts.as_slice(),
+                ref_starts.as_slice(),
+                "count={count}"
+            );
+            let actual_slots: std::vec::Vec<(u32, u32)> =
+                built.slots.iter().map(|s| (s.hash_tag, s.entry)).collect();
+            assert_eq!(actual_slots, ref_slots, "count={count}");
+        }
+    }
 }
