@@ -532,11 +532,94 @@ theorem G_wck_determine {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     refine G_upd hG hi hw hown (fun t ht => ht) hret ?_ (by rw [hj]; rfl) (by rw [hj]; rfl)
     intro k j h; rw [hj] at h; exact wckInv_fin (k := k) h rfl hr _
 
+theorem u64_sub_ok (x y : U64) (h : y.val ≤ x.val) : ∃ b : U64, x - y = ok b ∧ b.val = x.val - y.val := by
+  have hs := U64.sub_spec (x := x) (y := y) h
+  generalize x - y = m at hs ⊢
+  cases m with
+  | ret r => exact ⟨r, rfl, by simp_all⟩
+  | vis i k => simp at hs
+  | div => simp_all
+
+theorem bf_ok (mx bm : U64) : ∃ bf : U64, (if bm.val < mx.val then mx - bm else ok 0#u64) = ok bf ∧
+    (bf.val = 0 → mx.val ≤ bm.val) := by
+  by_cases hlt : bm.val < mx.val
+  · obtain ⟨b, hb, hbv⟩ := u64_sub_ok mx bm (by omega)
+    exact ⟨b, by simp [hlt, hb], fun h => by omega⟩
+  · exact ⟨0#u64, by simp [hlt], fun _ => by omega⟩
+
 theorem G_wck_finalize {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hw : s.writer ≠ some i) (hj : (s.conn i).job = .wck c false ret)
     (hp : c.phase = .Finalize) :
     ∃ B' g' P', G sc z (wckStep gateOpts s i c ret).2 B' g' P' := by
-  sorry
+  obtain ⟨hown, hret, -⟩ := wck_job hG hi hw hj
+  obtain ⟨k, j, d1, d2, d3, d4, d5, d6⟩ := hG.db
+  have hinv := d6 i hi
+  rw [hj] at hinv
+  refine ⟨B, g, P, ?_⟩
+  obtain ⟨a1, -, a3, -, -, -, -, a8⟩ := hinv
+  obtain ⟨hgh, b2, b3, b4, b5, -, -, b8, b9, b10, -⟩ := a8 (by rw [hp]; simp)
+  rcases c with ⟨ph, cfg, mn, mx, wm, gh, rh, res⟩
+  simp only at hp hgh b2 b3 b4 b5 b8 b9 b10 a1 a3
+  subst hp hgh
+  have b8' := b8 rfl
+  have b9' := b9 (.inr (.inr rfl))
+  clear a8 b8 b9
+  obtain ⟨bm, hbm, hbmv⟩ := u64_sub_ok mn 1#u64 (by simp; omega)
+  obtain ⟨bf, hbf, hbfv⟩ := bf_ok mx bm
+  replace hbmv : bm.val = s.nbackfill := by simp at hbmv; omega
+  by_cases hR : wm ≠ mx ∧ bf = 0#u64 ∧ rh = false
+  · obtain ⟨h1, h2, h3⟩ := hR
+    subst h3
+    have e : WalCkptCore.step_once walCkInst ⟨.Finalize, cfg, mn, mx, wm, true, false, res⟩ s.ck =
+        ok (some (.Done ⟨wm, mx, bf, false, false⟩), ⟨.Done, cfg, mn, mx, wm, false, false, res⟩,
+          releaseGuard s.ck) := by
+      simp [WalCkptCore.step_once, WalCkptCore.finalize, WalCkptCore.finish, walCkInst, Sys.ck, hbm, hbf, h1, h2]
+    simp only [wckStep, e, Result.match.ok]
+    show G sc z ((s.setCk (releaseGuard s.ck)).updConn i fun k =>
+      { k with job := .pck (newPck cfg.mode ⟨wm, mx, bf, false, false⟩) ret }) B g P
+    have htr : isTrunc cfg.mode = false := by
+      cases e : isTrunc cfg.mode
+      · rfl
+      · exact absurd (b8'.2 (by cases hm : cfg.mode <;> simp_all [isTrunc, restarts])) (by simp)
+    refine G_ck hG hi hw hown (fun t ht => ht) hret rfl rfl (guard_others hG.guard hi (by rw [hj]; rfl))
+      (fun _ _ _ => ?_) (guard_end hG.guard hi (by rw [hj]; rfl) (by rw [hj]; rfl) rfl rfl)
+    exact ⟨rfl, a3, by simp [newPck], by simp [newPck], fun _ => ⟨by subst h2; rfl, rfl, htr, .inl rfl⟩,
+      fun h => absurd h (by simp [newPck])⟩
+  · have e : WalCkptCore.step_once walCkInst ⟨.Finalize, cfg, mn, mx, wm, true, rh, res⟩ s.ck =
+        ok (some (.Done ⟨wm, mx, bf, rh, true⟩), ⟨.Done, cfg, mn, mx, wm, true, rh, res⟩, s.ck) := by
+      by_cases h1 : wm = mx
+      · subst h1
+        simp [WalCkptCore.step_once, WalCkptCore.finalize, WalCkptCore.finish, walCkInst, Sys.ck, hbm, hbf]
+      by_cases h2 : bf = 0#u64
+      · have h3 : rh = true := by
+          cases rh
+          · exact absurd ⟨h1, h2, rfl⟩ hR
+          · rfl
+        subst h3
+        simp [WalCkptCore.step_once, WalCkptCore.finalize, WalCkptCore.finish, walCkInst, Sys.ck, hbm, hbf, h1, h2]
+      · simp [WalCkptCore.step_once, WalCkptCore.finalize, WalCkptCore.finish, walCkInst, Sys.ck, hbm, hbf, h1, h2]
+    simp only [wckStep, e, Result.match.ok]
+    show G sc z ((s.setCk s.ck).updConn i fun k =>
+      { k with job := .pck (newPck cfg.mode ⟨wm, mx, bf, rh, true⟩) ret }) B g P
+    have hreq : restarts cfg.mode = true → reqAll cfg.mode = true := by
+      intro h; cases hm : cfg.mode <;> simp_all [restarts, reqAll]
+    refine G_ckDb hG hi hw hown (fun t ht => ht) hret rfl rfl (guard_others hG.guard hi (by rw [hj]; rfl))
+      ⟨k, j, d1, d2, d3, d4, d5, fun n hn _ => d6 n hn, ?_⟩ ?_
+    · rw [setCk_ck]
+      exact ⟨rfl, a3, by simp [newPck], by simp [newPck], fun h => absurd h (by simp [newPck]),
+        fun _ => ⟨fun _ => ⟨by show mx.val ≤ j; omega, fun h0 => by
+            have := hbfv h0; show mx.val ≤ k; omega⟩,
+          fun h => absurd h (by simp [newPck]), fun h => absurd h (by simp [newPck]),
+          fun hrh => ⟨(b5 (hreq (b8'.1 hrh))).2, (b5 (hreq (b8'.1 hrh))).1, b8'.1 hrh,
+            fun h => by simp [newPck] at h⟩,
+          fun hr _ _ => b8'.2 hr, fun h => by simp [newPck] at h, fun _ => rfl,
+          fun h => by simp [newPck] at h⟩⟩
+    · rw [setCk_ck]
+      refine hG.guard.congr (length_upd s i _) (fun n => ?_) (fun n => ?_) rfl rfl (fun _ => rfl) rfl
+      all_goals
+        by_cases h : n = i
+        · subst h; rw [conn_upd_self s n _ hi, hj]; rfl
+        · rw [conn_upd_ne s i n _ h]
 
 /-- One step of the WAL checkpoint core keeps `G`. -/
 theorem G_wckStep {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
