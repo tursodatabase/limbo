@@ -34,6 +34,2592 @@ def core.option.Option.Insts.CoreFmtDebug {T : Type _} (fmtDebugInst :
   fmt := core.option.Option.Insts.CoreFmtDebug.fmt fmtDebugInst
 }
 
+/-- Trait implementation: [core::option::{impl core::cmp::PartialEq<core::option::Option<T>> for core::option::Option<T>}]
+    Source: '/rustc/library/core/src/option.rs', lines 2439:0-2439:56
+    Name pattern: [core::cmp::PartialEq<core::option::Option<@T>, core::option::Option<@T>>] -/
+@[reducible, rust_trait_impl
+  "core::cmp::PartialEq<core::option::Option<@T>, core::option::Option<@T>>"]
+def core.option.Option.Insts.CoreCmpPartialEqOption {T : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T T) : core.cmp.PartialEq (Option T)
+  (Option T) := {
+  eq := core.option.Option.Insts.CoreCmpPartialEqOption.eq cmpPartialEqInst
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::CkptMode}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:9-20:14
+    Visibility: public -/
+def wal_checkpoint.CkptMode.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.CkptMode) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.CkptMode.Passive __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared (core.option.Option.Insts.CoreFmtDebug
+        core.fmt.DebugU64)) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Passive upper")
+      __self_01
+  | wal_checkpoint.CkptMode.Full =>
+    core.fmt.Formatter.write_str f (toStr "Full")
+  | wal_checkpoint.CkptMode.Restart =>
+    core.fmt.Formatter.write_str f (toStr "Restart")
+  | wal_checkpoint.CkptMode.Truncate __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared (core.option.Option.Insts.CoreFmtDebug
+        core.fmt.DebugU64)) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Truncate upper")
+      __self_01
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::CkptMode}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:9-20:14 -/
+@[reducible]
+def wal_checkpoint.CkptMode.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.CkptMode := {
+  fmt := wal_checkpoint.CkptMode.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::CkptMode}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:16-20:21
+    Visibility: public -/
+def wal_checkpoint.CkptMode.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.CkptMode) : Result wal_checkpoint.CkptMode := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::CkptMode}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:16-20:21 -/
+@[reducible]
+def wal_checkpoint.CkptMode.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.CkptMode := {
+  clone := wal_checkpoint.CkptMode.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::CkptMode}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:23-20:27 -/
+@[reducible]
+def wal_checkpoint.CkptMode.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.CkptMode := {
+  cloneInst := wal_checkpoint.CkptMode.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::CkptMode> for turso_protocols::wal_checkpoint::CkptMode}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:29-20:38
+    Visibility: public -/
+def wal_checkpoint.CkptMode.Insts.CoreCmpPartialEqCkptMode.eq
+  (self : wal_checkpoint.CkptMode) (other : wal_checkpoint.CkptMode) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_checkpoint.CkptMode.Passive __self_0 =>
+      match other with
+      | wal_checkpoint.CkptMode.Passive __arg1_0 =>
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          core.cmp.PartialEqU64 __self_0 __arg1_0
+      | wal_checkpoint.CkptMode.Full => ok true
+      | wal_checkpoint.CkptMode.Restart => ok true
+      | wal_checkpoint.CkptMode.Truncate _ => ok true
+    | wal_checkpoint.CkptMode.Full => ok true
+    | wal_checkpoint.CkptMode.Restart => ok true
+    | wal_checkpoint.CkptMode.Truncate __self_0 =>
+      match other with
+      | wal_checkpoint.CkptMode.Passive _ => ok true
+      | wal_checkpoint.CkptMode.Full => ok true
+      | wal_checkpoint.CkptMode.Restart => ok true
+      | wal_checkpoint.CkptMode.Truncate __arg1_0 =>
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          core.cmp.PartialEqU64 __self_0 __arg1_0
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::CkptMode> for turso_protocols::wal_checkpoint::CkptMode}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:29-20:38 -/
+@[reducible]
+def wal_checkpoint.CkptMode.Insts.CoreCmpPartialEqCkptMode : core.cmp.PartialEq
+  wal_checkpoint.CkptMode wal_checkpoint.CkptMode := {
+  eq := wal_checkpoint.CkptMode.Insts.CoreCmpPartialEqCkptMode.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::CkptMode}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:29-20:38 -/
+@[reducible]
+def wal_checkpoint.CkptMode.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.CkptMode := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::CkptMode}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:40-20:42
+    Visibility: public -/
+def wal_checkpoint.CkptMode.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.CkptMode) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::CkptMode}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 20:40-20:42 -/
+@[reducible]
+def wal_checkpoint.CkptMode.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.CkptMode := {
+  partialEqInst := wal_checkpoint.CkptMode.Insts.CoreCmpPartialEqCkptMode
+  assert_fields_are_eq :=
+    wal_checkpoint.CkptMode.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::restarts_log]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 29:0-36:1
+    Visibility: public -/
+def wal_checkpoint.restarts_log
+  (mode : wal_checkpoint.CkptMode) : Result Bool := do
+  match mode with
+  | wal_checkpoint.CkptMode.Passive _ => ok false
+  | wal_checkpoint.CkptMode.Full => ok false
+  | wal_checkpoint.CkptMode.Restart => ok true
+  | wal_checkpoint.CkptMode.Truncate _ => ok true
+
+/-- [turso_protocols::wal_checkpoint::requires_all]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 40:0-47:1
+    Visibility: public -/
+def wal_checkpoint.requires_all
+  (mode : wal_checkpoint.CkptMode) : Result Bool := do
+  match mode with
+  | wal_checkpoint.CkptMode.Passive _ => ok false
+  | wal_checkpoint.CkptMode.Full => ok true
+  | wal_checkpoint.CkptMode.Restart => ok true
+  | wal_checkpoint.CkptMode.Truncate _ => ok true
+
+/-- [turso_protocols::wal_checkpoint::is_truncate]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 49:0-56:1 -/
+def wal_checkpoint.is_truncate
+  (mode : wal_checkpoint.CkptMode) : Result Bool := do
+  match mode with
+  | wal_checkpoint.CkptMode.Passive _ => ok false
+  | wal_checkpoint.CkptMode.Full => ok false
+  | wal_checkpoint.CkptMode.Restart => ok false
+  | wal_checkpoint.CkptMode.Truncate _ => ok true
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::CkptError}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:9-59:14
+    Visibility: public -/
+def wal_checkpoint.CkptError.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.CkptError) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.CkptError.Busy =>
+    core.fmt.Formatter.write_str f (toStr "Busy")
+  | wal_checkpoint.CkptError.Io => core.fmt.Formatter.write_str f (toStr "Io")
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::CkptError}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:9-59:14 -/
+@[reducible]
+def wal_checkpoint.CkptError.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.CkptError := {
+  fmt := wal_checkpoint.CkptError.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::CkptError}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:16-59:21
+    Visibility: public -/
+def wal_checkpoint.CkptError.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.CkptError) : Result wal_checkpoint.CkptError := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::CkptError}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:16-59:21 -/
+@[reducible]
+def wal_checkpoint.CkptError.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.CkptError := {
+  clone := wal_checkpoint.CkptError.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::CkptError}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:23-59:27 -/
+@[reducible]
+def wal_checkpoint.CkptError.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.CkptError := {
+  cloneInst := wal_checkpoint.CkptError.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::CkptError> for turso_protocols::wal_checkpoint::CkptError}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:29-59:38
+    Visibility: public -/
+def wal_checkpoint.CkptError.Insts.CoreCmpPartialEqCkptError.eq
+  (self : wal_checkpoint.CkptError) (other : wal_checkpoint.CkptError) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::CkptError> for turso_protocols::wal_checkpoint::CkptError}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:29-59:38 -/
+@[reducible]
+def wal_checkpoint.CkptError.Insts.CoreCmpPartialEqCkptError :
+  core.cmp.PartialEq wal_checkpoint.CkptError wal_checkpoint.CkptError := {
+  eq := wal_checkpoint.CkptError.Insts.CoreCmpPartialEqCkptError.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::CkptError}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:29-59:38 -/
+@[reducible]
+def wal_checkpoint.CkptError.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.CkptError := {
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::CkptError}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 59:40-59:42 -/
+@[reducible]
+impl_def wal_checkpoint.CkptError.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.CkptError := {
+  partialEqInst := wal_checkpoint.CkptError.Insts.CoreCmpPartialEqCkptError
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    wal_checkpoint.CkptError.Insts.CoreCmpEq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::CkptResult}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:9-68:14
+    Visibility: public -/
+def wal_checkpoint.CkptResult.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.CkptResult) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  let dyn := Dyn.mk _ core.fmt.DebugU64 self.wal_max
+  let dyn1 := Dyn.mk _ core.fmt.DebugU64 self.total
+  let dyn2 := Dyn.mk _ core.fmt.DebugU64 self.backfilled
+  let dyn3 := Dyn.mk _ core.fmt.DebugBool self.restart_held
+  let dyn4 :=
+    Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) self.guard_held
+  core.fmt.Formatter.debug_struct_field5_finish f (toStr
+    "CkptResult wal_max total backfilled restart_held guard_held") dyn dyn1
+    dyn2 dyn3 dyn4
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::CkptResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:9-68:14 -/
+@[reducible]
+def wal_checkpoint.CkptResult.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.CkptResult := {
+  fmt := wal_checkpoint.CkptResult.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::CkptResult}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:16-68:21
+    Visibility: public -/
+def wal_checkpoint.CkptResult.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.CkptResult) : Result wal_checkpoint.CkptResult := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::CkptResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:16-68:21 -/
+@[reducible]
+def wal_checkpoint.CkptResult.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.CkptResult := {
+  clone := wal_checkpoint.CkptResult.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::CkptResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:23-68:27 -/
+@[reducible]
+def wal_checkpoint.CkptResult.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.CkptResult := {
+  cloneInst := wal_checkpoint.CkptResult.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::CkptResult> for turso_protocols::wal_checkpoint::CkptResult}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:29-68:38
+    Visibility: public -/
+def wal_checkpoint.CkptResult.Insts.CoreCmpPartialEqCkptResult.eq
+  (self : wal_checkpoint.CkptResult) (other : wal_checkpoint.CkptResult) :
+  Result Bool
+  := do
+  if self.wal_max = other.wal_max
+  then
+    if self.total = other.total
+    then
+      if self.backfilled = other.backfilled
+      then
+        if self.restart_held = other.restart_held
+        then ok (self.guard_held = other.guard_held)
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::CkptResult> for turso_protocols::wal_checkpoint::CkptResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:29-68:38 -/
+@[reducible]
+def wal_checkpoint.CkptResult.Insts.CoreCmpPartialEqCkptResult :
+  core.cmp.PartialEq wal_checkpoint.CkptResult wal_checkpoint.CkptResult := {
+  eq := wal_checkpoint.CkptResult.Insts.CoreCmpPartialEqCkptResult.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::CkptResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:29-68:38 -/
+@[reducible]
+def wal_checkpoint.CkptResult.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.CkptResult := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::CkptResult}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:40-68:42
+    Visibility: public -/
+def wal_checkpoint.CkptResult.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.CkptResult) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::CkptResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 68:40-68:42 -/
+@[reducible]
+def wal_checkpoint.CkptResult.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.CkptResult := {
+  partialEqInst := wal_checkpoint.CkptResult.Insts.CoreCmpPartialEqCkptResult
+  assert_fields_are_eq :=
+    wal_checkpoint.CkptResult.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_read::READMARK_NOT_USED]
+    Source: 'protocols/src/wal_read.rs', lines 16:0-16:47
+    Visibility: public -/
+@[global_simps, irreducible]
+def wal_read.READMARK_NOT_USED : Std.U32 := 4294967295#u32
+
+/-- [turso_protocols::wal_read::READ_SLOTS]
+    Source: 'protocols/src/wal_read.rs', lines 13:0-13:32
+    Visibility: public -/
+@[global_simps, irreducible] def wal_read.READ_SLOTS : Std.Usize := 5#usize
+
+/-- [turso_protocols::wal_checkpoint::max_safe_frame]: loop body 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 103:4-118:5
+    Visibility: public -/
+@[rust_loop_body]
+def wal_checkpoint.max_safe_frame_loop.body
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) (max_safe : Std.U64) (idx : Std.Usize) :
+  Result (ControlFlow (S × Std.U64 × Std.Usize) (S × Std.U64))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (mark, sh1) ←
+      CkptSlotsSharedInst.wal_readReadSlotsSharedInst.slot_mark sh idx
+    let i ← lift (UScalar.cast .U64 mark)
+    let (sh2, max_safe1) ←
+      if i < max_safe
+      then
+        do
+        let (b, sh3) ←
+          CkptSlotsSharedInst.wal_readReadSlotsSharedInst.try_write_slot sh1
+            idx
+        if b
+        then
+          let sh4 ←
+            if idx = 1#usize
+            then
+              do
+              let i1 ← lift (UScalar.cast .U32 max_safe)
+              CkptSlotsSharedInst.wal_readReadSlotsSharedInst.set_slot_mark sh3
+                idx i1
+            else
+              CkptSlotsSharedInst.wal_readReadSlotsSharedInst.set_slot_mark sh3
+                idx wal_read.READMARK_NOT_USED
+          let sh5 ←
+            CkptSlotsSharedInst.wal_readReadSlotsSharedInst.unlock_slot sh4 idx
+          ok (sh5, max_safe)
+        else
+          let max_safe2 ← lift (UScalar.cast .U64 mark)
+          ok (sh3, max_safe2)
+      else ok (sh1, max_safe)
+    let idx1 ← idx + 1#usize
+    ok (cont (sh2, max_safe1, idx1))
+  else ok (done (sh, max_safe))
+
+/-- [turso_protocols::wal_checkpoint::max_safe_frame]: loop 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 103:4-118:5
+    Visibility: public -/
+@[rust_loop]
+def wal_checkpoint.max_safe_frame_loop
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) (max_safe : Std.U64) (idx : Std.Usize) :
+  Result (S × Std.U64)
+  := do
+  loop
+    (fun (sh1, max_safe1, idx1) => wal_checkpoint.max_safe_frame_loop.body
+      CkptSlotsSharedInst sh1 max_safe1 idx1)
+    (sh, max_safe, idx)
+
+/-- [turso_protocols::wal_checkpoint::max_safe_frame]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 96:0-120:1
+    Visibility: public -/
+def wal_checkpoint.max_safe_frame
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) (max_frame : Std.U64) :
+  Result (Std.U64 × S)
+  := do
+  let i ← lift (UScalar.cast .U64 core.num.U32.MAX)
+  massert (max_frame <= i)
+  let (sh1, max_safe) ←
+    wal_checkpoint.max_safe_frame_loop CkptSlotsSharedInst sh max_frame 1#usize
+  CkptSlotsSharedInst.extra_reader_limit sh1 max_safe
+
+/-- [turso_protocols::wal_checkpoint::lock_restart]: loop body 1:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 130:12-133:13
+    Visibility: public -/
+@[rust_loop_body]
+def wal_checkpoint.lock_restart_loop0_loop0.body
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (idx : Std.Usize) (sh : S) (held : Std.Usize) :
+  Result (ControlFlow (S × Std.Usize) S)
+  := do
+  if held < idx
+  then
+    let sh1 ←
+      CkptSlotsSharedInst.wal_readReadSlotsSharedInst.unlock_slot sh held
+    let held1 ← held + 1#usize
+    ok (cont (sh1, held1))
+  else ok (done sh)
+
+/-- [turso_protocols::wal_checkpoint::lock_restart]: loop 1:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 130:12-133:13
+    Visibility: public -/
+@[rust_loop]
+def wal_checkpoint.lock_restart_loop0_loop0
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) (idx : Std.Usize) (held : Std.Usize) :
+  Result S
+  := do
+  loop
+    (fun (sh1, held1) => wal_checkpoint.lock_restart_loop0_loop0.body
+      CkptSlotsSharedInst idx sh1 held1)
+    (sh, held)
+
+/-- [turso_protocols::wal_checkpoint::lock_restart]: loop body 2:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 145:8-148:9
+    Visibility: public -/
+@[rust_loop_body]
+def wal_checkpoint.lock_restart_loop0_loop1.body
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) (held : Std.Usize) :
+  Result (ControlFlow (S × Std.Usize) S)
+  := do
+  if held < wal_read.READ_SLOTS
+  then
+    let sh1 ←
+      CkptSlotsSharedInst.wal_readReadSlotsSharedInst.unlock_slot sh held
+    let held1 ← held + 1#usize
+    ok (cont (sh1, held1))
+  else ok (done sh)
+
+/-- [turso_protocols::wal_checkpoint::lock_restart]: loop 2:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 145:8-148:9
+    Visibility: public -/
+@[rust_loop]
+def wal_checkpoint.lock_restart_loop0_loop1
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) (held : Std.Usize) :
+  Result S
+  := do
+  loop
+    (fun (sh1, held1) => wal_checkpoint.lock_restart_loop0_loop1.body
+      CkptSlotsSharedInst sh1 held1)
+    (sh, held)
+
+/-- [turso_protocols::wal_checkpoint::lock_restart]: loop body 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 127:4-152:1
+    Visibility: public -/
+@[rust_loop_body]
+def wal_checkpoint.lock_restart_loop0.body
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (clears : Bool) (sh : S) (idx : Std.Usize) :
+  Result (ControlFlow (S × Std.Usize) (Bool × S))
+  := do
+  if idx < wal_read.READ_SLOTS
+  then
+    let (b, sh1) ←
+      CkptSlotsSharedInst.wal_readReadSlotsSharedInst.try_write_slot sh idx
+    if b
+    then
+      let sh2 ←
+        if clears
+        then
+          CkptSlotsSharedInst.wal_readReadSlotsSharedInst.set_slot_mark sh1 idx
+            wal_read.READMARK_NOT_USED
+        else ok sh1
+      let idx1 ← idx + 1#usize
+      ok (cont (sh2, idx1))
+    else
+      let sh2 ←
+        wal_checkpoint.lock_restart_loop0_loop0 CkptSlotsSharedInst sh1 idx
+          1#usize
+      ok (done (false, sh2))
+  else
+    let (b, sh1) ← CkptSlotsSharedInst.cross_process_wal_readers sh
+    if b
+    then
+      let sh2 ←
+        wal_checkpoint.lock_restart_loop0_loop1 CkptSlotsSharedInst sh1 1#usize
+      ok (done (false, sh2))
+    else ok (done (true, sh1))
+
+/-- [turso_protocols::wal_checkpoint::lock_restart]: loop 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 127:4-152:1
+    Visibility: public -/
+@[rust_loop]
+def wal_checkpoint.lock_restart_loop0
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) (clears : Bool) (idx : Std.Usize) :
+  Result (Bool × S)
+  := do
+  loop
+    (fun (sh1, idx1) => wal_checkpoint.lock_restart_loop0.body
+      CkptSlotsSharedInst clears sh1 idx1)
+    (sh, idx)
+
+/-- [turso_protocols::wal_checkpoint::lock_restart]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 124:0-152:1
+    Visibility: public -/
+def wal_checkpoint.lock_restart
+  {S : Type _} (CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared S)
+  (sh : S) :
+  Result (Bool × S)
+  := do
+  let (clears, sh1) ← CkptSlotsSharedInst.restart_clears_marks sh
+  wal_checkpoint.lock_restart_loop0 CkptSlotsSharedInst sh1 clears 1#usize
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptCfg}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:9-170:14
+    Visibility: public -/
+def wal_checkpoint.WalCkptCfg.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.WalCkptCfg) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  let dyn := Dyn.mk _ wal_checkpoint.CkptMode.Insts.CoreFmtDebug self.mode
+  let dyn1 := Dyn.mk _ core.fmt.DebugBool self.sync_off
+  let dyn2 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) self.held_lock
+  core.fmt.Formatter.debug_struct_field3_finish f (toStr
+    "WalCkptCfg mode sync_off held_lock") dyn dyn1 dyn2
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:9-170:14 -/
+@[reducible]
+def wal_checkpoint.WalCkptCfg.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.WalCkptCfg := {
+  fmt := wal_checkpoint.WalCkptCfg.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptCfg}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:16-170:21
+    Visibility: public -/
+def wal_checkpoint.WalCkptCfg.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.WalCkptCfg) : Result wal_checkpoint.WalCkptCfg := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:16-170:21 -/
+@[reducible]
+def wal_checkpoint.WalCkptCfg.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.WalCkptCfg := {
+  clone := wal_checkpoint.WalCkptCfg.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::WalCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:23-170:27 -/
+@[reducible]
+def wal_checkpoint.WalCkptCfg.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.WalCkptCfg := {
+  cloneInst := wal_checkpoint.WalCkptCfg.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptCfg> for turso_protocols::wal_checkpoint::WalCkptCfg}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:29-170:38
+    Visibility: public -/
+def wal_checkpoint.WalCkptCfg.Insts.CoreCmpPartialEqWalCkptCfg.eq
+  (self : wal_checkpoint.WalCkptCfg) (other : wal_checkpoint.WalCkptCfg) :
+  Result Bool
+  := do
+  if self.sync_off = other.sync_off
+  then
+    if self.held_lock = other.held_lock
+    then
+      wal_checkpoint.CkptMode.Insts.CoreCmpPartialEqCkptMode.eq self.mode
+        other.mode
+    else ok false
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptCfg> for turso_protocols::wal_checkpoint::WalCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:29-170:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptCfg.Insts.CoreCmpPartialEqWalCkptCfg :
+  core.cmp.PartialEq wal_checkpoint.WalCkptCfg wal_checkpoint.WalCkptCfg := {
+  eq := wal_checkpoint.WalCkptCfg.Insts.CoreCmpPartialEqWalCkptCfg.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::WalCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:29-170:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptCfg.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.WalCkptCfg := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptCfg}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:40-170:42
+    Visibility: public -/
+def wal_checkpoint.WalCkptCfg.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.WalCkptCfg) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 170:40-170:42 -/
+@[reducible]
+def wal_checkpoint.WalCkptCfg.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.WalCkptCfg := {
+  partialEqInst := wal_checkpoint.WalCkptCfg.Insts.CoreCmpPartialEqWalCkptCfg
+  assert_fields_are_eq :=
+    wal_checkpoint.WalCkptCfg.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptPhase}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:9-178:14
+    Visibility: public -/
+def wal_checkpoint.WalCkptPhase.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.WalCkptPhase) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.WalCkptPhase.Start =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      0#usize
+  | wal_checkpoint.WalCkptPhase.AwaitPages =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      6#usize
+  | wal_checkpoint.WalCkptPhase.AwaitSyncWal =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      17#usize
+  | wal_checkpoint.WalCkptPhase.AwaitBackfill =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      30#usize
+  | wal_checkpoint.WalCkptPhase.DetermineResult =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      44#usize
+  | wal_checkpoint.WalCkptPhase.Finalize =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      60#usize
+  | wal_checkpoint.WalCkptPhase.Done =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      69#usize
+  | wal_checkpoint.WalCkptPhase.Failed =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitPages AwaitSyncWal AwaitBackfill DetermineResult Finalize Done Failed")
+      74#usize
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:9-178:14 -/
+@[reducible]
+def wal_checkpoint.WalCkptPhase.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.WalCkptPhase := {
+  fmt := wal_checkpoint.WalCkptPhase.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptPhase}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:16-178:21
+    Visibility: public -/
+def wal_checkpoint.WalCkptPhase.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.WalCkptPhase) :
+  Result wal_checkpoint.WalCkptPhase
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:16-178:21 -/
+@[reducible]
+def wal_checkpoint.WalCkptPhase.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.WalCkptPhase := {
+  clone := wal_checkpoint.WalCkptPhase.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::WalCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:23-178:27 -/
+@[reducible]
+def wal_checkpoint.WalCkptPhase.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.WalCkptPhase := {
+  cloneInst := wal_checkpoint.WalCkptPhase.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptPhase> for turso_protocols::wal_checkpoint::WalCkptPhase}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:29-178:38
+    Visibility: public -/
+def wal_checkpoint.WalCkptPhase.Insts.CoreCmpPartialEqWalCkptPhase.eq
+  (self : wal_checkpoint.WalCkptPhase) (other : wal_checkpoint.WalCkptPhase) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptPhase> for turso_protocols::wal_checkpoint::WalCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:29-178:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptPhase.Insts.CoreCmpPartialEqWalCkptPhase :
+  core.cmp.PartialEq wal_checkpoint.WalCkptPhase wal_checkpoint.WalCkptPhase
+  := {
+  eq := wal_checkpoint.WalCkptPhase.Insts.CoreCmpPartialEqWalCkptPhase.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::WalCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:29-178:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptPhase.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.WalCkptPhase := {
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 178:40-178:42 -/
+@[reducible]
+impl_def wal_checkpoint.WalCkptPhase.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.WalCkptPhase := {
+  partialEqInst :=
+    wal_checkpoint.WalCkptPhase.Insts.CoreCmpPartialEqWalCkptPhase
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    wal_checkpoint.WalCkptPhase.Insts.CoreCmpEq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptEffect}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:9-190:14
+    Visibility: public -/
+def wal_checkpoint.WalCkptEffect.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.WalCkptEffect) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.WalCkptEffect.PrepareBackfill __self_0 __self_1 =>
+    let __self_01 := Dyn.mk _ core.fmt.DebugU64 __self_0
+    let __self_11 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU64) __self_1
+    core.fmt.Formatter.debug_struct_field2_finish f (toStr
+      "PrepareBackfill min_frame max_frame") __self_01 __self_11
+  | wal_checkpoint.WalCkptEffect.SyncWal =>
+    core.fmt.Formatter.write_str f (toStr "SyncWal")
+  | wal_checkpoint.WalCkptEffect.Backfill =>
+    core.fmt.Formatter.write_str f (toStr "Backfill")
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:9-190:14 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffect.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.WalCkptEffect := {
+  fmt := wal_checkpoint.WalCkptEffect.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptEffect}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:16-190:21
+    Visibility: public -/
+def wal_checkpoint.WalCkptEffect.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.WalCkptEffect) :
+  Result wal_checkpoint.WalCkptEffect
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:16-190:21 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffect.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.WalCkptEffect := {
+  clone := wal_checkpoint.WalCkptEffect.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::WalCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:23-190:27 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffect.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.WalCkptEffect := {
+  cloneInst := wal_checkpoint.WalCkptEffect.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptEffect> for turso_protocols::wal_checkpoint::WalCkptEffect}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:29-190:38
+    Visibility: public -/
+def wal_checkpoint.WalCkptEffect.Insts.CoreCmpPartialEqWalCkptEffect.eq
+  (self : wal_checkpoint.WalCkptEffect) (other : wal_checkpoint.WalCkptEffect)
+  :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_checkpoint.WalCkptEffect.PrepareBackfill __self_0 __self_1 =>
+      match other with
+      | wal_checkpoint.WalCkptEffect.PrepareBackfill __arg1_0 __arg1_1 =>
+        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+        if b
+        then lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
+        else ok false
+      | wal_checkpoint.WalCkptEffect.SyncWal => ok true
+      | wal_checkpoint.WalCkptEffect.Backfill => ok true
+    | wal_checkpoint.WalCkptEffect.SyncWal => ok true
+    | wal_checkpoint.WalCkptEffect.Backfill => ok true
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptEffect> for turso_protocols::wal_checkpoint::WalCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:29-190:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffect.Insts.CoreCmpPartialEqWalCkptEffect :
+  core.cmp.PartialEq wal_checkpoint.WalCkptEffect wal_checkpoint.WalCkptEffect
+  := {
+  eq := wal_checkpoint.WalCkptEffect.Insts.CoreCmpPartialEqWalCkptEffect.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::WalCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:29-190:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffect.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.WalCkptEffect := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptEffect}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:40-190:42
+    Visibility: public -/
+def wal_checkpoint.WalCkptEffect.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.WalCkptEffect) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 190:40-190:42 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffect.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.WalCkptEffect := {
+  partialEqInst :=
+    wal_checkpoint.WalCkptEffect.Insts.CoreCmpPartialEqWalCkptEffect
+  assert_fields_are_eq :=
+    wal_checkpoint.WalCkptEffect.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptEffectResult}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:9-201:14
+    Visibility: public -/
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.WalCkptEffectResult) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.WalCkptEffectResult.Ok =>
+    core.fmt.Formatter.write_str f (toStr "Ok")
+  | wal_checkpoint.WalCkptEffectResult.Pages __self_0 =>
+    let __self_01 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU64) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Pages") __self_01
+  | wal_checkpoint.WalCkptEffectResult.Err =>
+    core.fmt.Formatter.write_str f (toStr "Err")
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:9-201:14 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.WalCkptEffectResult := {
+  fmt := wal_checkpoint.WalCkptEffectResult.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptEffectResult}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:16-201:21
+    Visibility: public -/
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.WalCkptEffectResult) :
+  Result wal_checkpoint.WalCkptEffectResult
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:16-201:21 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.WalCkptEffectResult := {
+  clone := wal_checkpoint.WalCkptEffectResult.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::WalCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:23-201:27 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.WalCkptEffectResult := {
+  cloneInst := wal_checkpoint.WalCkptEffectResult.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptEffectResult> for turso_protocols::wal_checkpoint::WalCkptEffectResult}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:29-201:38
+    Visibility: public -/
+def
+  wal_checkpoint.WalCkptEffectResult.Insts.CoreCmpPartialEqWalCkptEffectResult.eq
+  (self : wal_checkpoint.WalCkptEffectResult)
+  (other : wal_checkpoint.WalCkptEffectResult) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_checkpoint.WalCkptEffectResult.Ok => ok true
+    | wal_checkpoint.WalCkptEffectResult.Pages __self_0 =>
+      match other with
+      | wal_checkpoint.WalCkptEffectResult.Ok => ok true
+      | wal_checkpoint.WalCkptEffectResult.Pages __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | wal_checkpoint.WalCkptEffectResult.Err => ok true
+    | wal_checkpoint.WalCkptEffectResult.Err => ok true
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptEffectResult> for turso_protocols::wal_checkpoint::WalCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:29-201:38 -/
+@[reducible]
+def
+  wal_checkpoint.WalCkptEffectResult.Insts.CoreCmpPartialEqWalCkptEffectResult
+  : core.cmp.PartialEq wal_checkpoint.WalCkptEffectResult
+  wal_checkpoint.WalCkptEffectResult := {
+  eq :=
+    wal_checkpoint.WalCkptEffectResult.Insts.CoreCmpPartialEqWalCkptEffectResult.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::WalCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:29-201:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.WalCkptEffectResult := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptEffectResult}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:40-201:42
+    Visibility: public -/
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.WalCkptEffectResult) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 201:40-201:42 -/
+@[reducible]
+def wal_checkpoint.WalCkptEffectResult.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.WalCkptEffectResult := {
+  partialEqInst :=
+    wal_checkpoint.WalCkptEffectResult.Insts.CoreCmpPartialEqWalCkptEffectResult
+  assert_fields_are_eq :=
+    wal_checkpoint.WalCkptEffectResult.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptStep}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:9-208:14
+    Visibility: public -/
+def wal_checkpoint.WalCkptStep.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.WalCkptStep) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.WalCkptStep.Emit __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared
+        wal_checkpoint.WalCkptEffect.Insts.CoreFmtDebug) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Emit") __self_01
+  | wal_checkpoint.WalCkptStep.Done __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared
+        wal_checkpoint.CkptResult.Insts.CoreFmtDebug) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Done") __self_01
+  | wal_checkpoint.WalCkptStep.Failed __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared
+        wal_checkpoint.CkptError.Insts.CoreFmtDebug) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Failed") __self_01
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:9-208:14 -/
+@[reducible]
+def wal_checkpoint.WalCkptStep.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.WalCkptStep := {
+  fmt := wal_checkpoint.WalCkptStep.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptStep}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:16-208:21
+    Visibility: public -/
+def wal_checkpoint.WalCkptStep.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.WalCkptStep) : Result wal_checkpoint.WalCkptStep := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::WalCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:16-208:21 -/
+@[reducible]
+def wal_checkpoint.WalCkptStep.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.WalCkptStep := {
+  clone := wal_checkpoint.WalCkptStep.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::WalCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:23-208:27 -/
+@[reducible]
+def wal_checkpoint.WalCkptStep.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.WalCkptStep := {
+  cloneInst := wal_checkpoint.WalCkptStep.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptStep> for turso_protocols::wal_checkpoint::WalCkptStep}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:29-208:38
+    Visibility: public -/
+def wal_checkpoint.WalCkptStep.Insts.CoreCmpPartialEqWalCkptStep.eq
+  (self : wal_checkpoint.WalCkptStep) (other : wal_checkpoint.WalCkptStep) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_checkpoint.WalCkptStep.Emit __self_0 =>
+      match other with
+      | wal_checkpoint.WalCkptStep.Emit __arg1_0 =>
+        wal_checkpoint.WalCkptEffect.Insts.CoreCmpPartialEqWalCkptEffect.eq
+          __self_0 __arg1_0
+      | wal_checkpoint.WalCkptStep.Done _ => fail panic
+      | wal_checkpoint.WalCkptStep.Failed _ => fail panic
+    | wal_checkpoint.WalCkptStep.Done __self_0 =>
+      match other with
+      | wal_checkpoint.WalCkptStep.Emit _ => fail panic
+      | wal_checkpoint.WalCkptStep.Done __arg1_0 =>
+        wal_checkpoint.CkptResult.Insts.CoreCmpPartialEqCkptResult.eq __self_0
+          __arg1_0
+      | wal_checkpoint.WalCkptStep.Failed _ => fail panic
+    | wal_checkpoint.WalCkptStep.Failed __self_0 =>
+      match other with
+      | wal_checkpoint.WalCkptStep.Emit _ => fail panic
+      | wal_checkpoint.WalCkptStep.Done _ => fail panic
+      | wal_checkpoint.WalCkptStep.Failed __arg1_0 =>
+        wal_checkpoint.CkptError.Insts.CoreCmpPartialEqCkptError.eq __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::WalCkptStep> for turso_protocols::wal_checkpoint::WalCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:29-208:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptStep.Insts.CoreCmpPartialEqWalCkptStep :
+  core.cmp.PartialEq wal_checkpoint.WalCkptStep wal_checkpoint.WalCkptStep := {
+  eq := wal_checkpoint.WalCkptStep.Insts.CoreCmpPartialEqWalCkptStep.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::WalCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:29-208:38 -/
+@[reducible]
+def wal_checkpoint.WalCkptStep.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.WalCkptStep := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptStep}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:40-208:42
+    Visibility: public -/
+def wal_checkpoint.WalCkptStep.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.WalCkptStep) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::WalCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 208:40-208:42 -/
+@[reducible]
+def wal_checkpoint.WalCkptStep.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.WalCkptStep := {
+  partialEqInst := wal_checkpoint.WalCkptStep.Insts.CoreCmpPartialEqWalCkptStep
+  assert_fields_are_eq :=
+    wal_checkpoint.WalCkptStep.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptCore}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 215:9-215:14
+    Visibility: public -/
+def wal_checkpoint.WalCkptCore.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.WalCkptCore) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  let dyn := Dyn.mk _ wal_checkpoint.WalCkptPhase.Insts.CoreFmtDebug self.phase
+  let dyn1 := Dyn.mk _ wal_checkpoint.WalCkptCfg.Insts.CoreFmtDebug self.cfg
+  let dyn2 := Dyn.mk _ core.fmt.DebugU64 self.min_frame
+  let dyn3 := Dyn.mk _ core.fmt.DebugU64 self.max_frame
+  let dyn4 := Dyn.mk _ core.fmt.DebugU64 self.wal_max
+  let dyn5 := Dyn.mk _ core.fmt.DebugBool self.guard_held
+  let dyn6 := Dyn.mk _ core.fmt.DebugBool self.restart_held
+  let dyn7 :=
+    Dyn.mk _ (core.fmt.DebugShared (core.option.Option.Insts.CoreFmtDebug
+      wal_checkpoint.WalCkptEffectResult.Insts.CoreFmtDebug)) self.result
+  let s :=
+    Array.to_slice
+      (Array.make 8#usize [ dyn, dyn1, dyn2, dyn3, dyn4, dyn5, dyn6, dyn7 ])
+  core.fmt.Formatter.debug_struct_fields_finish f (toStr
+    "WalCkptCore phase cfg min_frame max_frame wal_max guard_held restart_held result")
+    s
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::WalCkptCore}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 215:9-215:14 -/
+@[reducible]
+def wal_checkpoint.WalCkptCore.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.WalCkptCore := {
+  fmt := wal_checkpoint.WalCkptCore.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::new]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 228:4-239:5
+    Visibility: public -/
+def wal_checkpoint.WalCkptCore.new
+  (cfg : wal_checkpoint.WalCkptCfg) : Result wal_checkpoint.WalCkptCore := do
+  ok
+    {
+      phase := wal_checkpoint.WalCkptPhase.Start,
+      cfg,
+      min_frame := 0#u64,
+      max_frame := 0#u64,
+      wal_max := 0#u64,
+      guard_held := false,
+      restart_held := false,
+      result := none
+    }
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::take_result]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 418:4-420:5 -/
+def wal_checkpoint.WalCkptCore.take_result
+  (self : wal_checkpoint.WalCkptCore) :
+  Result (wal_checkpoint.WalCkptEffectResult × wal_checkpoint.WalCkptCore)
+  := do
+  let (o, o1) := core.option.Option.take self.result
+  let wcer ← core.option.Option.expect o (toStr "effect result missing")
+  ok (wcer, { self with result := o1 })
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::emit]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 413:4-416:5 -/
+def wal_checkpoint.WalCkptCore.emit
+  (self : wal_checkpoint.WalCkptCore) (next : wal_checkpoint.WalCkptPhase)
+  (effect : wal_checkpoint.WalCkptEffect) :
+  Result ((Option wal_checkpoint.WalCkptStep) × wal_checkpoint.WalCkptCore)
+  := do
+  ok (some (wal_checkpoint.WalCkptStep.Emit effect),
+    { self with phase := next })
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::fail_with]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 400:4-411:5 -/
+def wal_checkpoint.WalCkptCore.fail_with
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S)
+  (self : wal_checkpoint.WalCkptCore) (sh : S) (e : wal_checkpoint.CkptError) :
+  Result ((Option wal_checkpoint.WalCkptStep) × wal_checkpoint.WalCkptCore ×
+    S)
+  := do
+  let (b, sh1) ←
+    if self.restart_held
+    then do
+         let sh2 ← WalCkptSharedInst.end_restart sh
+         ok (false, sh2)
+    else ok (self.restart_held, sh)
+  if self.guard_held
+  then
+    let sh2 ← WalCkptSharedInst.release_guard sh1
+    ok (some (wal_checkpoint.WalCkptStep.Failed e),
+      {
+        self
+          with
+          phase := wal_checkpoint.WalCkptPhase.Failed,
+          guard_held := false,
+          restart_held := b
+      }, sh2)
+  else
+    ok (some (wal_checkpoint.WalCkptStep.Failed e),
+      {
+        self
+          with
+          phase := wal_checkpoint.WalCkptPhase.Failed, restart_held := b
+      }, sh1)
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::finish]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 395:4-398:5 -/
+def wal_checkpoint.WalCkptCore.finish
+  (self : wal_checkpoint.WalCkptCore) (r : wal_checkpoint.CkptResult) :
+  Result ((Option wal_checkpoint.WalCkptStep) × wal_checkpoint.WalCkptCore)
+  := do
+  ok (some (wal_checkpoint.WalCkptStep.Done r),
+    { self with phase := wal_checkpoint.WalCkptPhase.Done })
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::finalize]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 371:4-393:5 -/
+def wal_checkpoint.WalCkptCore.finalize
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S)
+  (self : wal_checkpoint.WalCkptCore) (sh : S) :
+  Result ((Option wal_checkpoint.WalCkptStep) × wal_checkpoint.WalCkptCore ×
+    S)
+  := do
+  let sh1 ← WalCkptSharedInst.bump_epoch sh
+  let before ← self.min_frame - 1#u64
+  let backfilled ←
+    if self.max_frame > before
+    then self.max_frame - before
+    else ok 0#u64
+  let (b, sh2) ←
+    if self.wal_max != self.max_frame
+    then
+      if backfilled = 0#u64
+      then
+        if self.restart_held
+        then ok (self.guard_held, sh1)
+        else do
+             let sh3 ← WalCkptSharedInst.release_guard sh1
+             ok (false, sh3)
+      else ok (self.guard_held, sh1)
+    else ok (self.guard_held, sh1)
+  let (o, self1) ←
+    wal_checkpoint.WalCkptCore.finish { self with guard_held := b }
+      {
+        wal_max := self.wal_max,
+        total := self.max_frame,
+        backfilled,
+        restart_held := self.restart_held,
+        guard_held := b
+      }
+  ok (o, self1, sh2)
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::determine_result]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 353:4-369:5 -/
+def wal_checkpoint.WalCkptCore.determine_result
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S)
+  (self : wal_checkpoint.WalCkptCore) (sh : S) :
+  Result ((Option wal_checkpoint.WalCkptStep) × wal_checkpoint.WalCkptCore ×
+    S)
+  := do
+  let (i, sh1) ← WalCkptSharedInst.max_frame sh
+  let b ← wal_checkpoint.requires_all self.cfg.mode
+  if b
+  then
+    if i != self.max_frame
+    then
+      wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst
+        { self with wal_max := i } sh1 wal_checkpoint.CkptError.Busy
+    else
+      let b1 ← wal_checkpoint.restarts_log self.cfg.mode
+      if b1
+      then
+        let (b2, sh2) ←
+          wal_checkpoint.lock_restart WalCkptSharedInst.CkptSlotsSharedInst sh1
+        if b2
+        then
+          ok (none,
+            {
+              self
+                with
+                phase := wal_checkpoint.WalCkptPhase.Finalize,
+                wal_max := i,
+                restart_held := true
+            }, sh2)
+        else
+          wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst
+            { self with wal_max := i } sh2 wal_checkpoint.CkptError.Busy
+      else
+        ok (none,
+          {
+            self
+              with
+              phase := wal_checkpoint.WalCkptPhase.Finalize, wal_max := i
+          }, sh1)
+  else
+    let b1 ← wal_checkpoint.restarts_log self.cfg.mode
+    if b1
+    then
+      let (b2, sh2) ←
+        wal_checkpoint.lock_restart WalCkptSharedInst.CkptSlotsSharedInst sh1
+      if b2
+      then
+        ok (none,
+          {
+            self
+              with
+              phase := wal_checkpoint.WalCkptPhase.Finalize,
+              wal_max := i,
+              restart_held := true
+          }, sh2)
+      else
+        wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst
+          { self with wal_max := i } sh2 wal_checkpoint.CkptError.Busy
+    else
+      ok (none,
+        { self with phase := wal_checkpoint.WalCkptPhase.Finalize, wal_max := i
+        }, sh1)
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::start]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 292:4-351:5 -/
+def wal_checkpoint.WalCkptCore.start
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S)
+  (self : wal_checkpoint.WalCkptCore) (sh : S) :
+  Result ((Option wal_checkpoint.WalCkptStep) × wal_checkpoint.WalCkptCore ×
+    S)
+  := do
+  let (max_frame, sh1) ← WalCkptSharedInst.max_frame sh
+  let (nbackfills, sh2) ← WalCkptSharedInst.nbackfills sh1
+  massert ((¬ self.cfg.held_lock) || (max_frame > nbackfills))
+  let sh3 ← if self.cfg.held_lock
+              then ok sh2
+              else ok sh2
+  if max_frame <= nbackfills
+  then
+    let b ← wal_checkpoint.restarts_log self.cfg.mode
+    if b
+    then
+      let b1 ← wal_checkpoint.requires_all self.cfg.mode
+      let (b2, sh4) ← WalCkptSharedInst.acquire_guard sh3 b1
+      if b2
+      then
+        let (snapshot_max, sh5) ← WalCkptSharedInst.max_frame sh4
+        let (max, sh6) ←
+          wal_checkpoint.max_safe_frame WalCkptSharedInst.CkptSlotsSharedInst
+            sh5 snapshot_max
+        let (nbackfills1, sh7) ← WalCkptSharedInst.nbackfills sh6
+        match self.cfg.mode with
+        | wal_checkpoint.CkptMode.Passive o =>
+          let (sh8, max1) ←
+            match o with
+            | none => ok (sh7, max)
+            | some upper =>
+              do
+              let i ← if max > upper
+                        then ok upper
+                        else ok max
+              ok (sh7, i)
+          let (o1, sh9) ← WalCkptSharedInst.frame_cap sh8
+          let (sh10, max2) ←
+            match o1 with
+            | none => ok (sh9, max1)
+            | some cap =>
+              do
+              let max3 ← if max1 > cap
+                           then ok cap
+                           else ok max1
+              let i ← if max3 < nbackfills1
+                        then ok nbackfills1
+                        else ok max3
+              ok (sh9, i)
+          let i ← nbackfills1 + 1#u64
+          let (o2, self1) ←
+            wal_checkpoint.WalCkptCore.emit
+              { self with min_frame := i, max_frame := max2, guard_held := true
+              } wal_checkpoint.WalCkptPhase.AwaitPages
+              (wal_checkpoint.WalCkptEffect.PrepareBackfill i max2)
+          ok (o2, self1, sh10)
+        | wal_checkpoint.CkptMode.Full =>
+          let (o, sh8) ← WalCkptSharedInst.frame_cap sh7
+          let (sh9, max1) ←
+            match o with
+            | none => ok (sh8, max)
+            | some cap =>
+              do
+              let max2 ← if max > cap
+                           then ok cap
+                           else ok max
+              let i ← if max2 < nbackfills1
+                        then ok nbackfills1
+                        else ok max2
+              ok (sh8, i)
+          let i ← nbackfills1 + 1#u64
+          let (o1, self1) ←
+            wal_checkpoint.WalCkptCore.emit
+              { self with min_frame := i, max_frame := max1, guard_held := true
+              } wal_checkpoint.WalCkptPhase.AwaitPages
+              (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+          ok (o1, self1, sh9)
+        | wal_checkpoint.CkptMode.Restart =>
+          let (o, sh8) ← WalCkptSharedInst.frame_cap sh7
+          let (sh9, max1) ←
+            match o with
+            | none => ok (sh8, max)
+            | some cap =>
+              do
+              let max2 ← if max > cap
+                           then ok cap
+                           else ok max
+              let i ← if max2 < nbackfills1
+                        then ok nbackfills1
+                        else ok max2
+              ok (sh8, i)
+          let i ← nbackfills1 + 1#u64
+          let (o1, self1) ←
+            wal_checkpoint.WalCkptCore.emit
+              { self with min_frame := i, max_frame := max1, guard_held := true
+              } wal_checkpoint.WalCkptPhase.AwaitPages
+              (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+          ok (o1, self1, sh9)
+        | wal_checkpoint.CkptMode.Truncate o =>
+          match o with
+          | none =>
+            let (o1, sh8) ← WalCkptSharedInst.frame_cap sh7
+            let (sh9, max1) ←
+              match o1 with
+              | none => ok (sh8, max)
+              | some cap =>
+                do
+                let max2 ← if max > cap
+                             then ok cap
+                             else ok max
+                let i ←
+                  if max2 < nbackfills1
+                  then ok nbackfills1
+                  else ok max2
+                ok (sh8, i)
+            let i ← nbackfills1 + 1#u64
+            let (o2, self1) ←
+              wal_checkpoint.WalCkptCore.emit
+                {
+                  self
+                    with
+                    min_frame := i, max_frame := max1, guard_held := true
+                } wal_checkpoint.WalCkptPhase.AwaitPages
+                (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+            ok (o2, self1, sh9)
+          | some upper =>
+            if max > upper
+            then
+              wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst
+                { self with guard_held := true } sh7
+                wal_checkpoint.CkptError.Busy
+            else
+              let (o1, sh8) ← WalCkptSharedInst.frame_cap sh7
+              let (sh9, max1) ←
+                match o1 with
+                | none => ok (sh8, max)
+                | some cap =>
+                  do
+                  let max2 ← if max > cap
+                               then ok cap
+                               else ok max
+                  let i ←
+                    if max2 < nbackfills1
+                    then ok nbackfills1
+                    else ok max2
+                  ok (sh8, i)
+              let i ← nbackfills1 + 1#u64
+              let (o2, self1) ←
+                wal_checkpoint.WalCkptCore.emit
+                  {
+                    self
+                      with
+                      min_frame := i, max_frame := max1, guard_held := true
+                  } wal_checkpoint.WalCkptPhase.AwaitPages
+                  (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+              ok (o2, self1, sh9)
+      else
+        wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst self sh4
+          wal_checkpoint.CkptError.Busy
+    else
+      let (o, self1) ←
+        wal_checkpoint.WalCkptCore.finish self
+          {
+            wal_max := max_frame,
+            total := nbackfills,
+            backfilled := 0#u64,
+            restart_held := false,
+            guard_held := false
+          }
+      ok (o, self1, sh3)
+  else
+    let b ← wal_checkpoint.requires_all self.cfg.mode
+    let (b1, sh4) ← WalCkptSharedInst.acquire_guard sh3 b
+    if b1
+    then
+      let (snapshot_max, sh5) ← WalCkptSharedInst.max_frame sh4
+      let (max, sh6) ←
+        wal_checkpoint.max_safe_frame WalCkptSharedInst.CkptSlotsSharedInst sh5
+          snapshot_max
+      let (nbackfills1, sh7) ← WalCkptSharedInst.nbackfills sh6
+      match self.cfg.mode with
+      | wal_checkpoint.CkptMode.Passive o =>
+        let (sh8, max1) ←
+          match o with
+          | none => ok (sh7, max)
+          | some upper =>
+            do
+            let i ← if max > upper
+                      then ok upper
+                      else ok max
+            ok (sh7, i)
+        let (o1, sh9) ← WalCkptSharedInst.frame_cap sh8
+        let (sh10, max2) ←
+          match o1 with
+          | none => ok (sh9, max1)
+          | some cap =>
+            do
+            let max3 ← if max1 > cap
+                         then ok cap
+                         else ok max1
+            let i ← if max3 < nbackfills1
+                      then ok nbackfills1
+                      else ok max3
+            ok (sh9, i)
+        let i ← nbackfills1 + 1#u64
+        let (o2, self1) ←
+          wal_checkpoint.WalCkptCore.emit
+            { self with min_frame := i, max_frame := max2, guard_held := true }
+            wal_checkpoint.WalCkptPhase.AwaitPages
+            (wal_checkpoint.WalCkptEffect.PrepareBackfill i max2)
+        ok (o2, self1, sh10)
+      | wal_checkpoint.CkptMode.Full =>
+        let (o, sh8) ← WalCkptSharedInst.frame_cap sh7
+        let (sh9, max1) ←
+          match o with
+          | none => ok (sh8, max)
+          | some cap =>
+            do
+            let max2 ← if max > cap
+                         then ok cap
+                         else ok max
+            let i ← if max2 < nbackfills1
+                      then ok nbackfills1
+                      else ok max2
+            ok (sh8, i)
+        let i ← nbackfills1 + 1#u64
+        let (o1, self1) ←
+          wal_checkpoint.WalCkptCore.emit
+            { self with min_frame := i, max_frame := max1, guard_held := true }
+            wal_checkpoint.WalCkptPhase.AwaitPages
+            (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+        ok (o1, self1, sh9)
+      | wal_checkpoint.CkptMode.Restart =>
+        let (o, sh8) ← WalCkptSharedInst.frame_cap sh7
+        let (sh9, max1) ←
+          match o with
+          | none => ok (sh8, max)
+          | some cap =>
+            do
+            let max2 ← if max > cap
+                         then ok cap
+                         else ok max
+            let i ← if max2 < nbackfills1
+                      then ok nbackfills1
+                      else ok max2
+            ok (sh8, i)
+        let i ← nbackfills1 + 1#u64
+        let (o1, self1) ←
+          wal_checkpoint.WalCkptCore.emit
+            { self with min_frame := i, max_frame := max1, guard_held := true }
+            wal_checkpoint.WalCkptPhase.AwaitPages
+            (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+        ok (o1, self1, sh9)
+      | wal_checkpoint.CkptMode.Truncate o =>
+        match o with
+        | none =>
+          let (o1, sh8) ← WalCkptSharedInst.frame_cap sh7
+          let (sh9, max1) ←
+            match o1 with
+            | none => ok (sh8, max)
+            | some cap =>
+              do
+              let max2 ← if max > cap
+                           then ok cap
+                           else ok max
+              let i ← if max2 < nbackfills1
+                        then ok nbackfills1
+                        else ok max2
+              ok (sh8, i)
+          let i ← nbackfills1 + 1#u64
+          let (o2, self1) ←
+            wal_checkpoint.WalCkptCore.emit
+              { self with min_frame := i, max_frame := max1, guard_held := true
+              } wal_checkpoint.WalCkptPhase.AwaitPages
+              (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+          ok (o2, self1, sh9)
+        | some upper =>
+          if max > upper
+          then
+            wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst
+              { self with guard_held := true } sh7
+              wal_checkpoint.CkptError.Busy
+          else
+            let (o1, sh8) ← WalCkptSharedInst.frame_cap sh7
+            let (sh9, max1) ←
+              match o1 with
+              | none => ok (sh8, max)
+              | some cap =>
+                do
+                let max2 ← if max > cap
+                             then ok cap
+                             else ok max
+                let i ←
+                  if max2 < nbackfills1
+                  then ok nbackfills1
+                  else ok max2
+                ok (sh8, i)
+            let i ← nbackfills1 + 1#u64
+            let (o2, self1) ←
+              wal_checkpoint.WalCkptCore.emit
+                {
+                  self
+                    with
+                    min_frame := i, max_frame := max1, guard_held := true
+                } wal_checkpoint.WalCkptPhase.AwaitPages
+                (wal_checkpoint.WalCkptEffect.PrepareBackfill i max1)
+            ok (o2, self1, sh9)
+    else
+      wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst self sh4
+        wal_checkpoint.CkptError.Busy
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::step_once]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 254:4-290:5 -/
+def wal_checkpoint.WalCkptCore.step_once
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S)
+  (self : wal_checkpoint.WalCkptCore) (sh : S) :
+  Result ((Option wal_checkpoint.WalCkptStep) × wal_checkpoint.WalCkptCore ×
+    S)
+  := do
+  match self.phase with
+  | wal_checkpoint.WalCkptPhase.Start =>
+    wal_checkpoint.WalCkptCore.start WalCkptSharedInst self sh
+  | wal_checkpoint.WalCkptPhase.AwaitPages =>
+    let (wcer, self1) ← wal_checkpoint.WalCkptCore.take_result self
+    match wcer with
+    | wal_checkpoint.WalCkptEffectResult.Ok => fail panic
+    | wal_checkpoint.WalCkptEffectResult.Pages n =>
+      if n > 0#u64
+      then
+        if self1.cfg.sync_off
+        then
+          let (o, self2) ←
+            wal_checkpoint.WalCkptCore.emit self1
+              wal_checkpoint.WalCkptPhase.AwaitBackfill
+              wal_checkpoint.WalCkptEffect.Backfill
+          ok (o, self2, sh)
+        else
+          let (o, self2) ←
+            wal_checkpoint.WalCkptCore.emit self1
+              wal_checkpoint.WalCkptPhase.AwaitSyncWal
+              wal_checkpoint.WalCkptEffect.SyncWal
+          ok (o, self2, sh)
+      else
+        let (o, self2) ←
+          wal_checkpoint.WalCkptCore.emit self1
+            wal_checkpoint.WalCkptPhase.AwaitBackfill
+            wal_checkpoint.WalCkptEffect.Backfill
+        ok (o, self2, sh)
+    | wal_checkpoint.WalCkptEffectResult.Err =>
+      wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst self1 sh
+        wal_checkpoint.CkptError.Io
+  | wal_checkpoint.WalCkptPhase.AwaitSyncWal =>
+    let (wcer, self1) ← wal_checkpoint.WalCkptCore.take_result self
+    match wcer with
+    | wal_checkpoint.WalCkptEffectResult.Ok =>
+      let (o, self2) ←
+        wal_checkpoint.WalCkptCore.emit self1
+          wal_checkpoint.WalCkptPhase.AwaitBackfill
+          wal_checkpoint.WalCkptEffect.Backfill
+      ok (o, self2, sh)
+    | wal_checkpoint.WalCkptEffectResult.Pages _ => fail panic
+    | wal_checkpoint.WalCkptEffectResult.Err =>
+      wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst self1 sh
+        wal_checkpoint.CkptError.Io
+  | wal_checkpoint.WalCkptPhase.AwaitBackfill =>
+    let (wcer, self1) ← wal_checkpoint.WalCkptCore.take_result self
+    match wcer with
+    | wal_checkpoint.WalCkptEffectResult.Ok =>
+      ok (none,
+        { self1 with phase := wal_checkpoint.WalCkptPhase.DetermineResult },
+        sh)
+    | wal_checkpoint.WalCkptEffectResult.Pages _ => fail panic
+    | wal_checkpoint.WalCkptEffectResult.Err =>
+      wal_checkpoint.WalCkptCore.fail_with WalCkptSharedInst self1 sh
+        wal_checkpoint.CkptError.Io
+  | wal_checkpoint.WalCkptPhase.DetermineResult =>
+    wal_checkpoint.WalCkptCore.determine_result WalCkptSharedInst self sh
+  | wal_checkpoint.WalCkptPhase.Finalize =>
+    wal_checkpoint.WalCkptCore.finalize WalCkptSharedInst self sh
+  | wal_checkpoint.WalCkptPhase.Done => fail panic
+  | wal_checkpoint.WalCkptPhase.Failed => fail panic
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::step]: loop body 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 242:8-246:9
+    Visibility: public -/
+@[rust_loop_body]
+def wal_checkpoint.WalCkptCore.step_loop.body
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S) (sh : S)
+  (self : wal_checkpoint.WalCkptCore) :
+  Result (ControlFlow (S × wal_checkpoint.WalCkptCore)
+    (wal_checkpoint.WalCkptStep × wal_checkpoint.WalCkptCore × S))
+  := do
+  let (o, self1, sh1) ←
+    wal_checkpoint.WalCkptCore.step_once WalCkptSharedInst self sh
+  match o with
+  | none => ok (cont (sh1, self1))
+  | some wcs => ok (done (wcs, self1, sh1))
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::step]: loop 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 242:8-246:9
+    Visibility: public -/
+@[rust_loop]
+def wal_checkpoint.WalCkptCore.step_loop
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S) (sh : S)
+  (self : wal_checkpoint.WalCkptCore) :
+  Result (wal_checkpoint.WalCkptStep × wal_checkpoint.WalCkptCore × S)
+  := do
+  loop
+    (fun (sh1, self1) => wal_checkpoint.WalCkptCore.step_loop.body
+      WalCkptSharedInst sh1 self1)
+    (sh, self)
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::step]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 241:4-247:5
+    Visibility: public -/
+@[reducible]
+def wal_checkpoint.WalCkptCore.step
+  {S : Type _} (WalCkptSharedInst : wal_checkpoint.WalCkptShared S)
+  (self : wal_checkpoint.WalCkptCore) (sh : S) :
+  Result (wal_checkpoint.WalCkptStep × wal_checkpoint.WalCkptCore × S)
+  := do
+  wal_checkpoint.WalCkptCore.step_loop WalCkptSharedInst sh self
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::WalCkptCore}::complete]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 249:4-252:5
+    Visibility: public -/
+def wal_checkpoint.WalCkptCore.complete
+  (self : wal_checkpoint.WalCkptCore) (r : wal_checkpoint.WalCkptEffectResult)
+  :
+  Result wal_checkpoint.WalCkptCore
+  := do
+  let b := core.option.Option.is_none self.result
+  massert b
+  ok { self with result := (some r) }
+
+/-- [turso_protocols::wal_checkpoint::finish_restart]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 434:0-438:1
+    Visibility: public -/
+def wal_checkpoint.finish_restart
+  {S : Type _} (RestartSharedInst : wal_checkpoint.RestartShared S) (sh : S) :
+  Result S
+  := do
+  let sh1 ← RestartSharedInst.apply_restart sh
+  let sh2 ← RestartSharedInst.bump_epoch sh1
+  RestartSharedInst.end_restart sh2
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptCfg}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:9-451:14
+    Visibility: public -/
+def wal_checkpoint.PagerCkptCfg.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.PagerCkptCfg) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  let dyn := Dyn.mk _ wal_checkpoint.CkptMode.Insts.CoreFmtDebug self.mode
+  let dyn1 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) self.sync_off
+  core.fmt.Formatter.debug_struct_field2_finish f (toStr
+    "PagerCkptCfg mode sync_off") dyn dyn1
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:9-451:14 -/
+@[reducible]
+def wal_checkpoint.PagerCkptCfg.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.PagerCkptCfg := {
+  fmt := wal_checkpoint.PagerCkptCfg.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptCfg}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:16-451:21
+    Visibility: public -/
+def wal_checkpoint.PagerCkptCfg.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.PagerCkptCfg) :
+  Result wal_checkpoint.PagerCkptCfg
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:16-451:21 -/
+@[reducible]
+def wal_checkpoint.PagerCkptCfg.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.PagerCkptCfg := {
+  clone := wal_checkpoint.PagerCkptCfg.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::PagerCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:23-451:27 -/
+@[reducible]
+def wal_checkpoint.PagerCkptCfg.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.PagerCkptCfg := {
+  cloneInst := wal_checkpoint.PagerCkptCfg.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptCfg> for turso_protocols::wal_checkpoint::PagerCkptCfg}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:29-451:38
+    Visibility: public -/
+def wal_checkpoint.PagerCkptCfg.Insts.CoreCmpPartialEqPagerCkptCfg.eq
+  (self : wal_checkpoint.PagerCkptCfg) (other : wal_checkpoint.PagerCkptCfg) :
+  Result Bool
+  := do
+  if self.sync_off = other.sync_off
+  then
+    wal_checkpoint.CkptMode.Insts.CoreCmpPartialEqCkptMode.eq self.mode
+      other.mode
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptCfg> for turso_protocols::wal_checkpoint::PagerCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:29-451:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptCfg.Insts.CoreCmpPartialEqPagerCkptCfg :
+  core.cmp.PartialEq wal_checkpoint.PagerCkptCfg wal_checkpoint.PagerCkptCfg
+  := {
+  eq := wal_checkpoint.PagerCkptCfg.Insts.CoreCmpPartialEqPagerCkptCfg.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::PagerCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:29-451:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptCfg.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.PagerCkptCfg := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptCfg}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:40-451:42
+    Visibility: public -/
+def wal_checkpoint.PagerCkptCfg.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.PagerCkptCfg) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptCfg}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 451:40-451:42 -/
+@[reducible]
+def wal_checkpoint.PagerCkptCfg.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.PagerCkptCfg := {
+  partialEqInst :=
+    wal_checkpoint.PagerCkptCfg.Insts.CoreCmpPartialEqPagerCkptCfg
+  assert_fields_are_eq :=
+    wal_checkpoint.PagerCkptCfg.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptPhase}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:9-457:14
+    Visibility: public -/
+def wal_checkpoint.PagerCkptPhase.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.PagerCkptPhase) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.PagerCkptPhase.Start =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      0#usize
+  | wal_checkpoint.PagerCkptPhase.AwaitTruncateDb =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      6#usize
+  | wal_checkpoint.PagerCkptPhase.AwaitSyncDb =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      22#usize
+  | wal_checkpoint.PagerCkptPhase.AwaitProof =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      34#usize
+  | wal_checkpoint.PagerCkptPhase.TruncateWal =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      45#usize
+  | wal_checkpoint.PagerCkptPhase.AwaitTruncateWal =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      57#usize
+  | wal_checkpoint.PagerCkptPhase.Finalize =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      74#usize
+  | wal_checkpoint.PagerCkptPhase.Done =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      83#usize
+  | wal_checkpoint.PagerCkptPhase.Failed =>
+    core.fmt.Formatter.debug_c_like_enum_write_str f (toStr
+      "Start AwaitTruncateDb AwaitSyncDb AwaitProof TruncateWal AwaitTruncateWal Finalize Done Failed")
+      88#usize
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:9-457:14 -/
+@[reducible]
+def wal_checkpoint.PagerCkptPhase.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.PagerCkptPhase := {
+  fmt := wal_checkpoint.PagerCkptPhase.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptPhase}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:16-457:21
+    Visibility: public -/
+def wal_checkpoint.PagerCkptPhase.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.PagerCkptPhase) :
+  Result wal_checkpoint.PagerCkptPhase
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:16-457:21 -/
+@[reducible]
+def wal_checkpoint.PagerCkptPhase.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.PagerCkptPhase := {
+  clone := wal_checkpoint.PagerCkptPhase.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::PagerCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:23-457:27 -/
+@[reducible]
+def wal_checkpoint.PagerCkptPhase.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.PagerCkptPhase := {
+  cloneInst := wal_checkpoint.PagerCkptPhase.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptPhase> for turso_protocols::wal_checkpoint::PagerCkptPhase}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:29-457:38
+    Visibility: public -/
+def wal_checkpoint.PagerCkptPhase.Insts.CoreCmpPartialEqPagerCkptPhase.eq
+  (self : wal_checkpoint.PagerCkptPhase)
+  (other : wal_checkpoint.PagerCkptPhase) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptPhase> for turso_protocols::wal_checkpoint::PagerCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:29-457:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptPhase.Insts.CoreCmpPartialEqPagerCkptPhase :
+  core.cmp.PartialEq wal_checkpoint.PagerCkptPhase
+  wal_checkpoint.PagerCkptPhase := {
+  eq := wal_checkpoint.PagerCkptPhase.Insts.CoreCmpPartialEqPagerCkptPhase.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::PagerCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:29-457:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptPhase.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.PagerCkptPhase := {
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptPhase}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 457:40-457:42 -/
+@[reducible]
+impl_def wal_checkpoint.PagerCkptPhase.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.PagerCkptPhase := {
+  partialEqInst :=
+    wal_checkpoint.PagerCkptPhase.Insts.CoreCmpPartialEqPagerCkptPhase
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    wal_checkpoint.PagerCkptPhase.Insts.CoreCmpEq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptEffect}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:9-470:14
+    Visibility: public -/
+def wal_checkpoint.PagerCkptEffect.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.PagerCkptEffect) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.PagerCkptEffect.TruncateDb =>
+    core.fmt.Formatter.write_str f (toStr "TruncateDb")
+  | wal_checkpoint.PagerCkptEffect.SyncDb =>
+    core.fmt.Formatter.write_str f (toStr "SyncDb")
+  | wal_checkpoint.PagerCkptEffect.PublishProof __self_0 =>
+    let __self_01 := Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU64) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr
+      "PublishProof max_frame") __self_01
+  | wal_checkpoint.PagerCkptEffect.TruncateWal =>
+    core.fmt.Formatter.write_str f (toStr "TruncateWal")
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:9-470:14 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffect.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.PagerCkptEffect := {
+  fmt := wal_checkpoint.PagerCkptEffect.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptEffect}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:16-470:21
+    Visibility: public -/
+def wal_checkpoint.PagerCkptEffect.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.PagerCkptEffect) :
+  Result wal_checkpoint.PagerCkptEffect
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:16-470:21 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffect.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.PagerCkptEffect := {
+  clone := wal_checkpoint.PagerCkptEffect.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::PagerCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:23-470:27 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffect.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.PagerCkptEffect := {
+  cloneInst := wal_checkpoint.PagerCkptEffect.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptEffect> for turso_protocols::wal_checkpoint::PagerCkptEffect}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:29-470:38
+    Visibility: public -/
+def wal_checkpoint.PagerCkptEffect.Insts.CoreCmpPartialEqPagerCkptEffect.eq
+  (self : wal_checkpoint.PagerCkptEffect)
+  (other : wal_checkpoint.PagerCkptEffect) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_checkpoint.PagerCkptEffect.TruncateDb => ok true
+    | wal_checkpoint.PagerCkptEffect.SyncDb => ok true
+    | wal_checkpoint.PagerCkptEffect.PublishProof __self_0 =>
+      match other with
+      | wal_checkpoint.PagerCkptEffect.TruncateDb => ok true
+      | wal_checkpoint.PagerCkptEffect.SyncDb => ok true
+      | wal_checkpoint.PagerCkptEffect.PublishProof __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | wal_checkpoint.PagerCkptEffect.TruncateWal => ok true
+    | wal_checkpoint.PagerCkptEffect.TruncateWal => ok true
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptEffect> for turso_protocols::wal_checkpoint::PagerCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:29-470:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffect.Insts.CoreCmpPartialEqPagerCkptEffect :
+  core.cmp.PartialEq wal_checkpoint.PagerCkptEffect
+  wal_checkpoint.PagerCkptEffect := {
+  eq := wal_checkpoint.PagerCkptEffect.Insts.CoreCmpPartialEqPagerCkptEffect.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::PagerCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:29-470:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffect.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.PagerCkptEffect := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptEffect}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:40-470:42
+    Visibility: public -/
+def wal_checkpoint.PagerCkptEffect.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.PagerCkptEffect) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptEffect}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 470:40-470:42 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffect.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.PagerCkptEffect := {
+  partialEqInst :=
+    wal_checkpoint.PagerCkptEffect.Insts.CoreCmpPartialEqPagerCkptEffect
+  assert_fields_are_eq :=
+    wal_checkpoint.PagerCkptEffect.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptEffectResult}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:9-483:14
+    Visibility: public -/
+def wal_checkpoint.PagerCkptEffectResult.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.PagerCkptEffectResult) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.PagerCkptEffectResult.Ok =>
+    core.fmt.Formatter.write_str f (toStr "Ok")
+  | wal_checkpoint.PagerCkptEffectResult.Err =>
+    core.fmt.Formatter.write_str f (toStr "Err")
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:9-483:14 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffectResult.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.PagerCkptEffectResult := {
+  fmt := wal_checkpoint.PagerCkptEffectResult.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptEffectResult}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:16-483:21
+    Visibility: public -/
+def wal_checkpoint.PagerCkptEffectResult.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.PagerCkptEffectResult) :
+  Result wal_checkpoint.PagerCkptEffectResult
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:16-483:21 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffectResult.Insts.CoreCloneClone :
+  core.clone.Clone wal_checkpoint.PagerCkptEffectResult := {
+  clone := wal_checkpoint.PagerCkptEffectResult.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::PagerCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:23-483:27 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffectResult.Insts.CoreMarkerCopy :
+  core.marker.Copy wal_checkpoint.PagerCkptEffectResult := {
+  cloneInst := wal_checkpoint.PagerCkptEffectResult.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptEffectResult> for turso_protocols::wal_checkpoint::PagerCkptEffectResult}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:29-483:38
+    Visibility: public -/
+def
+  wal_checkpoint.PagerCkptEffectResult.Insts.CoreCmpPartialEqPagerCkptEffectResult.eq
+  (self : wal_checkpoint.PagerCkptEffectResult)
+  (other : wal_checkpoint.PagerCkptEffectResult) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptEffectResult> for turso_protocols::wal_checkpoint::PagerCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:29-483:38 -/
+@[reducible]
+def
+  wal_checkpoint.PagerCkptEffectResult.Insts.CoreCmpPartialEqPagerCkptEffectResult
+  : core.cmp.PartialEq wal_checkpoint.PagerCkptEffectResult
+  wal_checkpoint.PagerCkptEffectResult := {
+  eq :=
+    wal_checkpoint.PagerCkptEffectResult.Insts.CoreCmpPartialEqPagerCkptEffectResult.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::PagerCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:29-483:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptEffectResult.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.PagerCkptEffectResult := {
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptEffectResult}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 483:40-483:42 -/
+@[reducible]
+impl_def wal_checkpoint.PagerCkptEffectResult.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.PagerCkptEffectResult := {
+  partialEqInst :=
+    wal_checkpoint.PagerCkptEffectResult.Insts.CoreCmpPartialEqPagerCkptEffectResult
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    wal_checkpoint.PagerCkptEffectResult.Insts.CoreCmpEq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptStep}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:9-489:14
+    Visibility: public -/
+def wal_checkpoint.PagerCkptStep.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.PagerCkptStep) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_checkpoint.PagerCkptStep.Emit __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared
+        wal_checkpoint.PagerCkptEffect.Insts.CoreFmtDebug) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Emit") __self_01
+  | wal_checkpoint.PagerCkptStep.Done =>
+    core.fmt.Formatter.write_str f (toStr "Done")
+  | wal_checkpoint.PagerCkptStep.Failed __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared
+        wal_checkpoint.CkptError.Insts.CoreFmtDebug) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Failed") __self_01
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:9-489:14 -/
+@[reducible]
+def wal_checkpoint.PagerCkptStep.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.PagerCkptStep := {
+  fmt := wal_checkpoint.PagerCkptStep.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptStep}::clone]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:16-489:21
+    Visibility: public -/
+def wal_checkpoint.PagerCkptStep.Insts.CoreCloneClone.clone
+  (self : wal_checkpoint.PagerCkptStep) :
+  Result wal_checkpoint.PagerCkptStep
+  := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::clone::Clone for turso_protocols::wal_checkpoint::PagerCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:16-489:21 -/
+@[reducible]
+def wal_checkpoint.PagerCkptStep.Insts.CoreCloneClone : core.clone.Clone
+  wal_checkpoint.PagerCkptStep := {
+  clone := wal_checkpoint.PagerCkptStep.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::Copy for turso_protocols::wal_checkpoint::PagerCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:23-489:27 -/
+@[reducible]
+def wal_checkpoint.PagerCkptStep.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_checkpoint.PagerCkptStep := {
+  cloneInst := wal_checkpoint.PagerCkptStep.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptStep> for turso_protocols::wal_checkpoint::PagerCkptStep}::eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:29-489:38
+    Visibility: public -/
+def wal_checkpoint.PagerCkptStep.Insts.CoreCmpPartialEqPagerCkptStep.eq
+  (self : wal_checkpoint.PagerCkptStep) (other : wal_checkpoint.PagerCkptStep)
+  :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | wal_checkpoint.PagerCkptStep.Emit __self_0 =>
+      match other with
+      | wal_checkpoint.PagerCkptStep.Emit __arg1_0 =>
+        wal_checkpoint.PagerCkptEffect.Insts.CoreCmpPartialEqPagerCkptEffect.eq
+          __self_0 __arg1_0
+      | wal_checkpoint.PagerCkptStep.Done => ok true
+      | wal_checkpoint.PagerCkptStep.Failed _ => ok true
+    | wal_checkpoint.PagerCkptStep.Done => ok true
+    | wal_checkpoint.PagerCkptStep.Failed __self_0 =>
+      match other with
+      | wal_checkpoint.PagerCkptStep.Emit _ => ok true
+      | wal_checkpoint.PagerCkptStep.Done => ok true
+      | wal_checkpoint.PagerCkptStep.Failed __arg1_0 =>
+        wal_checkpoint.CkptError.Insts.CoreCmpPartialEqCkptError.eq __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::PartialEq<turso_protocols::wal_checkpoint::PagerCkptStep> for turso_protocols::wal_checkpoint::PagerCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:29-489:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptStep.Insts.CoreCmpPartialEqPagerCkptStep :
+  core.cmp.PartialEq wal_checkpoint.PagerCkptStep wal_checkpoint.PagerCkptStep
+  := {
+  eq := wal_checkpoint.PagerCkptStep.Insts.CoreCmpPartialEqPagerCkptStep.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::marker::StructuralPartialEq for turso_protocols::wal_checkpoint::PagerCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:29-489:38 -/
+@[reducible]
+def wal_checkpoint.PagerCkptStep.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_checkpoint.PagerCkptStep := {
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptStep}::assert_fields_are_eq]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:40-489:42
+    Visibility: public -/
+def wal_checkpoint.PagerCkptStep.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : wal_checkpoint.PagerCkptStep) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::cmp::Eq for turso_protocols::wal_checkpoint::PagerCkptStep}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 489:40-489:42 -/
+@[reducible]
+def wal_checkpoint.PagerCkptStep.Insts.CoreCmpEq : core.cmp.Eq
+  wal_checkpoint.PagerCkptStep := {
+  partialEqInst :=
+    wal_checkpoint.PagerCkptStep.Insts.CoreCmpPartialEqPagerCkptStep
+  assert_fields_are_eq :=
+    wal_checkpoint.PagerCkptStep.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptCore}::fmt]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 496:9-496:14
+    Visibility: public -/
+def wal_checkpoint.PagerCkptCore.Insts.CoreFmtDebug.fmt
+  (self : wal_checkpoint.PagerCkptCore) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  let dyn :=
+    Dyn.mk _ wal_checkpoint.PagerCkptPhase.Insts.CoreFmtDebug self.phase
+  let dyn1 := Dyn.mk _ wal_checkpoint.PagerCkptCfg.Insts.CoreFmtDebug self.cfg
+  let dyn2 := Dyn.mk _ wal_checkpoint.CkptResult.Insts.CoreFmtDebug self.wal
+  let dyn3 :=
+    Dyn.mk _ (core.fmt.DebugShared (core.option.Option.Insts.CoreFmtDebug
+      wal_checkpoint.PagerCkptEffectResult.Insts.CoreFmtDebug)) self.result
+  core.fmt.Formatter.debug_struct_field4_finish f (toStr
+    "PagerCkptCore phase cfg wal result") dyn dyn1 dyn2 dyn3
+
+/-- Trait implementation: [turso_protocols::wal_checkpoint::{impl core::fmt::Debug for turso_protocols::wal_checkpoint::PagerCkptCore}]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 496:9-496:14 -/
+@[reducible]
+def wal_checkpoint.PagerCkptCore.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_checkpoint.PagerCkptCore := {
+  fmt := wal_checkpoint.PagerCkptCore.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::new]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 505:4-512:5
+    Visibility: public -/
+def wal_checkpoint.PagerCkptCore.new
+  (cfg : wal_checkpoint.PagerCkptCfg) (wal : wal_checkpoint.CkptResult) :
+  Result wal_checkpoint.PagerCkptCore
+  := do
+  ok { phase := wal_checkpoint.PagerCkptPhase.Start, cfg, wal, result := none }
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::take_result]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 641:4-643:5 -/
+def wal_checkpoint.PagerCkptCore.take_result
+  (self : wal_checkpoint.PagerCkptCore) :
+  Result (wal_checkpoint.PagerCkptEffectResult × wal_checkpoint.PagerCkptCore)
+  := do
+  let (o, o1) := core.option.Option.take self.result
+  let pcer ← core.option.Option.expect o (toStr "effect result missing")
+  ok (pcer, { self with result := o1 })
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::emit]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 636:4-639:5 -/
+def wal_checkpoint.PagerCkptCore.emit
+  (self : wal_checkpoint.PagerCkptCore) (next : wal_checkpoint.PagerCkptPhase)
+  (effect : wal_checkpoint.PagerCkptEffect) :
+  Result ((Option wal_checkpoint.PagerCkptStep) ×
+    wal_checkpoint.PagerCkptCore)
+  := do
+  ok (some (wal_checkpoint.PagerCkptStep.Emit effect),
+    { self with phase := next })
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::fail_with]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 623:4-634:5 -/
+def wal_checkpoint.PagerCkptCore.fail_with
+  {S : Type _} (PagerCkptSharedInst : wal_checkpoint.PagerCkptShared S)
+  (self : wal_checkpoint.PagerCkptCore) (sh : S) :
+  Result ((Option wal_checkpoint.PagerCkptStep) × wal_checkpoint.PagerCkptCore
+    × S)
+  := do
+  let (b, sh1) ←
+    if self.wal.restart_held
+    then do
+         let sh2 ← PagerCkptSharedInst.end_restart sh
+         ok (false, sh2)
+    else ok (self.wal.restart_held, sh)
+  if self.wal.guard_held
+  then
+    let sh2 ← PagerCkptSharedInst.release_guard sh1
+    ok (some (wal_checkpoint.PagerCkptStep.Failed wal_checkpoint.CkptError.Io),
+      {
+        self
+          with
+          phase := wal_checkpoint.PagerCkptPhase.Failed,
+          wal := { self.wal with restart_held := b, guard_held := false }
+      }, sh2)
+  else
+    ok (some (wal_checkpoint.PagerCkptStep.Failed wal_checkpoint.CkptError.Io),
+      {
+        self
+          with
+          phase := wal_checkpoint.PagerCkptPhase.Failed,
+          wal := { self.wal with restart_held := b }
+      }, sh1)
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::finish_restart]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 616:4-621:5 -/
+def wal_checkpoint.PagerCkptCore.finish_restart
+  {S : Type _} (PagerCkptSharedInst : wal_checkpoint.PagerCkptShared S)
+  (self : wal_checkpoint.PagerCkptCore) (sh : S) :
+  Result (wal_checkpoint.PagerCkptCore × S)
+  := do
+  if self.wal.restart_held
+  then
+    let sh1 ← PagerCkptSharedInst.finish_restart sh
+    ok ({ self with wal := { self.wal with restart_held := false } }, sh1)
+  else ok (self, sh)
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::after_publish]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 608:4-614:5 -/
+def wal_checkpoint.PagerCkptCore.after_publish
+  (self : wal_checkpoint.PagerCkptCore) :
+  Result wal_checkpoint.PagerCkptPhase
+  := do
+  let b ← wal_checkpoint.is_truncate self.cfg.mode
+  if b
+  then ok wal_checkpoint.PagerCkptPhase.TruncateWal
+  else ok wal_checkpoint.PagerCkptPhase.Finalize
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::step_once]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 527:4-606:5 -/
+def wal_checkpoint.PagerCkptCore.step_once
+  {S : Type _} (PagerCkptSharedInst : wal_checkpoint.PagerCkptShared S)
+  (self : wal_checkpoint.PagerCkptCore) (sh : S) :
+  Result ((Option wal_checkpoint.PagerCkptStep) × wal_checkpoint.PagerCkptCore
+    × S)
+  := do
+  match self.phase with
+  | wal_checkpoint.PagerCkptPhase.Start =>
+    let b ← wal_checkpoint.is_truncate self.cfg.mode
+    if b
+    then
+      if self.wal.wal_max = self.wal.total
+      then
+        let (o, self1) ←
+          wal_checkpoint.PagerCkptCore.emit self
+            wal_checkpoint.PagerCkptPhase.AwaitTruncateDb
+            wal_checkpoint.PagerCkptEffect.TruncateDb
+        ok (o, self1, sh)
+      else
+        if self.wal.backfilled = 0#u64
+        then
+          ok (none,
+            { self with phase := wal_checkpoint.PagerCkptPhase.Finalize }, sh)
+        else
+          if self.cfg.sync_off
+          then
+            ok (none,
+              { self with phase := wal_checkpoint.PagerCkptPhase.Finalize },
+              sh)
+          else
+            let (o, self1) ←
+              wal_checkpoint.PagerCkptCore.emit self
+                wal_checkpoint.PagerCkptPhase.AwaitSyncDb
+                wal_checkpoint.PagerCkptEffect.SyncDb
+            ok (o, self1, sh)
+    else
+      if self.wal.backfilled = 0#u64
+      then
+        ok (none,
+          { self with phase := wal_checkpoint.PagerCkptPhase.Finalize }, sh)
+      else
+        if self.cfg.sync_off
+        then
+          ok (none,
+            { self with phase := wal_checkpoint.PagerCkptPhase.Finalize }, sh)
+        else
+          let (o, self1) ←
+            wal_checkpoint.PagerCkptCore.emit self
+              wal_checkpoint.PagerCkptPhase.AwaitSyncDb
+              wal_checkpoint.PagerCkptEffect.SyncDb
+          ok (o, self1, sh)
+  | wal_checkpoint.PagerCkptPhase.AwaitTruncateDb =>
+    let (pcer, self1) ← wal_checkpoint.PagerCkptCore.take_result self
+    match pcer with
+    | wal_checkpoint.PagerCkptEffectResult.Ok =>
+      if self1.cfg.sync_off
+      then
+        ok (none,
+          { self1 with phase := wal_checkpoint.PagerCkptPhase.TruncateWal },
+          sh)
+      else
+        let (o, self2) ←
+          wal_checkpoint.PagerCkptCore.emit self1
+            wal_checkpoint.PagerCkptPhase.AwaitSyncDb
+            wal_checkpoint.PagerCkptEffect.SyncDb
+        ok (o, self2, sh)
+    | wal_checkpoint.PagerCkptEffectResult.Err =>
+      wal_checkpoint.PagerCkptCore.fail_with PagerCkptSharedInst self1 sh
+  | wal_checkpoint.PagerCkptPhase.AwaitSyncDb =>
+    let (pcer, self1) ← wal_checkpoint.PagerCkptCore.take_result self
+    match pcer with
+    | wal_checkpoint.PagerCkptEffectResult.Ok =>
+      if self1.wal.backfilled > 0#u64
+      then
+        let b ← wal_checkpoint.restarts_log self1.cfg.mode
+        if b
+        then
+          let pcp ← wal_checkpoint.PagerCkptCore.after_publish self1
+          ok (none, { self1 with phase := pcp }, sh)
+        else
+          let (o, self2) ←
+            wal_checkpoint.PagerCkptCore.emit self1
+              wal_checkpoint.PagerCkptPhase.AwaitProof
+              (wal_checkpoint.PagerCkptEffect.PublishProof self1.wal.total)
+          ok (o, self2, sh)
+      else
+        let pcp ← wal_checkpoint.PagerCkptCore.after_publish self1
+        ok (none, { self1 with phase := pcp }, sh)
+    | wal_checkpoint.PagerCkptEffectResult.Err =>
+      wal_checkpoint.PagerCkptCore.fail_with PagerCkptSharedInst self1 sh
+  | wal_checkpoint.PagerCkptPhase.AwaitProof =>
+    let (pcer, self1) ← wal_checkpoint.PagerCkptCore.take_result self
+    match pcer with
+    | wal_checkpoint.PagerCkptEffectResult.Ok =>
+      massert (self1.wal.total <= self1.wal.wal_max)
+      let sh1 ← PagerCkptSharedInst.publish_backfill sh self1.wal.total
+      let pcp ← wal_checkpoint.PagerCkptCore.after_publish self1
+      ok (none, { self1 with phase := pcp }, sh1)
+    | wal_checkpoint.PagerCkptEffectResult.Err =>
+      wal_checkpoint.PagerCkptCore.fail_with PagerCkptSharedInst self1 sh
+  | wal_checkpoint.PagerCkptPhase.TruncateWal =>
+    let (self1, sh1) ←
+      wal_checkpoint.PagerCkptCore.finish_restart PagerCkptSharedInst self sh
+    let (o, self2) ←
+      wal_checkpoint.PagerCkptCore.emit self1
+        wal_checkpoint.PagerCkptPhase.AwaitTruncateWal
+        wal_checkpoint.PagerCkptEffect.TruncateWal
+    ok (o, self2, sh1)
+  | wal_checkpoint.PagerCkptPhase.AwaitTruncateWal =>
+    let (pcer, self1) ← wal_checkpoint.PagerCkptCore.take_result self
+    match pcer with
+    | wal_checkpoint.PagerCkptEffectResult.Ok =>
+      ok (none, { self1 with phase := wal_checkpoint.PagerCkptPhase.Finalize },
+        sh)
+    | wal_checkpoint.PagerCkptEffectResult.Err =>
+      wal_checkpoint.PagerCkptCore.fail_with PagerCkptSharedInst self1 sh
+  | wal_checkpoint.PagerCkptPhase.Finalize =>
+    let (self1, sh1) ←
+      wal_checkpoint.PagerCkptCore.finish_restart PagerCkptSharedInst self sh
+    if self1.wal.guard_held
+    then
+      let sh2 ← PagerCkptSharedInst.release_guard sh1
+      ok (some wal_checkpoint.PagerCkptStep.Done,
+        {
+          self1
+            with
+            phase := wal_checkpoint.PagerCkptPhase.Done,
+            wal := { self1.wal with guard_held := false }
+        }, sh2)
+    else
+      ok (some wal_checkpoint.PagerCkptStep.Done,
+        { self1 with phase := wal_checkpoint.PagerCkptPhase.Done }, sh1)
+  | wal_checkpoint.PagerCkptPhase.Done => fail panic
+  | wal_checkpoint.PagerCkptPhase.Failed => fail panic
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::step]: loop body 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 515:8-519:9
+    Visibility: public -/
+@[rust_loop_body]
+def wal_checkpoint.PagerCkptCore.step_loop.body
+  {S : Type _} (PagerCkptSharedInst : wal_checkpoint.PagerCkptShared S)
+  (sh : S) (self : wal_checkpoint.PagerCkptCore) :
+  Result (ControlFlow (S × wal_checkpoint.PagerCkptCore)
+    (wal_checkpoint.PagerCkptStep × wal_checkpoint.PagerCkptCore × S))
+  := do
+  let (o, self1, sh1) ←
+    wal_checkpoint.PagerCkptCore.step_once PagerCkptSharedInst self sh
+  match o with
+  | none => ok (cont (sh1, self1))
+  | some pcs => ok (done (pcs, self1, sh1))
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::step]: loop 0:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 515:8-519:9
+    Visibility: public -/
+@[rust_loop]
+def wal_checkpoint.PagerCkptCore.step_loop
+  {S : Type _} (PagerCkptSharedInst : wal_checkpoint.PagerCkptShared S)
+  (sh : S) (self : wal_checkpoint.PagerCkptCore) :
+  Result (wal_checkpoint.PagerCkptStep × wal_checkpoint.PagerCkptCore × S)
+  := do
+  loop
+    (fun (sh1, self1) => wal_checkpoint.PagerCkptCore.step_loop.body
+      PagerCkptSharedInst sh1 self1)
+    (sh, self)
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::step]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 514:4-520:5
+    Visibility: public -/
+@[reducible]
+def wal_checkpoint.PagerCkptCore.step
+  {S : Type _} (PagerCkptSharedInst : wal_checkpoint.PagerCkptShared S)
+  (self : wal_checkpoint.PagerCkptCore) (sh : S) :
+  Result (wal_checkpoint.PagerCkptStep × wal_checkpoint.PagerCkptCore × S)
+  := do
+  wal_checkpoint.PagerCkptCore.step_loop PagerCkptSharedInst sh self
+
+/-- [turso_protocols::wal_checkpoint::{turso_protocols::wal_checkpoint::PagerCkptCore}::complete]:
+    Source: 'protocols/src/wal_checkpoint.rs', lines 522:4-525:5
+    Visibility: public -/
+def wal_checkpoint.PagerCkptCore.complete
+  (self : wal_checkpoint.PagerCkptCore)
+  (r : wal_checkpoint.PagerCkptEffectResult) :
+  Result wal_checkpoint.PagerCkptCore
+  := do
+  let b := core.option.Option.is_none self.result
+  massert b
+  ok { self with result := (some r) }
+
 /-- [turso_protocols::wal_commit::{impl core::fmt::Debug for turso_protocols::wal_commit::IoError}::fmt]:
     Source: 'protocols/src/wal_commit.rs', lines 12:9-12:14
     Visibility: public -/
@@ -1932,17 +4518,6 @@ def wal_commit.CommitCore.abort
           result := none
       }
   else ok self
-
-/-- [turso_protocols::wal_read::READ_SLOTS]
-    Source: 'protocols/src/wal_read.rs', lines 13:0-13:32
-    Visibility: public -/
-@[global_simps, irreducible] def wal_read.READ_SLOTS : Std.Usize := 5#usize
-
-/-- [turso_protocols::wal_read::READMARK_NOT_USED]
-    Source: 'protocols/src/wal_read.rs', lines 16:0-16:47
-    Visibility: public -/
-@[global_simps, irreducible]
-def wal_read.READMARK_NOT_USED : Std.U32 := 4294967295#u32
 
 /-- [turso_protocols::wal_read::{impl core::fmt::Debug for turso_protocols::wal_read::ReadSlot}::fmt]:
     Source: 'protocols/src/wal_read.rs', lines 19:9-19:14

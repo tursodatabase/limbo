@@ -20,6 +20,205 @@ set_option maxRecDepth 2048
 
 namespace turso_protocols
 
+/-- [turso_protocols::wal_checkpoint::CkptMode]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 21:0-26:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.CkptMode where
+| Passive : Option Std.U64 → wal_checkpoint.CkptMode
+| Full : wal_checkpoint.CkptMode
+| Restart : wal_checkpoint.CkptMode
+| Truncate : Option Std.U64 → wal_checkpoint.CkptMode
+
+/-- [turso_protocols::wal_checkpoint::CkptError]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 60:0-65:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.CkptError where
+| Busy : wal_checkpoint.CkptError
+| Io : wal_checkpoint.CkptError
+
+/-- [turso_protocols::wal_checkpoint::CkptResult]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 69:0-80:1
+    Visibility: public -/
+structure wal_checkpoint.CkptResult where
+  wal_max : Std.U64
+  total : Std.U64
+  backfilled : Std.U64
+  restart_held : Bool
+  guard_held : Bool
+
+/-- Trait declaration: [turso_protocols::wal_read::ReadSlotsShared]
+    Source: 'protocols/src/wal_read.rs', lines 30:0-44:1
+    Visibility: public -/
+structure wal_read.ReadSlotsShared (Self : Type _) where
+  try_read_slot : Self → Std.Usize → Result (Bool × Self)
+  try_write_slot : Self → Std.Usize → Result (Bool × Self)
+  unlock_slot : Self → Std.Usize → Result Self
+  slot_mark : Self → Std.Usize → Result (Std.U32 × Self)
+  set_slot_mark : Self → Std.Usize → Std.U32 → Result Self
+  snapshot_unchanged : Self → Result (Bool × Self)
+  register_reader : Self → Std.Usize → Result (Bool × Self)
+
+/-- Trait declaration: [turso_protocols::wal_checkpoint::CkptSlotsShared]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 84:0-91:1
+    Visibility: public -/
+structure wal_checkpoint.CkptSlotsShared (Self : Type _) where
+  wal_readReadSlotsSharedInst : wal_read.ReadSlotsShared Self
+  extra_reader_limit : Self → Std.U64 → Result (Std.U64 × Self)
+  cross_process_wal_readers : Self → Result (Bool × Self)
+  restart_clears_marks : Self → Result (Bool × Self)
+
+/-- Trait declaration: [turso_protocols::wal_checkpoint::WalCkptShared]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 155:0-168:1
+    Visibility: public -/
+structure wal_checkpoint.WalCkptShared (Self : Type _) where
+  CkptSlotsSharedInst : wal_checkpoint.CkptSlotsShared Self
+  max_frame : Self → Result (Std.U64 × Self)
+  nbackfills : Self → Result (Std.U64 × Self)
+  acquire_guard : Self → Bool → Result (Bool × Self)
+  release_guard : Self → Result Self
+  frame_cap : Self → Result ((Option Std.U64) × Self)
+  end_restart : Self → Result Self
+  bump_epoch : Self → Result Self
+
+/-- [turso_protocols::wal_checkpoint::WalCkptCfg]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 171:0-176:1
+    Visibility: public -/
+structure wal_checkpoint.WalCkptCfg where
+  mode : wal_checkpoint.CkptMode
+  sync_off : Bool
+  held_lock : Bool
+
+/-- [turso_protocols::wal_checkpoint::WalCkptPhase]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 179:0-188:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.WalCkptPhase where
+| Start : wal_checkpoint.WalCkptPhase
+| AwaitPages : wal_checkpoint.WalCkptPhase
+| AwaitSyncWal : wal_checkpoint.WalCkptPhase
+| AwaitBackfill : wal_checkpoint.WalCkptPhase
+| DetermineResult : wal_checkpoint.WalCkptPhase
+| Finalize : wal_checkpoint.WalCkptPhase
+| Done : wal_checkpoint.WalCkptPhase
+| Failed : wal_checkpoint.WalCkptPhase
+
+/-- [turso_protocols::wal_checkpoint::WalCkptEffect]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 191:0-199:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.WalCkptEffect where
+| PrepareBackfill : Std.U64 → Std.U64 → wal_checkpoint.WalCkptEffect
+| SyncWal : wal_checkpoint.WalCkptEffect
+| Backfill : wal_checkpoint.WalCkptEffect
+
+/-- [turso_protocols::wal_checkpoint::WalCkptEffectResult]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 202:0-206:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.WalCkptEffectResult where
+| Ok : wal_checkpoint.WalCkptEffectResult
+| Pages : Std.U64 → wal_checkpoint.WalCkptEffectResult
+| Err : wal_checkpoint.WalCkptEffectResult
+
+/-- [turso_protocols::wal_checkpoint::WalCkptStep]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 209:0-213:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.WalCkptStep where
+| Emit : wal_checkpoint.WalCkptEffect → wal_checkpoint.WalCkptStep
+| Done : wal_checkpoint.CkptResult → wal_checkpoint.WalCkptStep
+| Failed : wal_checkpoint.CkptError → wal_checkpoint.WalCkptStep
+
+/-- [turso_protocols::wal_checkpoint::WalCkptCore]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 216:0-225:1
+    Visibility: public -/
+structure wal_checkpoint.WalCkptCore where
+  phase : wal_checkpoint.WalCkptPhase
+  cfg : wal_checkpoint.WalCkptCfg
+  min_frame : Std.U64
+  max_frame : Std.U64
+  wal_max : Std.U64
+  guard_held : Bool
+  restart_held : Bool
+  result : Option wal_checkpoint.WalCkptEffectResult
+
+/-- Trait declaration: [turso_protocols::wal_checkpoint::RestartShared]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 424:0-430:1
+    Visibility: public -/
+structure wal_checkpoint.RestartShared (Self : Type _) where
+  apply_restart : Self → Result Self
+  bump_epoch : Self → Result Self
+  end_restart : Self → Result Self
+
+/-- Trait declaration: [turso_protocols::wal_checkpoint::PagerCkptShared]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 441:0-449:1
+    Visibility: public -/
+structure wal_checkpoint.PagerCkptShared (Self : Type _) where
+  finish_restart : Self → Result Self
+  end_restart : Self → Result Self
+  publish_backfill : Self → Std.U64 → Result Self
+  release_guard : Self → Result Self
+
+/-- [turso_protocols::wal_checkpoint::PagerCkptCfg]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 452:0-455:1
+    Visibility: public -/
+structure wal_checkpoint.PagerCkptCfg where
+  mode : wal_checkpoint.CkptMode
+  sync_off : Bool
+
+/-- [turso_protocols::wal_checkpoint::PagerCkptPhase]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 458:0-468:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.PagerCkptPhase where
+| Start : wal_checkpoint.PagerCkptPhase
+| AwaitTruncateDb : wal_checkpoint.PagerCkptPhase
+| AwaitSyncDb : wal_checkpoint.PagerCkptPhase
+| AwaitProof : wal_checkpoint.PagerCkptPhase
+| TruncateWal : wal_checkpoint.PagerCkptPhase
+| AwaitTruncateWal : wal_checkpoint.PagerCkptPhase
+| Finalize : wal_checkpoint.PagerCkptPhase
+| Done : wal_checkpoint.PagerCkptPhase
+| Failed : wal_checkpoint.PagerCkptPhase
+
+/-- [turso_protocols::wal_checkpoint::PagerCkptEffect]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 471:0-481:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.PagerCkptEffect where
+| TruncateDb : wal_checkpoint.PagerCkptEffect
+| SyncDb : wal_checkpoint.PagerCkptEffect
+| PublishProof : Std.U64 → wal_checkpoint.PagerCkptEffect
+| TruncateWal : wal_checkpoint.PagerCkptEffect
+
+/-- [turso_protocols::wal_checkpoint::PagerCkptEffectResult]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 484:0-487:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.PagerCkptEffectResult where
+| Ok : wal_checkpoint.PagerCkptEffectResult
+| Err : wal_checkpoint.PagerCkptEffectResult
+
+/-- [turso_protocols::wal_checkpoint::PagerCkptStep]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 490:0-494:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_checkpoint.PagerCkptStep where
+| Emit : wal_checkpoint.PagerCkptEffect → wal_checkpoint.PagerCkptStep
+| Done : wal_checkpoint.PagerCkptStep
+| Failed : wal_checkpoint.CkptError → wal_checkpoint.PagerCkptStep
+
+/-- [turso_protocols::wal_checkpoint::PagerCkptCore]
+    Source: 'protocols/src/wal_checkpoint.rs', lines 497:0-502:1
+    Visibility: public -/
+structure wal_checkpoint.PagerCkptCore where
+  phase : wal_checkpoint.PagerCkptPhase
+  cfg : wal_checkpoint.PagerCkptCfg
+  wal : wal_checkpoint.CkptResult
+  result : Option wal_checkpoint.PagerCkptEffectResult
+
 /-- [turso_protocols::wal_commit::IoError]
     Source: 'protocols/src/wal_commit.rs', lines 13:0-19:1
     Visibility: public -/
@@ -182,18 +381,6 @@ structure wal_commit.CommitCore where
 inductive wal_read.ReadSlot where
 | DbFile : wal_read.ReadSlot
 | Mark : Std.Usize → wal_read.ReadSlot
-
-/-- Trait declaration: [turso_protocols::wal_read::ReadSlotsShared]
-    Source: 'protocols/src/wal_read.rs', lines 30:0-44:1
-    Visibility: public -/
-structure wal_read.ReadSlotsShared (Self : Type _) where
-  try_read_slot : Self → Std.Usize → Result (Bool × Self)
-  try_write_slot : Self → Std.Usize → Result (Bool × Self)
-  unlock_slot : Self → Std.Usize → Result Self
-  slot_mark : Self → Std.Usize → Result (Std.U32 × Self)
-  set_slot_mark : Self → Std.Usize → Std.U32 → Result Self
-  snapshot_unchanged : Self → Result (Bool × Self)
-  register_reader : Self → Std.Usize → Result (Bool × Self)
 
 /-- [turso_protocols::wal_read::RetryAction]
     Source: 'protocols/src/wal_read.rs', lines 128:0-137:1
