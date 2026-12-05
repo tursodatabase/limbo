@@ -6,22 +6,17 @@ use turso_core::dialect::{
     literal_default_value, same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
 };
 use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
-use turso_core::schema::{Schema, TypeDef};
+use turso_core::schema::TypeDef;
 use turso_core::sync::Arc;
 use turso_core::{Numeric, Value};
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
-    type_of_expression(expr, typer)
-        .registered_equivalent(typer)
-        .into_core()
+    type_of_expression(expr, typer).into_core()
 }
 
-/// The type of an expression in this module.
-///
-/// FIXME(registered-types): `Engine` is a type of the engine, which stands for
-/// several types of PostgreSQL. The rules of this module stop building it, one
-/// step at a time, and the variant goes away.
+/// The type of an expression in this module. It has no variant for the types
+/// of the engine, so no rule here can return one.
 #[derive(Debug, Clone)]
 enum Typed {
     Registered {
@@ -34,7 +29,6 @@ enum Typed {
         element: Box<Typed>,
         dimensions: u32,
     },
-    Engine(BuiltinType),
     /// A string literal, whose type comes from where it is used.
     Untyped,
     Null,
@@ -68,11 +62,7 @@ impl Typed {
     fn is_unknown_element(&self) -> bool {
         matches!(
             self,
-            Typed::Engine(BuiltinType::Any)
-                | Typed::Null
-                | Typed::Unknown
-                | Typed::NotKnownYet
-                | Typed::RowValue
+            Typed::Null | Typed::Unknown | Typed::NotKnownYet | Typed::RowValue
         ) || self.is_pseudo()
     }
 
@@ -86,17 +76,29 @@ impl Typed {
         is_domain(&self.clone().into_core())
     }
 
-    fn without_domain(self, schema: &Schema) -> Typed {
-        Typed::from_core(without_domain(self.into_core(), schema))
+    fn without_domain(self, typer: &ExprTyper) -> Typed {
+        Typed::from_core(without_domain(self.into_core(), typer.schema()), typer)
     }
 
-    /// This type with each engine type replaced by the registered type that
-    /// PostgreSQL gives the same values. An engine integer is int4, the integer
-    /// that the engine described before. A value of any kind, such as a
-    /// parameter, is unknown.
-    fn registered_equivalent(self, typer: &ExprTyper) -> Typed {
-        match self {
-            Typed::Engine(builtin) => match builtin {
+    /// The type that core gives a value, as this module sees it. This is the
+    /// one place that reads an engine type. It becomes the registered type
+    /// that PostgreSQL gives the same values: an engine integer is int4, the
+    /// integer that the engine described before, and a value of any kind, such
+    /// as a parameter, is unknown.
+    ///
+    /// FIXME(registered-types): A column that a table declares with a SQLite
+    /// type, a column of a table function, and a cast to a name that is not
+    /// registered still give an engine type here. That loses int2, int8 and
+    /// every other type that shares a storage. Once every column and every
+    /// cast target has a registered type, an engine type here is an error.
+    fn from_core(ty: ExprType, typer: &ExprTyper) -> Typed {
+        match ty {
+            ExprType::Custom { type_def, params } => Typed::Registered { type_def, params },
+            ExprType::Array {
+                element,
+                dimensions,
+            } => Typed::array(Typed::from_core(*element, typer), dimensions),
+            ExprType::Builtin(builtin) => match builtin {
                 BuiltinType::Integer => registered(typer, "int4"),
                 BuiltinType::Boolean => registered(typer, "bool"),
                 BuiltinType::Real => registered(typer, "float8"),
@@ -106,23 +108,6 @@ impl Typed {
                 BuiltinType::Numeric => Typed::Unknown,
                 BuiltinType::Any => registered(typer, "unknown"),
             },
-            Typed::Array {
-                element,
-                dimensions,
-            } => Typed::array(element.registered_equivalent(typer), dimensions),
-            other => other,
-        }
-    }
-
-    /// The type that core gives a value, as this module sees it.
-    fn from_core(ty: ExprType) -> Typed {
-        match ty {
-            ExprType::Custom { type_def, params } => Typed::Registered { type_def, params },
-            ExprType::Array {
-                element,
-                dimensions,
-            } => Typed::array(Typed::from_core(*element), dimensions),
-            ExprType::Builtin(builtin) => Typed::Engine(builtin),
             ExprType::Untyped => Typed::Untyped,
             ExprType::Null => Typed::Null,
             ExprType::Unknown => Typed::Unknown,
@@ -138,7 +123,6 @@ impl Typed {
                 element,
                 dimensions,
             } => ExprType::array(element.into_core(), dimensions),
-            Typed::Engine(builtin) => ExprType::Builtin(builtin),
             Typed::Untyped => ExprType::Untyped,
             Typed::Null => ExprType::Null,
             Typed::Unknown => ExprType::Unknown,
@@ -150,30 +134,40 @@ impl Typed {
 
 /// The type of the sub-expression `expr`.
 fn sub(typer: &ExprTyper, expr: &ast::Expr) -> Typed {
-    Typed::from_core(typer.type_of(expr))
+    Typed::from_core(typer.type_of(expr), typer)
 }
 
 fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
+        // FIXME(registered-types): A column of a table that this statement does not
+        // list, such as a column that a subquery reads while a clause of the outer
+        // statement is checked, has no type in `ExprTyper`, and the affinity of its
+        // declared type gives an engine type, which `Typed::from_core` replaces by
+        // the registered type of the same storage. That loses int2, int8 and every
+        // other type that shares a storage. The type of a column found by its
+        // table id, in any statement, replaces this, and a column with no type is
+        // an error.
         ast::Expr::Column { table, column, .. } => Typed::from_core(
             typer
                 .column_reference_type(*table, *column)
                 .unwrap_or_else(|| typer.affinity_type(expr)),
+            typer,
         ),
         ast::Expr::RowId { .. } => registered(typer, "int8"),
-        ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
-            Typed::from_core(match typer.column_custom_type(expr) {
+        ast::Expr::Register { .. } | ast::Expr::Parameter(_) => Typed::from_core(
+            match typer.column_custom_type(expr) {
                 Some(ty) => ty,
                 None => typer
                     .register_column_type(expr)
                     .unwrap_or_else(|| typer.affinity_type(expr)),
-            })
-        }
+            },
+            typer,
+        ),
         ast::Expr::Cast {
             type_name: Some(type_name),
             ..
-        } => Typed::from_core(cast_type(type_name, typer.schema())),
+        } => Typed::from_core(cast_type(type_name, typer.schema()), typer),
         ast::Expr::Unary(op, inner) => match op {
             ast::UnaryOperator::Not => registered(typer, "bool"),
             ast::UnaryOperator::BitwiseNot | ast::UnaryOperator::Negative => {
@@ -210,18 +204,17 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
             ..
         } => typer
             .row_value_subquery_type(*subquery_id, *column)
-            .map_or(Typed::Unknown, Typed::from_core),
+            .map_or(Typed::Unknown, |ty| Typed::from_core(ty, typer)),
         // FULL JOIN ... USING (d): the value of `d` from whichever side has one.
         ast::Expr::MergedColumn(columns) => common_type(columns.iter().map(|c| c.as_ref()), typer),
         ast::Expr::FieldAccess {
             base,
             resolved: resolution,
             ..
-        } => Typed::from_core(field_type(
-            &sub(typer, base).into_core(),
-            resolution,
-            typer.schema(),
-        )),
+        } => Typed::from_core(
+            field_type(&sub(typer, base).into_core(), resolution, typer.schema()),
+            typer,
+        ),
         // Like a comparison, these give 1, 0 or NULL. `x LIKE p` and `x GLOB p`
         // call like() and glob(), which do the same.
         ast::Expr::Between { .. }
@@ -267,7 +260,7 @@ fn type_of_expression(expr: &ast::Expr, typer: &ExprTyper) -> Typed {
             type_name: None, ..
         } => Typed::Unknown,
         ast::Expr::Id(name) | ast::Expr::Name(name) => {
-            Typed::from_core(typer.name_type(name.as_str()))
+            Typed::from_core(typer.name_type(name.as_str()), typer)
         }
         // Not bound or planned yet: subqueries and `DEFAULT`.
         ast::Expr::Qualified(..)
@@ -312,7 +305,7 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> Typed {
 fn registered(typer: &ExprTyper, name: &str) -> Typed {
     typer
         .registered_type(name)
-        .map(Typed::from_core)
+        .map(|ty| Typed::from_core(ty, typer))
         .unwrap_or_else(|| panic!("the schema registers {name}"))
 }
 
@@ -358,8 +351,9 @@ fn binary_type(
             if let Some(ty) = custom_operator_type(expr, &types, typer) {
                 return ty;
             }
-            let [lhs, rhs] =
-                types.map(|ty| Typed::from_core(array_valued_type(ty.into_core(), typer.schema())));
+            let [lhs, rhs] = types.map(|ty| {
+                Typed::from_core(array_valued_type(ty.into_core(), typer.schema()), typer)
+            });
             if lhs.is_array() {
                 return lhs;
             }
@@ -402,7 +396,7 @@ fn proc_result_type(name: &str, arg_count: usize, typer: &ExprTyper) -> Option<T
     }
     typer
         .registered_type(crate::catalog::pg_type_name(result)?)
-        .map(Typed::from_core)
+        .map(|ty| Typed::from_core(ty, typer))
 }
 
 fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> Typed {
@@ -441,7 +435,7 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
         ResultType::Argument(index) => args.get(index).map_or(any, |arg| {
             let ty = sub(typer, arg);
             if typer.in_statement() {
-                ty.without_domain(typer.schema())
+                ty.without_domain(typer)
             } else {
                 ty
             }
@@ -533,19 +527,16 @@ fn declared_return_type(
 fn common_type<'e>(exprs: impl Iterator<Item = &'e ast::Expr>, typer: &ExprTyper) -> Typed {
     let exprs: Vec<&ast::Expr> = exprs.collect();
     if let Some(ty) = typer.chosen_common_type(&exprs) {
-        return Typed::from_core(ty);
+        return Typed::from_core(ty, typer);
     }
-    same_type(
-        exprs.into_iter().map(|expr| sub(typer, expr)),
-        typer.schema(),
-    )
+    same_type(exprs.into_iter().map(|expr| sub(typer, expr)), typer)
 }
 
 /// The type that inputs of one type have. NULLs do not count. An array wins
 /// over anything else, and two arrays give an array of the type of their
 /// elements. A string literal is a value of the type it is next to. Inputs of
 /// different types have no type.
-fn same_type(types: impl Iterator<Item = Typed>, schema: &Schema) -> Typed {
+fn same_type(types: impl Iterator<Item = Typed>, typer: &ExprTyper) -> Typed {
     let mut common: Option<Typed> = None;
     for ty in types {
         common = Some(match (common, ty) {
@@ -561,26 +552,26 @@ fn same_type(types: impl Iterator<Item = Typed>, schema: &Schema) -> Typed {
                     dimensions: b_dimensions,
                 },
             ) => Typed::array(
-                same_element_type(*a, *b, schema),
+                same_element_type(*a, *b, typer),
                 a_dimensions.max(b_dimensions),
             ),
             (Some(common @ Typed::Array { .. }), _) => common,
             (_, ty @ Typed::Array { .. }) => ty,
-            (Some(common), ty) => same_scalar_type(common, ty, schema),
+            (Some(common), ty) => same_scalar_type(common, ty, typer),
         });
     }
     common.unwrap_or(Typed::Null)
 }
 
-fn same_element_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
+fn same_element_type(a: Typed, b: Typed, typer: &ExprTyper) -> Typed {
     match (a, b) {
         (a, b) if a.is_unknown_element() => b,
         (a, b) if b.is_unknown_element() => a,
-        (a, b) => same_scalar_type(a, b, schema),
+        (a, b) => same_scalar_type(a, b, typer),
     }
 }
 
-fn same_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
+fn same_scalar_type(a: Typed, b: Typed, typer: &ExprTyper) -> Typed {
     match (a, b) {
         (Typed::Unknown | Typed::RowValue, _) | (_, Typed::Unknown | Typed::RowValue) => {
             Typed::Unknown
@@ -608,7 +599,7 @@ fn same_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
         | (Typed::Untyped, custom @ Typed::Registered { .. }) => custom,
         (known, pseudo) | (pseudo, known) if pseudo.is_pseudo() => known,
         (a, b) if a.is_domain() || b.is_domain() => {
-            same_scalar_type(a.without_domain(schema), b.without_domain(schema), schema)
+            same_scalar_type(a.without_domain(typer), b.without_domain(typer), typer)
         }
         _ => Typed::Unknown,
     }
@@ -618,12 +609,9 @@ fn same_scalar_type(a: Typed, b: Typed, schema: &Schema) -> Typed {
 fn negated_type(ty: Typed) -> Typed {
     match ty {
         Typed::Registered { .. } | Typed::NotKnownYet => ty,
-        Typed::Engine(_)
-        | Typed::Array { .. }
-        | Typed::Untyped
-        | Typed::Null
-        | Typed::Unknown
-        | Typed::RowValue => Typed::Unknown,
+        Typed::Array { .. } | Typed::Untyped | Typed::Null | Typed::Unknown | Typed::RowValue => {
+            Typed::Unknown
+        }
     }
 }
 
