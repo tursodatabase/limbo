@@ -1357,6 +1357,30 @@ expect error {
     CREATE TABLE .*LIKE.* is not supported
 }
 
+test second-table-level-primary-key-is-refused-before-its-columns-are-checked {
+    CREATE TABLE two_pks (a int, b int, PRIMARY KEY (a), PRIMARY KEY (b, b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks" are not allowed
+}
+
+test column-level-and-table-level-primary-key-are-refused {
+    CREATE TABLE two_pks_mixed (a int PRIMARY KEY, b int, PRIMARY KEY (b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_mixed" are not allowed
+}
+
+test two-primary-key-constraints-on-one-column-are-refused {
+    CREATE TABLE two_pks_one_col (a int PRIMARY KEY PRIMARY KEY);
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_one_col" are not allowed
+}
+
 @skip-if postgres "PostgreSQL needs range columns for PERIOD"
 test foreign-key-period {
     CREATE TABLE fk_period_parent (a int, b int, PRIMARY KEY (a, b));
