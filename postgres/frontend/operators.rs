@@ -102,11 +102,12 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
                     OperandType::Untyped | OperandType::Unnamed | OperandType::Engine { .. }
                 )
             });
-            // FIXME(pg-catalog): A row that tursopg has takes these types, but the
-            // candidate selection chose none: the operands of a polymorphic row
-            // that disagree, or an int2vector or an oidvector, which the selection
-            // does not read as arrays. The engine runs the operator.
-            if !is_known || takes_a_row(op, &types) {
+            // FIXME(registered-types): The types of the operands are not known yet
+            // when core asks, so the engine runs the operator. An operand that is a
+            // subquery has its type when the statement is planned, which is after
+            // this choice. Once core asks again after planning, this is an error
+            // like the rest.
+            if !is_known {
                 return Ok(OperatorChoice::LeftToTheEngine);
             }
             Err(no_operator_error(op, &types))
@@ -163,32 +164,6 @@ fn result_is_decided(op: &str, types: &[Option<Checked>], chosen: &ChosenOperato
         .all(|row| Some(row.result) == chosen_result)
 }
 
-/// Whether a row of `pg_operator` that tursopg has takes operands of these
-/// types, without the candidate selection.
-fn takes_a_row(op: &str, types: &[Option<Checked>]) -> bool {
-    let oids: Vec<Option<i64>> = types
-        .iter()
-        .map(|ty| ty.as_ref().map(|ty| ty.oid))
-        .collect();
-    let takes = |given: Option<i64>, slot: i64| {
-        given.is_none_or(|oid| {
-            oid == slot
-                || implicitly_casts(oid, slot)
-                || (is_polymorphic(slot) && polymorphic_takes(slot, Some(oid)))
-        })
-    };
-    generated_operators().iter().any(|row| {
-        row.name == op
-            && match oids[..] {
-                [right] => row.left == NONE && takes(right, row.right),
-                [left, right] => {
-                    row.left != NONE && takes(left, row.left) && takes(right, row.right)
-                }
-                _ => false,
-            }
-    })
-}
-
 /// The error of an operator that no row that tursopg has takes: 42883 when
 /// PostgreSQL has no such operator either, and 0A000 when it has one that
 /// takes or gives a type that tursopg does not have.
@@ -209,7 +184,13 @@ fn no_operator_error(op: &str, types: &[Option<Checked>]) -> LimboError {
         let takes = |given: Option<i64>, slot: i64| {
             given.is_none_or(|oid| oid == slot || implicitly_casts(oid, slot))
         };
-        row.oprname == op
+        let has = |oid: u32| oid == 0 || pg_type_name(i64::from(oid)).is_some();
+        // A row that takes and gives types of tursopg is a row that the
+        // candidate selection did not choose, which is an operator that does not
+        // exist for these types.
+        let is_missing = !(has(row.oprleft) && has(row.oprright) && has(row.oprresult));
+        is_missing
+            && row.oprname == op
             && match oids[..] {
                 [right] => row.oprleft == 0 && takes(right, i64::from(row.oprright)),
                 [left, right] => {
@@ -258,6 +239,12 @@ fn row_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>>> {
             // An enum takes the rows of anyenum, which all take one enum type.
             OperandType::Enum(ty) if ty.array_dimensions == 0 => Some(Some(Checked {
                 oid: ANYENUM,
+                cast_to: ty.clone(),
+                engine: None,
+            })),
+            // An array of enums takes the rows of the array pseudo-types.
+            OperandType::Enum(ty) if ty.array_dimensions == 1 => Some(Some(Checked {
+                oid: ENUM_ARRAY,
                 cast_to: ty.clone(),
                 engine: None,
             })),
@@ -2009,7 +1996,8 @@ fn is_polymorphic(oid: i64) -> bool {
 /// pseudo-types take arrays, the nonarray ones take any other type, and the
 /// element ones take any type.
 fn polymorphic_takes(expected: i64, operand: Option<i64>) -> bool {
-    let is_array = operand.is_some_and(|oid| pg_type_category(oid) == Some("A"));
+    let is_array =
+        operand.is_some_and(|oid| oid == ENUM_ARRAY || pg_type_category(oid) == Some("A"));
     match expected {
         ANYARRAY | ANYCOMPATIBLEARRAY => operand.is_none() || is_array,
         ANYNONARRAY | ANYCOMPATIBLENONARRAY => !is_array,
@@ -2025,7 +2013,12 @@ fn polymorphic_takes(expected: i64, operand: Option<i64>) -> bool {
 /// type. An operand of unknown type agrees with any.
 fn polymorphic_types_agree(row: &Operator, given: [Option<i64>; 2], guesses: Guesses) -> bool {
     let given = given.map(|oid| oid.filter(|&oid| !(guesses.text && oid == TEXT)));
-    let element_of = |array: i64| built_in_array_element(array).map(|ty| ty.oid);
+    let element_of = |array: i64| {
+        if array == ENUM_ARRAY {
+            return Some(ANYENUM);
+        }
+        built_in_array_element(array).map(|ty| ty.oid)
+    };
     let mut array_type = None;
     let mut element_type = None;
     let mut compatible = vec![];
@@ -2164,6 +2157,9 @@ const JSONB: i64 = 3802;
 const BPCHAR: i64 = 1042;
 const ANYNONARRAY: i64 = 2776;
 const ANYENUM: i64 = 3500;
+/// The type of an array of an enum for the rows that take polymorphic types.
+/// PostgreSQL has no pg_type row for it, and its element is `ANYENUM`.
+const ENUM_ARRAY: i64 = 1_000_000_000 + ANYENUM;
 const ANYARRAY: i64 = 2277;
 const ANYELEMENT: i64 = 2283;
 const ANYCOMPATIBLE: i64 = 5077;

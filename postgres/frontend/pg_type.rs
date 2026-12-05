@@ -352,11 +352,13 @@ pub(crate) fn built_in_type(oid: i64) -> Option<&'static BuiltInType> {
     BUILT_IN_TYPES.iter().find(|ty| ty.oid == oid)
 }
 
-/// The built-in type whose array has the pg_type row with `oid`.
+/// The built-in type whose array has the pg_type row with `oid`, and the
+/// element of an int2vector or an oidvector, which PostgreSQL takes for arrays.
 pub(crate) fn built_in_array_element(oid: i64) -> Option<&'static BuiltInType> {
     BUILT_IN_TYPES
         .iter()
         .find(|ty| ty.array_oid != 0 && ty.array_oid == oid)
+        .or_else(|| built_in_type(built_in_type(oid)?.element_oid()))
 }
 
 /// Adds the types that the frontend registers to `builder`. Each one replaces
