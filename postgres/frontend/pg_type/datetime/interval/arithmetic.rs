@@ -9,10 +9,14 @@ use super::super::calendar::{
     days_in_month, is_valid_timestamp, timestamp_to_tm, HOURS_PER_DAY, SECS_PER_MINUTE,
     USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC,
 };
+use super::output::Fields;
 use super::Interval;
 use crate::error::sqlstate_error;
 use turso_core::Result;
-use turso_pg_parser::sqlstate::{SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_DIVISION_BY_ZERO};
+use turso_pg_parser::datetime_unit::DatetimeUnit;
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_FEATURE_NOT_SUPPORTED,
+};
 
 const DAYS_PER_MONTH: i32 = 30;
 const SECS_PER_DAY: f64 = 86_400.0;
@@ -586,4 +590,68 @@ pub(crate) fn date_plus_time(days: i32, time: i64) -> Result<i64> {
         .checked_add(time)
         .filter(|timestamp| is_valid_timestamp(*timestamp))
         .ok_or_else(timestamp_out_of_range)
+}
+
+/// `interval_trunc`: the interval cut down to `unit`. `name` is the unit as
+/// the statement wrote it, for the error of a unit that an interval cannot be
+/// cut to.
+pub(crate) fn interval_truncate(
+    unit: DatetimeUnit,
+    name: &str,
+    span: Interval,
+) -> Result<Interval> {
+    use DatetimeUnit::*;
+    let unsupported = || {
+        sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("unit \"{name}\" not supported for type interval"),
+            (unit == Week).then(|| "Months usually have fractional weeks.".to_string()),
+        )
+    };
+    // The units that cut the fields below them, from the largest to the
+    // smallest: each one also does the cuts of the units after it.
+    const CUTS: [DatetimeUnit; 10] = [
+        Millennium, Century, Decade, Year, Quarter, Month, Day, Hour, Minute, Second,
+    ];
+    let start = CUTS.iter().position(|cut| *cut == unit);
+    if !matches!(unit, Millisecond | Microsecond) && start.is_none() {
+        return Err(unsupported());
+    }
+    if !span.is_finite() {
+        return Ok(span);
+    }
+    let mut fields = Fields::of(span);
+    for (index, cut) in CUTS.iter().enumerate() {
+        if start.is_none_or(|start| index < start) {
+            continue;
+        }
+        match cut {
+            Millennium => fields.year = fields.year / 1000 * 1000,
+            Century => fields.year = fields.year / 100 * 100,
+            Decade => fields.year = fields.year / 10 * 10,
+            Year => fields.mon = 0,
+            Quarter => fields.mon = 3 * (fields.mon / 3),
+            Month => fields.mday = 0,
+            Day => fields.hour = 0,
+            Hour => fields.min = 0,
+            Minute => fields.sec = 0,
+            _ => fields.usec = 0,
+        }
+    }
+    if unit == Millisecond {
+        fields.usec = fields.usec / 1000 * 1000;
+    }
+    let months = i64::from(fields.year) * 12 + i64::from(fields.mon);
+    let time = fields
+        .hour
+        .checked_mul(USECS_PER_HOUR)
+        .and_then(|time| time.checked_add(i64::from(fields.min) * USECS_PER_MINUTE))
+        .and_then(|time| time.checked_add(i64::from(fields.sec) * USECS_PER_SEC))
+        .and_then(|time| time.checked_add(i64::from(fields.usec)))
+        .ok_or_else(interval_out_of_range)?;
+    finite(Interval {
+        month: i32::try_from(months).map_err(|_| interval_out_of_range())?,
+        day: fields.mday,
+        time,
+    })
 }

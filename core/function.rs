@@ -128,13 +128,6 @@ pub enum ExtFunc {
         /// `boolean[]`, as one more text argument per argument, after them.
         receives_argument_types: bool,
         /// FIXME(pg-catalog): HACK. Set only by
-        /// `ExternalFunc::checking_argument_types`, for
-        /// date_trunc. Called at compile time
-        /// with the type name of each argument, with a domain replaced by its
-        /// base type, as `receives_argument_types` passes it; an error refuses
-        /// the statement.
-        check_argument_types: Option<ArgumentTypeCheck>,
-        /// FIXME(pg-catalog): HACK. Set only by
         /// `ExternalFunc::returning_argument_type`, for
         /// date_trunc. The index of the argument
         /// whose type the result has, instead of `return_type`.
@@ -146,15 +139,6 @@ pub enum ExtFunc {
         function: Arc<dyn crate::native_ext::AggregateFactory>,
     },
 }
-
-/// FIXME(pg-catalog): HACK. The type of the check that
-/// `ExternalFunc::checking_argument_types` sets, for
-/// date_trunc. A function called at
-/// compile time with the type name of each argument, with a domain replaced
-/// by its base type;
-/// an error refuses the statement. A pg_proc and pg_operator lookup replaces
-/// it.
-pub type ArgumentTypeCheck = fn(&[String]) -> crate::Result<()>;
 
 #[derive(Debug)]
 pub struct ExternalContext {
@@ -214,16 +198,6 @@ impl ExtFunc {
                 ..
             }
         )
-    }
-
-    pub fn check_argument_types(&self) -> Option<ArgumentTypeCheck> {
-        match self {
-            Self::NativeScalar {
-                check_argument_types,
-                ..
-            } => *check_argument_types,
-            _ => None,
-        }
     }
 
     /// How the type of the function's result follows from its arguments.

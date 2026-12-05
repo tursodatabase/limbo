@@ -108,8 +108,8 @@ fn refusal_hint_reaches_the_client() {
         ),
         (
             // Refused by the frontend, after translation.
-            "SELECT date_trunc('month', DATE '2020-02-03')",
-            "Cast the value to timestamptz: date_trunc(unit, d::timestamptz).",
+            "SELECT date_trunc('month', TIMESTAMPTZ '2020-02-03 00:00:00+00', 'UTC')",
+            "Leave out the time zone argument; the session time zone is UTC.",
         ),
     ] {
         let fields = error_fields(&mut client, sql);

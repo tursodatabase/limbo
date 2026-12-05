@@ -12,7 +12,9 @@ use crate::procs::PROCS;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
+};
 
 /// What a call of a function does when an argument is a numeric.
 #[derive(Clone, Copy)]
@@ -152,6 +154,9 @@ pub(crate) fn choose_function(
     }
     if name == "age" && matches!(args.len(), 1 | 2) {
         return choose_age(&args);
+    }
+    if name == "date_trunc" && matches!(args.len(), 2 | 3) {
+        return choose_date_trunc(&args);
     }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
@@ -588,6 +593,54 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
             },
         });
     }
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
+}
+
+/// The choice of `date_trunc(text, timestamp)`, `date_trunc(text, timestamptz)`,
+/// `date_trunc(text, timestamptz, text)` and `date_trunc(text, interval)`. A date in
+/// the second place is cast to timestamptz, the preferred type of the
+/// timestamps, and a time to interval. An untyped literal there is ambiguous
+/// (42725) unless a time zone follows. A second argument of any other type finds
+/// no function.
+///
+/// FIXME(pg-catalog): This hand-codes the rows of `date_trunc` in pg_proc and the
+/// implicit casts to their arguments. Resolving the call by the rows replaces it.
+fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
+    let names = || -> Vec<String> { args.iter().map(operand_type_name).collect() };
+    let cast = match &args[1] {
+        // With a time zone, the one row takes a timestamptz.
+        OperandType::StringLiteral(_) | OperandType::Untyped if args.len() == 3 => {
+            Some(type_named("timestamptz"))
+        }
+        OperandType::StringLiteral(_) | OperandType::Untyped => {
+            let names = names();
+            return Err(sqlstate_error_with_hint(
+                SQLSTATE_AMBIGUOUS_FUNCTION,
+                format!(
+                    "function date_trunc({}) is not unique",
+                    names.join(", ")
+                ),
+                "Could not choose a best candidate function. You might need to add explicit type casts.",
+            ));
+        }
+        OperandType::Unnamed => None,
+        arg => match registered_time_type(arg) {
+            Some("timestamp" | "timestamptz" | "interval") => None,
+            Some("date") => Some(type_named("timestamptz")),
+            Some("time") => Some(type_named("interval")),
+            _ => {
+                let names = names();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                return Err(undefined_function("date_trunc", &names));
+            }
+        },
+    };
+    let mut cast_args = vec![None; args.len()];
+    cast_args[1] = cast;
     Ok(FunctionChoice::Chosen(ChosenFunction {
         function: None,
         cast_args,

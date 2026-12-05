@@ -16,8 +16,8 @@ pub(crate) use arithmetic::{
     date_minus_interval, date_plus_interval, date_plus_time, interval_difference, interval_divide,
     interval_justify_days, interval_justify_hours, interval_justify_interval, interval_minus,
     interval_multiply, interval_negate, interval_out_of_range, interval_plus, interval_to_time,
-    make_interval, time_difference, time_minus_interval, time_plus_interval, time_to_interval,
-    timestamp_age, timestamp_minus_interval, timestamp_plus_interval_of,
+    interval_truncate, make_interval, time_difference, time_minus_interval, time_plus_interval,
+    time_to_interval, timestamp_age, timestamp_minus_interval, timestamp_plus_interval_of,
 };
 use input::interval_input;
 pub(crate) use operators::{

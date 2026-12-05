@@ -132,7 +132,6 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
                 |_, args| exec_date_trunc(args),
             )
             .receiving_argument_types()
-            .checking_argument_types(check_date_trunc_types)
             .returning_argument_type(1),
         )
         .extension_function(pg_scalar_function(
@@ -146,30 +145,6 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
 /// Refuses date_trunc when its second argument is not timestamp or
 /// timestamptz. `types` are the argument type names, with a domain replaced by
 /// its base type, as PostgreSQL resolves it.
-// FIXME(pg-catalog): HACK. This is a hand-written overload rule: the second
-// argument of date_trunc is timestamp or timestamptz, and the result has that
-// type (see `returning_argument_type(1)` where date_trunc is registered). It
-// stands in for the pg_proc rows date_trunc(text, timestamp) returns timestamp
-// and date_trunc(text, timestamptz) returns timestamptz. It refuses with 0A000
-// arguments that PostgreSQL accepts, such as a date, which PostgreSQL casts to
-// timestamptz. A pg_proc lookup replaces it.
-fn check_date_trunc_types(types: &[String]) -> Result<()> {
-    let time_type = types[1].as_str();
-    match time_type {
-        "timestamp" | "timestamptz" => Ok(()),
-        "date" => Err(sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!("date_trunc is supported only for timestamp and timestamptz, not {time_type}"),
-            "Cast the value to timestamptz: date_trunc(unit, d::timestamptz).",
-        )),
-        _ => Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!("date_trunc is supported only for timestamp and timestamptz, not {time_type}"),
-            None,
-        )),
-    }
-}
-
 /// `age(first, second)`, and `age(second)` as the age at midnight today. The
 /// arguments are stored timestamps: `choose_function` casts a date and a
 /// literal to one.
@@ -195,10 +170,10 @@ fn exec_age(context: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option
     crate::pg_type::timestamp_age(first, second).map(|age| Some(StoredInterval(age.to_value())))
 }
 
-/// date_trunc(field, timestamp) and date_trunc(field, timestamptz). The result
-/// has the type of the second argument, which `check_date_trunc_types` limits
-/// to timestamp and timestamptz when the statement is compiled. Only UTC is
-/// supported, so timestamptz is truncated like timestamp.
+/// date_trunc(field, timestamp), date_trunc(field, timestamptz) and
+/// date_trunc(field, interval). The result has the type of the second argument,
+/// which `choose_function` limits to those three. Only UTC is supported, so
+/// timestamptz is truncated like timestamp.
 fn exec_date_trunc(args: &[Register]) -> Result<Value> {
     // Registered with arity 2 or 3; each argument is followed by its type.
     if args.len() == 6 {
@@ -223,7 +198,8 @@ fn exec_date_trunc(args: &[Register]) -> Result<Value> {
     let type_name = match argument_type.as_str() {
         "timestamp" => "timestamp without time zone",
         "timestamptz" => "timestamp with time zone",
-        other => unreachable!("check_date_trunc_types refuses date_trunc of {other}"),
+        "interval" => "interval",
+        other => unreachable!("choose_function refuses date_trunc of {other}"),
     };
     let not_supported = |what: String| sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, what, None);
     let field = match args[0].get_value() {
@@ -243,6 +219,25 @@ fn exec_date_trunc(args: &[Register]) -> Result<Value> {
             ))
         }
     };
+    if argument_type == "interval" {
+        let lowered_field = field.as_str().to_ascii_lowercase();
+        let Some(unit) = DatetimeUnit::parse(field.as_str()) else {
+            return Err(sqlstate_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                format!("unit \"{lowered_field}\" not recognized for type interval"),
+                None,
+            ));
+        };
+        return match args[1].get_value() {
+            Value::Null => Ok(Value::Null),
+            value => crate::pg_type::interval_truncate(
+                unit,
+                &lowered_field,
+                crate::pg_type::Interval::from_value(value)?,
+            )
+            .map(crate::pg_type::Interval::to_value),
+        };
+    }
     let timestamp = match args[1].get_value() {
         Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
         Value::Null => return Ok(Value::Null),

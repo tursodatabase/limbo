@@ -233,14 +233,13 @@ when the value is outside the range of integer, and two of them are added as
 `pg_input_is_valid`, `to_char` (numeric; NaN and other argument types fail with
 0A000), `now`/`clock_timestamp`/
 `transaction_timestamp`/`statement_timestamp`. `to_timestamp` fails with 0A000.
-`date_trunc(text, timestamp)` and `date_trunc(text, timestamptz)` for the units
+`date_trunc(text, timestamp)`, `date_trunc(text, timestamptz)` and `date_trunc(text, interval)` (a date is cast to timestamptz and a time to interval) for the units
 microseconds, milliseconds, second, minute, hour, day, week, month, quarter,
 year, decade, century and millennium, with every spelling in PostgreSQL's units
 table; the result has the type of the second argument, or its base type for a
 domain over timestamp or timestamptz. An unknown unit fails
 with 22023. The units `timezone`, `timezone_h` and `timezone_m`, the
-three-argument form with a time zone, and other argument types, such as date,
-fail with 0A000.
+three-argument form with a time zone fail with 0A000, and so does the `week` of an interval, as in PostgreSQL. An untyped literal as the second argument is ambiguous (42725), and another type finds no function (42883).
 Session information functions: `version()`, `current_database()` /
 `current_catalog`, `current_schema` (call, bare-keyword, and FROM-position
 forms; the first schema of `search_path` that exists), `current_schemas(boolean)`
@@ -366,7 +365,7 @@ one of these is read as PostgreSQL resolves it: `timestamp + '1 day'` reads an i
 named arguments and `age` work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: an interval type
 modifier (`interval(3)`, `interval day to second`) and an interval array fail with 0A000;
 `sum` and `avg` of an interval fail with 0A000 as window functions; `extract`, `date_part` and `to_char` of an
-interval, `isfinite(interval)` and `date_trunc` of an interval are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
+interval, `isfinite(interval)` are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
 of those types still runs on the stored numbers, where an interval step counts as one microsecond; the functions behind the
 operators (`interval_pl`, `timestamp_mi`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
 a timestamptz plus an interval is computed in UTC; the binary format is refused.
