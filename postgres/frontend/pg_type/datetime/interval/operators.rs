@@ -86,36 +86,11 @@ const FUNCTIONS: [IntervalOperator; 4] = [
 ];
 
 impl IntervalOperator {
-    /// The operator `op` for operands of the types `left` and `right`, given
-    /// by their `pg_type` names. `left` is `None` for a prefix operator.
-    pub(crate) fn find(op: &str, left: Option<&str>, right: &str) -> Option<Self> {
-        use IntervalOperator::*;
-        Some(match (op, left, right) {
-            ("-", None, "interval") => IntervalNegate,
-            ("+", Some("interval"), "interval") => IntervalPlus,
-            ("-", Some("interval"), "interval") => IntervalMinus,
-            ("*", Some("interval"), "float8") => IntervalTimesFloat,
-            ("*", Some("float8"), "interval") => FloatTimesInterval,
-            ("/", Some("interval"), "float8") => IntervalDividedByFloat,
-            ("+", Some("timestamp"), "interval") => TimestampPlusInterval,
-            ("-", Some("timestamp"), "interval") => TimestampMinusInterval,
-            ("+", Some("interval"), "timestamp") => IntervalPlusTimestamp,
-            ("+", Some("timestamptz"), "interval") => TimestamptzPlusInterval,
-            ("-", Some("timestamptz"), "interval") => TimestamptzMinusInterval,
-            ("+", Some("interval"), "timestamptz") => IntervalPlusTimestamptz,
-            ("+", Some("date"), "interval") => DatePlusInterval,
-            ("-", Some("date"), "interval") => DateMinusInterval,
-            ("+", Some("interval"), "date") => IntervalPlusDate,
-            ("+", Some("time"), "interval") => TimePlusInterval,
-            ("-", Some("time"), "interval") => TimeMinusInterval,
-            ("+", Some("interval"), "time") => IntervalPlusTime,
-            ("-", Some("time"), "time") => TimeMinusTime,
-            ("+", Some("date"), "time") => DatePlusTime,
-            ("+", Some("time"), "date") => TimePlusDate,
-            ("-", Some("timestamp"), "timestamp") => TimestampMinusTimestamp,
-            ("-", Some("timestamptz"), "timestamptz") => TimestamptzMinusTimestamptz,
-            _ => return None,
-        })
+    /// Whether `name` is the function of one of the operators.
+    pub(crate) fn is_operator_function(name: &str) -> bool {
+        OPERATORS
+            .iter()
+            .any(|operator| operator.function_name() == name)
     }
 
     pub(crate) fn function_name(self) -> &'static str {
@@ -148,26 +123,6 @@ impl IntervalOperator {
             JustifyHours => "justify_hours",
             JustifyInterval => "justify_interval",
             MakeInterval => "make_interval",
-        }
-    }
-
-    /// The type of the value the function gives, as `pg_type` names it.
-    pub(crate) fn result_type(self) -> &'static str {
-        use IntervalOperator::*;
-        match self {
-            TimestamptzPlusInterval | TimestamptzMinusInterval | IntervalPlusTimestamptz => {
-                "timestamptz"
-            }
-            TimestampPlusInterval
-            | TimestampMinusInterval
-            | IntervalPlusTimestamp
-            | DatePlusInterval
-            | DateMinusInterval
-            | IntervalPlusDate
-            | DatePlusTime
-            | TimePlusDate => "timestamp",
-            TimePlusInterval | TimeMinusInterval | IntervalPlusTime => "time",
-            _ => "interval",
         }
     }
 

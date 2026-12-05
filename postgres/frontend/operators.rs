@@ -1184,50 +1184,31 @@ fn operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
     integer_operator_function(op, types)
         .or_else(|| float_operator_function(op, types))
         .or_else(|| {
-            let names: Vec<&str> = types
-                .iter()
-                .map(|ty| pg_type_name(ty.oid))
-                .collect::<Option<_>>()?;
-            time_operator_function(op, &names)
+            let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
+            let row = OPERATORS.iter().find(|row| {
+                row.name == op
+                    && match oids[..] {
+                        [right] => row.left == NONE && row.right == right,
+                        [left, right] => row.left == left && row.right == right,
+                        _ => false,
+                    }
+            })?;
+            row_function(row)
         })
 }
 
-/// The function of the row `row`, for a row that a function of the frontend
-/// runs: those on dates and intervals.
+/// The function of the row `row` when a function of the frontend runs it: the
+/// function that `oprcode` of the row names in PostgreSQL, if the frontend has
+/// one with that name, and the type `oprresult` of the row.
 fn row_function(row: &Operator) -> Option<OperatorFunction> {
-    let right = pg_type_name(row.right)?;
-    match row.left {
-        NONE => time_operator_function(row.name, &[right]),
-        left => time_operator_function(row.name, &[pg_type_name(left)?, right]),
+    let operator = turso_pg_catalog::PgOperator::by_oid(u32::try_from(row.oid).ok()?)?;
+    let name = turso_pg_catalog::PgProc::by_oid(operator.oprcode)?.proname;
+    if !DateOperator::is_function(name) && !IntervalOperator::is_operator_function(name) {
+        return None;
     }
-}
-
-/// The function that runs `op` on a date and an integer, on two dates, or on
-/// operands of which one is an interval, or on two timestamps. `names` are the
-/// names of the types of the operands in `pg_type`.
-fn time_operator_function(op: &str, names: &[&str]) -> Option<OperatorFunction> {
-    let (name, result) = match names {
-        [left, right] => {
-            let date = DateOperator::find(op, left, right)
-                .map(|operator| (operator.function_name(), operator.result_type()));
-            date.or_else(|| {
-                IntervalOperator::find(op, Some(left), right)
-                    .map(|operator| (operator.function_name(), operator.result_type()))
-            })?
-        }
-        [right] => {
-            let operator = IntervalOperator::find(op, None, right)?;
-            (operator.function_name(), operator.result_type())
-        }
-        _ => return None,
-    };
     Some(OperatorFunction {
         name: name.to_string(),
-        result: ast::Type {
-            name: result.to_string(),
-            size: None,
-            array_dimensions: 0,
-        },
+        result: row_type(row.result),
     })
 }
 
